@@ -244,10 +244,12 @@ router.get(
       return res.status(409).json({ error: 'Export not ready', status: r.status });
     }
     const rel = String(r.file_path).replace(/\\/g, '/');
-    if (rel.includes('..')) return res.status(400).json({ error: 'Invalid path' });
+    if (!req.tenantId || r.tenant_id !== req.tenantId || r.id !== req.params.id ||
+        !/^[A-Za-z0-9_-]+$/.test(req.tenantId) || !/^[A-Za-z0-9_-]+$/.test(r.id) ||
+        rel !== `exports/${req.tenantId}/${r.id}.csv`) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
     const abs = path.resolve(uploadsRoot, rel);
-    const root = path.resolve(uploadsRoot);
-    if (!abs.startsWith(root)) return res.status(403).json({ error: 'Forbidden' });
     if (!fs.existsSync(abs)) return res.status(404).json({ error: 'File missing' });
     const name = path.basename(abs);
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');

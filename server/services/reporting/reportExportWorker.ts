@@ -22,23 +22,26 @@ async function processJobRow(row: any): Promise<void> {
   const jobId = row.id as string;
   const tenantId = row.tenant_id as string;
   const userId = row.user_id as string;
-  let payload: ExportJobPayload;
-  try {
-    payload = JSON.parse(row.payload || '{}') as ExportJobPayload;
-  } catch {
-    await db.execute(`UPDATE report_exports SET status = 'failed', error_message = $2, completed_at = NOW() WHERE id = $1`, [
-      jobId,
-      'Invalid job payload',
-    ]);
-    return;
+  async function fail(message: string) {
+    await db.execute(
+      `UPDATE report_exports SET status = 'failed', error_message = $2, completed_at = NOW()
+       WHERE id = $1 AND tenant_id = $3`,
+      [jobId, message, tenantId]
+    );
   }
 
-  if (payload.format !== 'csv') {
-    await db.execute(`UPDATE report_exports SET status = 'failed', error_message = $2, completed_at = NOW() WHERE id = $1`, [
-      jobId,
-      'Async worker currently supports CSV only; use client-side export for PDF/XLSX.',
-    ]);
-    return;
+  let payload: ExportJobPayload;
+  try {
+    // PostgreSQL decodes jsonb, SQLite returns its serialized form.
+    payload = typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload;
+  } catch {
+    return fail('Invalid job payload');
+  }
+  if (!payload || payload.format !== 'csv' || row.format !== 'csv') {
+    return fail('Async worker currently supports CSV only. Use client-side export for PDF/XLSX.');
+  }
+  if (!/^[A-Za-z0-9_-]+$/.test(tenantId) || !/^[A-Za-z0-9_-]+$/.test(jobId)) {
+    return fail('Invalid export path');
   }
 
   await runWithTenantContext({ tenantId, userId }, async () => {
@@ -58,40 +61,46 @@ async function processJobRow(row: any): Promise<void> {
       const abs = path.join(uploadsRoot(), rel);
       fs.writeFileSync(abs, csv, 'utf8');
       await db.execute(
-        `UPDATE report_exports SET status = 'completed', file_path = $2, completed_at = NOW(), error_message = NULL WHERE id = $1`,
-        [jobId, rel]
+        `UPDATE report_exports SET status = 'completed', file_path = $2, completed_at = NOW(), error_message = NULL
+         WHERE id = $1 AND tenant_id = $3`,
+        [jobId, rel, tenantId]
       );
     } catch (e: any) {
       const msg = (e?.message || String(e)).slice(0, 2000);
-      await db.execute(`UPDATE report_exports SET status = 'failed', error_message = $2, completed_at = NOW() WHERE id = $1`, [
-        jobId,
-        msg,
-      ]);
+      await fail(msg);
     }
   });
 }
 
+let lastShop: string | undefined;
+
 export async function processOneReportExportJob(): Promise<boolean> {
   const db = getDatabaseService();
-  const pending = await db.query(
-    `SELECT id, tenant_id, user_id, payload, format
-     FROM report_exports
-     WHERE status = 'pending'
-     ORDER BY created_at ASC
-     LIMIT 1`,
-    []
-  );
-  if (!pending.length) return false;
-
-  const row = pending[0] as any;
-  await db.execute(`UPDATE report_exports SET status = 'processing' WHERE id = $1 AND status = 'pending'`, [row.id]);
-  const check = await db.query(`SELECT status FROM report_exports WHERE id = $1`, [row.id]);
-  if ((check[0] as any)?.status !== 'processing') {
-    return true;
+  // Only the tenant directory is global. Rotate the starting shop to avoid starvation.
+  const shops = await db.query<{ id: string }>('SELECT id FROM tenants ORDER BY id');
+  const start = shops.findIndex((shop) => shop.id === lastShop) + 1;
+  for (let i = 0; i < shops.length; i++) {
+    const tenantId = shops[(start + i) % shops.length].id;
+    if (!tenantId) continue;
+    const processed = await runWithTenantContext({ tenantId }, async () => {
+      // Concurrent workers can only render a job they actually claimed.
+      const [row] = await db.query(
+        `UPDATE report_exports SET status = 'processing'
+         WHERE tenant_id = $1 AND status = 'pending' AND id = (
+           SELECT id FROM report_exports WHERE tenant_id = $1 AND status = 'pending'
+           ORDER BY created_at, id LIMIT 1
+         ) RETURNING id, tenant_id, user_id, payload, format`,
+        [tenantId]
+      );
+      if (!row) return false;
+      if (row.tenant_id !== tenantId) throw new Error('Export tenant mismatch');
+      lastShop = tenantId;
+      await processJobRow(row);
+      return true;
+    });
+    if (processed) return true;
   }
-
-  await processJobRow(row);
-  return true;
+  return false;
 }
 
 export function startReportExportWorker(): void {
@@ -100,8 +109,17 @@ export function startReportExportWorker(): void {
     return;
   }
   const ms = parseInt(process.env.REPORT_EXPORT_WORKER_MS || '4000', 10);
-  const tick = () => {
-    processOneReportExportJob().catch((e) => console.error('[report-export-worker]', e));
+  let busy = false;
+  const tick = async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      await processOneReportExportJob();
+    } catch (e) {
+      console.error('[report-export-worker]', e);
+    } finally {
+      busy = false;
+    }
   };
   setTimeout(tick, 2000);
   setInterval(tick, Number.isFinite(ms) && ms >= 1000 ? ms : 4000);

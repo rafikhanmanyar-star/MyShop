@@ -1,4 +1,5 @@
-import type { Request, Response } from 'express';
+import path from 'node:path';
+import type { NextFunction, Request, Response } from 'express';
 import express from 'express';
 
 function resolveRemoteUploadsOrigin(): string | undefined {
@@ -28,6 +29,22 @@ export function createUploadsMiddleware(uploadsPath: string) {
     if (remoteOrigin) {
         console.log('📂 Uploads fallback enabled:', remoteOrigin);
     }
+
+    // CSV files on the persistent volume are only available via the authorized report route.
+    const blockExports = (req: Request, res: Response, next: NextFunction) => {
+        let normalized: string;
+        try {
+            normalized = path.posix.normalize('/' + decodeURIComponent(req.path).replace(/\\/g, '/'));
+        } catch {
+            res.status(400).end();
+            return;
+        }
+        if (/^\/exports(?:\/|$)/i.test(normalized)) {
+            res.status(404).end();
+            return;
+        }
+        next();
+    };
 
     const localStatic = express.static(uploadsPath, { fallthrough: true });
 
@@ -61,5 +78,5 @@ export function createUploadsMiddleware(uploadsPath: string) {
         }
     };
 
-    return [localStatic, remoteFallback];
+    return [blockExports, localStatic, remoteFallback];
 }

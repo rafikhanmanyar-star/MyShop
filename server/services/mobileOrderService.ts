@@ -1,3 +1,4 @@
+import { runWithTenantContext } from './tenantContext.js';
 import { getDatabaseService } from './databaseService.js';
 import { toApiInstant } from '../utils/apiTimestamps.js';
 import { getAccountingService } from './accountingService.js';
@@ -1441,7 +1442,7 @@ export class MobileOrderService {
 
     // ─── Status Updates (POS side) ─────────────────────────────────────
 
-    async updateOrderStatus(tenantId: string, orderId: string, newStatus: string, changedBy: string, changedByType: string = 'shop_user', note?: string) {
+    async updateOrderStatus(tenantId: string, orderId: string, newStatus: string, changedBy: string, changedByType: string = 'shop_user', note?: string, expectedStatus?: OrderStatus) {
         if (!VALID_STATUSES.includes(newStatus as OrderStatus)) {
             throw new Error(`Invalid status: ${newStatus}. Valid: ${VALID_STATUSES.join(', ')}`);
         }
@@ -1471,6 +1472,9 @@ export class MobileOrderService {
         }
 
         const currentStatus = orders[0].status;
+        if (expectedStatus && currentStatus !== expectedStatus) {
+            throw new Error('Order status changed before processing');
+        }
         const paymentMethod = orders[0].payment_method || 'COD';
 
         let allowed = [...(VALID_TRANSITIONS[currentStatus] || [])];
@@ -1545,11 +1549,14 @@ export class MobileOrderService {
                 }
             }
 
-            updateParams.push(orderId, tenantId);
-            await client.query(
-                `UPDATE mobile_orders SET ${updateFields.join(', ')} WHERE id = $${pIdx} AND tenant_id = $${pIdx + 1}`,
+            // A confirmation and an expiry can race. Only the winning transition may release stock.
+            updateParams.push(orderId, tenantId, currentStatus);
+            const changed = await client.query(
+                `UPDATE mobile_orders SET ${updateFields.join(', ')}
+                 WHERE id = $${pIdx} AND tenant_id = $${pIdx + 1} AND status = $${pIdx + 2} RETURNING id`,
                 updateParams
             );
+            if (!changed.length) throw new Error('Order status changed during processing');
 
             // Status history
             await client.query(
@@ -2265,6 +2272,17 @@ export class MobileOrderService {
      * New checkout runs placeOrder() which re-checks stock before reserving again.
      */
     async expireStalePendingReservations(): Promise<{ cancelled: number; orderIds: string[] }> {
+        const shops = await this.db.query<{ id: string }>('SELECT id FROM tenants ORDER BY id');
+        const orderIds: string[] = [];
+        for (const { id: tenantId } of shops) {
+            if (!tenantId) continue;
+            const expired = await runWithTenantContext({ tenantId }, () => this.expireForTenant(tenantId));
+            orderIds.push(...expired);
+        }
+        return { cancelled: orderIds.length, orderIds };
+    }
+
+    private async expireForTenant(tenantId: string): Promise<string[]> {
         const TTL_MIN = 5;
         const TTL_MAX = 10080;
         const rows = await this.db.query(
@@ -2272,7 +2290,8 @@ export class MobileOrderService {
               COALESCE(s.pending_reservation_ttl_minutes, 30) AS pending_reservation_ttl_minutes
          FROM mobile_orders o
          LEFT JOIN mobile_ordering_settings s ON s.tenant_id = o.tenant_id
-         WHERE o.status = 'Pending'`
+         WHERE o.status = 'Pending' AND o.tenant_id = $1`,
+            [tenantId]
         );
         const now = Date.now();
         const stale = (rows as any[]).filter((r) => {
@@ -2284,7 +2303,7 @@ export class MobileOrderService {
 
         const orderIds: string[] = [];
         for (const r of stale) {
-            const tenantId = String(r.tenant_id);
+            if (r.tenant_id !== tenantId) throw new Error('Reservation tenant mismatch');
             const orderId = String(r.id);
             try {
                 await this.updateOrderStatus(
@@ -2293,14 +2312,15 @@ export class MobileOrderService {
                     'Cancelled',
                     'system',
                     'system',
-                    'Reservation expired: pending order was not confirmed within the configured time.'
+                    'Reservation expired: pending order was not confirmed within the configured time.',
+                    'Pending'
                 );
                 orderIds.push(orderId);
             } catch (e) {
                 console.warn('[mobile] expireStalePendingReservations: skip order', orderId, e);
             }
         }
-        return { cancelled: orderIds.length, orderIds };
+        return orderIds;
     }
 }
 
