@@ -172,12 +172,13 @@ app.use('/api/shop', tenantMiddleware(dbService), shopRoutes);
 // behind some proxies (e.g. Render) when slash normalization fights the redirect to /platform-admin/.
 const platformAdminDir = path.resolve(process.cwd(), 'public', 'platform-admin');
 if (fs.existsSync(platformAdminDir)) {
-  const portalIndex = path.join(platformAdminDir, 'index.html');
+  const portalIndex = path.join(platformAdminDir, dbService.getType() === 'postgres' ? 'companies.html' : 'index.html');
   const sendPlatformAdmin = (_req: express.Request, res: express.Response) => {
-    res.sendFile(portalIndex);
+    res.set('Cache-Control', 'no-store').sendFile(portalIndex);
   };
   app.get('/platform-admin', sendPlatformAdmin);
   app.get('/platform-admin/', sendPlatformAdmin);
+  app.get('/platform-admin/index.html', sendPlatformAdmin);
   app.use('/platform-admin', express.static(platformAdminDir, { index: false }));
   console.log('🖥️  Platform admin UI: /platform-admin and /platform-admin/');
 }

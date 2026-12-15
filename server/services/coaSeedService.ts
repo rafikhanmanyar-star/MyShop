@@ -137,6 +137,21 @@ const DEFAULT_COA_TEMPLATE: CoATemplateRow[] = [
   { code: COA.OTHER_EXPENSES, name: 'Other Expenses', type: 'Expense', normal_balance: 'debit', level: 4, parent_code: '81000' },
 ];
 
+/** PostgreSQL requires distinct account names per shop. Preserve every posting
+ * name and code, qualifying only the parent groups with colliding labels. */
+export function cloudCompanyChart(): CoATemplateRow[] {
+  const counts = new Map<string, number>();
+  for (const row of DEFAULT_COA_TEMPLATE) {
+    const key = row.name.toLowerCase();
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return DEFAULT_COA_TEMPLATE.map(row => ({
+    ...row,
+    name: row.level < 4 && (counts.get(row.name.toLowerCase()) ?? 0) > 1
+      ? `${row.name} (${row.code})` : row.name,
+  }));
+}
+
 export class CoaSeedService {
   private db = getDatabaseService();
 

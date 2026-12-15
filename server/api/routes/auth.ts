@@ -1,5 +1,6 @@
 import express from 'express';
 import { getAuthService } from '../../services/authService.js';
+import { getDatabaseService } from '../../services/databaseService.js';
 
 const router = express.Router();
 
@@ -45,6 +46,9 @@ router.get('/organization', async (req, res) => {
 });
 
 router.post('/register', async (req, res) => {
+  if (getDatabaseService().getType() === 'postgres') {
+    return res.status(403).json({ error: 'Contact your platform administrator to create a company.' });
+  }
   try {
     const { name, email, username, password, companyName } = req.body;
 

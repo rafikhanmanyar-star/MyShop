@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Companies · MyShop</title>
+<style>
+:root{font:15px/1.5 system-ui,sans-serif;color:#162539;background:#f4f6fa;--line:#dae1ea;--muted:#54667c;--blue:#284bc3}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body,h1,h2,h3,p{margin:0}
+body{min-height:100vh}
+header{background:#14253d;color:white}
+.bar,main{max-width:1240px;margin:auto;padding:0 4%}
+.bar,.row,.tools,.actions,.brand{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.bar,.row{justify-content:space-between}
+.bar{min-height:72px;padding-block:12px}
+.brand{font-size:20px;letter-spacing:-.6px;font-weight:750;gap:9px}
+.brand small{font-size:13px;font-weight:500;letter-spacing:0;color:#c8d5e7;border-left:1px solid #506077;padding-left:14px;margin-left:6px}
+svg{vertical-align:middle}
+main{padding-block:40px}
+h1{font-size:clamp(25px,4vw,32px);letter-spacing:-1px}
+h2{font-size:23px;letter-spacing:-.6px}
+h3{font-size:17px}
+p,small{color:var(--muted)}
+p{font-size:14px;margin-top:4px}
+button,input{font:inherit;border:1px solid #c9d3e1;border-radius:8px;background:white;color:inherit;padding:10px 13px;min-width:0}
+button{cursor:pointer;font-size:14px;font-weight:600;white-space:nowrap}
+button:disabled{opacity:.55;cursor:wait}
+button:hover{background:#eef2fa}
+header button{background:transparent;color:white;border-color:#465974;padding:7px 11px;font-size:13px}
+header button:hover{background:#314662}
+#account{font-size:14px;color:#e0ebff}
+.primary{background:var(--blue);border-color:var(--blue);color:white}
+.primary:hover{background:#19399e}
+:focus-visible{outline:3px solid #7295ed;outline-offset:2px}
+label{display:grid;gap:5px;font-size:13px;font-weight:600}
+input{width:100%;font-size:15px;font-weight:400;padding:9px 11px}
+input:read-only{background:#eef2f7;color:var(--muted)}
+.card,dialog{border:1px solid var(--line);border-radius:15px;background:#fff;box-shadow:0 4px 12px #12284d06;overflow:hidden}
+#signin{max-width:410px;margin:6vh auto;padding:30px;display:grid;gap:18px}
+#directory{margin-top:24px}
+#filter{width:min(100%,340px)}
+.tools{padding:16px 20px}
+#refresh{margin-left:auto}
+#empty{padding:54px 20px 66px;text-align:center;border-top:1px solid var(--line)}
+#empty svg{display:block;margin:0 auto 18px}
+#list{overflow:auto}
+table{border-collapse:collapse;width:100%;text-align:left;font-size:14px}
+th,td{border-top:1px solid var(--line);padding:14px 20px;overflow-wrap:anywhere}
+th{font-size:12px;color:var(--muted);background:#f7f9fc}
+td small{display:block;margin:3px 0}
+td code{background:#eaf1ff;color:#2449a9;padding:4px 7px;border-radius:5px}
+td:last-child{text-align:right}
+dialog{color:inherit;width:min(646px,95vw);padding:0;max-height:94dvh;overflow:auto;box-shadow:0 30px 90px #071d3d38}
+dialog::backdrop{background:#0f213b99}
+dialog form{padding:22px 26px 0}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:18px 0}
+.wide{grid-column:1/-1}
+section+section{border-top:1px solid var(--line);padding-top:17px}
+.actions{justify-content:flex-end;border-top:1px solid var(--line);padding:15px 0;background:white;position:sticky;bottom:0}
+[role=alert]:not(:empty),#notice:not(:empty){padding:10px 13px;border-radius:8px;margin:12px 0;background:#fff1ed;color:#912f1e;font-size:14px;overflow-wrap:anywhere}
+#notice.good:not(:empty){background:#dff5eb;color:#115e4a}
+#pwd{max-width:440px}
+#pwd .grid{grid-template-columns:1fr}
+@media(max-width:680px){
+ .grid{grid-template-columns:1fr}dialog form{padding:18px 16px 0}
+ main{padding-block:22px}.tools{padding:14px}#filter{width:100%}
+ .bar,.row{gap:13px}#account{font-size:12px;gap:8px}
+ thead{display:none}table,tbody,td{display:block}
+ tr{border-top:1px solid var(--line);display:grid;padding:14px;gap:9px}
+ td{border:none;padding:0}td:last-child{text-align:left}
+ #signin{padding:20px}button{padding:9px 11px}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <div class="brand">
+      <svg width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <rect width="32" height="32" rx="9" fill="#79e5cc"/>
+        <path d="M7 14l3-6h12l3 6M8 16v8h16v-8M7 14q3 5 6 0 3 5 6 0 3 5 6 0M14 24v-5h4v5" stroke="#14253d" stroke-linejoin="round" stroke-width="2"/>
+      </svg>
+      MyShop <small>Platform admin</small>
+    </div>
+    <div class="row" id="account" hidden><span id="who"></span><button id="change">Change password</button><button id="logout">Sign out</button></div>
+  </div>
+</header>
+<main>
+  <form id="signin" class="card">
+    <div><h2>Platform sign in</h2><p>Manage your MyShop companies.</p></div>
+    <label>Username<input name="username" autocomplete="username" required></label>
+    <label>Password<input type="password" name="password" autocomplete="current-password" required></label>
+    <div role="alert" hidden></div>
+    <button class="primary">Sign in</button>
+  </form>
+  <div id="app" hidden>
+    <div class="row">
+      <div><h1>Companies</h1><p>Manage shop profiles and set up new companies.</p></div>
+      <button id="add" class="primary"><span aria-hidden="true">＋</span> New company</button>
+    </div>
+    <div id="notice" role="status"></div>
+    <div id="directory" class="card">
+      <div class="tools">
+        <input id="filter" type="search" placeholder="Search name, email or shop code" aria-label="Search companies">
+        <small id="count" aria-live="polite"></small>
+        <button id="refresh">Refresh</button>
+      </div>
+      <div id="empty" hidden>
+        <svg width="104" height="80" viewBox="0 0 104 80" fill="none" aria-hidden="true">
+          <circle cx="52" cy="40" r="40" fill="#edf3ff"/>
+          <g stroke="#294470" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">
+            <path d="M12 66h80M23 35h56v31H23z" fill="white"/>
+            <path d="M29 43h21v15H29zM58 43h14v23H58z" fill="#cbddff"/>
+            <path d="M20 30l6-14h50l6 14c0 11-15.5 11-15.5 0 0 11-15.5 11-15.5 0 0 11-15.5 11-15.5 0 0 11-15.5 11-15.5 0Z" fill="#7ee1ca"/>
+            <path d="M35.5 30l3-14M51 30V16M66.5 30l-3-14M62 54h1"/>
+          </g>
+        </svg>
+        <h3 id="emptyTitle">No companies yet</h3>
+        <p id="emptyText">Select New company to set up your first shop and its administrator.</p>
+      </div>
+      <div id="list" hidden>
+        <table><thead><tr><th>Company</th><th>Shop code</th><th>Contact</th><th>Time zone</th><th>Actions</th></tr></thead><tbody id="rows"></tbody></table>
+      </div>
+    </div>
+  </div>
+</main>
+<dialog id="company" aria-labelledby="heading">
+  <form id="profile" autocomplete="off">
+    <section>
+      <h2 id="heading">New company</h2>
+      <p id="intro"></p>
+      <div class="grid">
+        <label>Company name<input name="company_name" maxlength="120" required autofocus></label>
+        <label>Shop code (permanent)<input name="slug" minlength="3" maxlength="48" placeholder="e.g. city-market" required></label>
+        <label>Company email<input name="email" type="email" maxlength="254" required></label>
+        <label>Time zone<input name="timezone" list="zones" maxlength="64" required></label>
+        <label>Phone (optional)<input name="phone" type="tel" maxlength="40"></label>
+        <label>Address (optional)<input name="address" maxlength="300"></label>
+        <label class="branding">Logo URL (optional)<input name="logo_url" type="url" maxlength="500"></label>
+        <label class="branding">Brand color (optional)<input name="brand_color" placeholder="#4F46E5" maxlength="7"></label>
+      </div>
+    </section>
+    <section id="admin">
+      <h3>Shop administrator</h3>
+      <p>Use a separate password for this shop. Save it securely before creating the company.</p>
+      <div class="grid">
+        <label>Administrator name<input name="adminName" maxlength="100" required></label>
+        <label>Username<input name="username" maxlength="48" minlength="3" autocomplete="off" required></label>
+        <label>Password<input name="password" type="password" minlength="16" maxlength="72" autocomplete="new-password" required></label>
+        <label>Confirm password<input name="confirm" type="password" minlength="16" maxlength="72" autocomplete="new-password" required></label>
+        <small class="wide">Use at least 16 characters and up to 72 UTF-8 bytes.</small>
+      </div>
+    </section>
+    <div role="alert"></div>
+    <div class="actions"><button type="button" data-close>Cancel</button><button class="primary" id="save">Create company</button></div>
+  </form>
+</dialog>
+<datalist id="zones"></datalist>
+<dialog id="pwd" aria-labelledby="pwdTitle">
+  <form id="passwordForm">
+    <h2 id="pwdTitle">Change platform password</h2>
+    <div class="grid">
+      <label>Current password<input name="currentPassword" type="password" autocomplete="current-password" required></label>
+      <label>New password<input name="newPassword" type="password" minlength="8" maxlength="72" autocomplete="new-password" required></label>
+      <label>Confirm password<input name="confirm" type="password" autocomplete="new-password" required></label>
+    </div>
+    <div role="alert"></div>
+    <div class="actions"><button type="button" data-close>Cancel</button><button class="primary">Update password</button></div>
+  </form>
+</dialog>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const key = 'myshop_platform_jwt';
+const dialog = byId('company');
+const form = byId('profile');
+const fields = form.elements;
+const endpoint = '/api/platform/tenants';
+let editing = null, companies = [], generation = 0, customSlug = false;
+for (const zone of new Set(['UTC', 'Asia/Karachi', ...(Intl.supportedValuesOf?.('timeZone') || [])])) {
+  byId('zones').append(new Option(zone, zone));
+}
+
+function notice(text = '', good = false) {
+  byId('notice').textContent = text;
+  byId('notice').className = good ? 'good' : '';
+}
+function formError(target, message = '') {
+  const box = target.querySelector('[role=alert]');
+  box.textContent = message;
+  box.hidden = !message;
+  if (message) box.scrollIntoView({block:'center'});
+}
+function showSession() {
+  const token = sessionStorage.getItem(key);
+  byId('signin').hidden = !!token;
+  byId('account').hidden = byId('app').hidden = !token;
+  if (!token) return;
+  try {
+    const payload = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+    byId('who').textContent = payload.username || 'Platform admin';
+  } catch { byId('who').textContent = 'Platform admin'; }
+  load();
+}
+function signOut(message = '') {
+  generation++;
+  sessionStorage.removeItem(key);
+  sessionStorage.removeItem('myshop_platform_admin_secret');
+  document.querySelectorAll('dialog[open]').forEach(d => d.close());
+  document.querySelectorAll('form').forEach(f => f.reset());
+  companies = [];
+  byId('rows').replaceChildren();
+  byId('filter').value = '';
+  notice();
+  showSession();
+  formError(byId('signin'), message);
+}
+async function request(path, method = 'GET', data) {
+  const headers = {};
+  const token = sessionStorage.getItem(key);
+  if (token) headers.Authorization = 'Bearer ' + token;
+  if (data) headers['Content-Type'] = 'application/json';
+  const response = await fetch(path, {method, headers, body: JSON.stringify(data), cache:'no-store'});
+  const body = await response.json().catch(() => null);
+  if (token && token !== sessionStorage.getItem(key)) throw Error('Session changed.');
+  if (response.status === 401 && token && !path.endsWith('/password')) {
+    signOut('Your session expired. Sign in again.');
+    throw Error('Session expired.');
+  }
+  if (!response.ok || !body) throw Error(body?.error || 'Could not confirm the request. Refresh before retrying.');
+  return body;
+}
+function render() {
+  const term = byId('filter').value.toLowerCase().trim();
+  const filtered = companies.filter(t => [t.company_name,t.name,t.slug,t.email,t.id].some(v => v?.toLowerCase().includes(term)));
+  byId('count').textContent = (term ? filtered.length + ' of ' : '') + companies.length + (companies.length === 1 ? ' company' : ' companies');
+  byId('empty').hidden = !!filtered.length;
+  byId('list').hidden = !filtered.length;
+  byId('emptyTitle').textContent = companies.length ? 'No matches' : 'No companies yet';
+  byId('emptyText').textContent = companies.length ? 'Try another name, shop code or email.' : 'Select New company to set up your first shop and its administrator.';
+  const rows = byId('rows');
+  rows.replaceChildren();
+  for (const t of filtered) {
+    const row = rows.insertRow();
+    function add(cell, tag, value) {
+      const el = document.createElement(tag);
+      el.textContent = value;
+      cell.append(el);
+      return el;
+    }
+    const name = row.insertCell();
+    add(name, 'strong', t.company_name || t.name);
+    add(name, 'small', t.id);
+    add(row.insertCell(), 'code', t.slug || '—');
+    const contact = row.insertCell();
+    add(contact, 'span', t.email);
+    if (t.phone) add(contact, 'small', t.phone);
+    row.insertCell().textContent = t.timezone;
+    add(row.insertCell(), 'button', 'Edit').onclick = () => openProfile(t);
+  }
+}
+async function load(success = '') {
+  const serial = ++generation;
+  byId('refresh').disabled = true;
+  byId('add').disabled = true;
+  byId('count').textContent = 'Loading…';
+  notice(success, true);
+  try {
+    const all = new Map();
+    let offset = 0;
+    while (true) {
+      const page = await request(endpoint + '?limit=200&offset=' + offset);
+      if (serial !== generation) return;
+      page.tenants.forEach(t => all.set(t.id, t));
+      offset += page.tenants.length;
+      if (!page.tenants.length || offset >= page.total) break;
+    }
+    companies = Array.from(all.values()).reverse();
+    render();
+    byId('add').disabled = false;
+  } catch (e) {
+    if (serial !== generation) return;
+    byId('list').hidden = byId('empty').hidden = true;
+    byId('count').textContent = 'List unavailable';
+    notice((success ? success + ' ' : '') + 'Refresh failed. ' + e.message);
+  } finally { if (serial === generation) byId('refresh').disabled = false; }
+}
+
+function openProfile(t) {
+  editing = t;
+  form.reset();
+  formError(form);
+  customSlug = !!t?.slug;
+  byId('heading').textContent = t ? 'Edit company' : 'New company';
+  byId('intro').textContent = t ? 'Profile changes leave the administrator login unchanged.' :
+    'Includes a main branch, one POS terminal, a warehouse and default accounts.';
+  byId('save').textContent = t ? 'Save changes' : 'Create company';
+  byId('admin').hidden = !!t;
+  byId('admin').querySelectorAll('input').forEach(el => el.disabled = !!t);
+  form.querySelectorAll('.branding').forEach(label => {
+    label.hidden = !t;
+    label.querySelector('input').disabled = !t;
+  });
+  fields.slug.readOnly = !!t?.slug;
+  for (const input of form.querySelectorAll('input:enabled')) input.value = t?.[input.name] || '';
+  fields.company_name.value = t?.company_name || t?.name || '';
+  fields.timezone.value = t?.timezone || 'Asia/Karachi';
+  dialog.showModal();
+  dialog.scrollTop = 0;
+}
+fields.slug.oninput = () => { customSlug = !!fields.slug.value; };
+fields.company_name.oninput = () => {
+  if (!customSlug) fields.slug.value = fields.company_name.value.toLowerCase().replace(/[^a-z0-9]+/g,'-').slice(0,48).replace(/^-|-$/g,'');
+};
+function submit(target, action) {
+  target.onsubmit = async event => {
+    event.preventDefault();
+    if (target.dataset.busy) return;
+    target.dataset.busy = 'yes';
+    formError(target);
+    const values = Object.fromEntries(new FormData(target));
+    const controls = Array.from(target.querySelectorAll('button:enabled,input:enabled'));
+    controls.forEach(el => el.disabled = true);
+    try { await action(values); }
+    catch (e) { formError(target, e.message); }
+    finally {
+      controls.forEach(el => el.disabled = false);
+      delete target.dataset.busy;
+    }
+  };
+}
+submit(form, async body => {
+  if (!editing && body.password !== body.confirm) throw Error('Passwords do not match.');
+  delete body.confirm;
+  const saved = await request(editing ? endpoint + '/' + encodeURIComponent(editing.id) : endpoint, editing ? 'PATCH' : 'POST', body);
+  const msg = editing ? 'Company profile saved.' : saved.company_name + ' created. Shop code ' + saved.slug + ' · Administrator ' + body.username;
+  dialog.close();
+  byId('filter').value = '';
+  await load(msg);
+});
+submit(byId('signin'), async body => {
+  byId('signin').elements.password.value = '';
+  const result = await request('/api/platform/auth/login','POST',body);
+  if (!result.token) throw Error('Login failed.');
+  sessionStorage.setItem(key,result.token);
+  showSession();
+});
+submit(byId('passwordForm'), async body => {
+  if (body.newPassword !== body.confirm) throw Error('Passwords do not match.');
+  delete body.confirm;
+  await request('/api/platform/auth/password','PATCH',body);
+  byId('pwd').close();
+  notice('Platform password updated.', true);
+});
+for (const d of document.querySelectorAll('dialog')) {
+  d.querySelector('[data-close]').onclick = () => d.close();
+  d.oncancel = e => { if (d.querySelector('form').dataset.busy) e.preventDefault(); };
+  d.onclose = () => { d.querySelector('form').reset(); };
+}
+byId('add').onclick = () => openProfile(null);
+byId('change').onclick = () => { formError(byId('passwordForm')); byId('pwd').showModal(); };
+byId('logout').onclick = () => signOut();
+byId('refresh').onclick = () => load();
+byId('filter').oninput = render;
+showSession();
+</script>
+</body>
+</html>
