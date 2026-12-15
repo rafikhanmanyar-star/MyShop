@@ -1,7 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { IDatabaseService } from '../services/databaseService.js';
-import { runWithTenantContextThroughResponse } from '../services/tenantContext.js';
+import { runWithTenantContext, runWithTenantContextThroughResponse } from '../services/tenantContext.js';
 import { resolveTenantFromShopSlug, assertJwtMatchesResolvedTenant, TenantMismatchError } from '../services/tenantResolver.js';
 import { MOBILE_SHOP_SLUG_HEADER } from './mobileTenantGuard.js';
 
@@ -90,10 +90,17 @@ export function mobileAuthMiddleware(db: IDatabaseService) {
             }
 
             // Verify customer exists and is not blocked
-            const customers = await db.query(
+            if (typeof decoded.tenantId !== 'string' || !decoded.tenantId ||
+                typeof decoded.customerId !== 'string' || !decoded.customerId) {
+                return res.status(401).json({ error: 'Invalid session.', code: 'INVALID_TOKEN' });
+            }
+            if (req.tenantId && req.tenantId !== decoded.tenantId) {
+                return res.status(403).json({ error: 'Shop mismatch', code: 'TENANT_MISMATCH' });
+            }
+            const customers = await runWithTenantContext({ tenantId: decoded.tenantId }, () => db.query(
                 'SELECT id, is_blocked, is_verified FROM mobile_customers WHERE id = $1 AND tenant_id = $2',
                 [decoded.customerId, decoded.tenantId]
-            );
+            ));
 
             if (customers.length === 0) {
                 return res.status(401).json({ error: 'Account not found', code: 'CUSTOMER_NOT_FOUND' });
@@ -111,17 +118,16 @@ export function mobileAuthMiddleware(db: IDatabaseService) {
                     req.headers[MOBILE_SHOP_SLUG_HEADER.toLowerCase()]) ||
                 undefined;
 
-            if (req.tenantId && slugHint) {
+            if (slugHint) {
                 const resolved = await resolveTenantFromShopSlug(db, String(slugHint));
-                if (resolved) {
-                    assertJwtMatchesResolvedTenant(decoded.tenantId, resolved, {
-                        shopSlug: String(slugHint),
-                        customerId: decoded.customerId,
-                        path: req.path,
-                    });
-                    req.tenantId = resolved.tenantId;
-                    if (resolved.branchId && !req.branchId) req.branchId = resolved.branchId;
-                }
+                if (!resolved) return res.status(404).json({ error: 'Shop not found', code: 'SHOP_NOT_FOUND' });
+                assertJwtMatchesResolvedTenant(decoded.tenantId, resolved, {
+                    shopSlug: String(slugHint),
+                    customerId: decoded.customerId,
+                    path: req.path,
+                });
+                req.tenantId = resolved.tenantId;
+                if (resolved.branchId && !req.branchId) req.branchId = resolved.branchId;
             } else {
                 req.tenantId = decoded.tenantId;
             }

@@ -1,3 +1,4 @@
+import { runWithTenantContext } from '../../services/tenantContext.js';
 import express from 'express';
 import * as fs from 'fs';
 import path from 'path';
@@ -966,15 +967,17 @@ router.post('/auth/register', async (req: any, res) => {
         const shop = await getMobileCustomerService().resolveShopBySlug(shopSlug);
         if (!shop) return res.status(404).json({ error: 'Shop not found' });
 
-        if (await getMobileCustomerService().signupOtpEnabledForTenant(shop.id)) {
-            return res.status(400).json({
-                error: 'This shop verifies new registrations by SMS. Request a code first, then enter it to complete signup.',
-                code: 'SIGNUP_OTP_REQUIRED',
-            });
-        }
+        return await runWithTenantContext({ tenantId: shop.id }, async () => {
+            if (await getMobileCustomerService().signupOtpEnabledForTenant(shop.id)) {
+                return res.status(400).json({
+                    error: 'This shop verifies new registrations by SMS. Request a code first, then enter it to complete signup.',
+                    code: 'SIGNUP_OTP_REQUIRED',
+                });
+            }
 
-        const result = await getMobileCustomerService().register(shop.id, phone, name, addressLine1, password);
-        res.json(result);
+            const result = await getMobileCustomerService().register(shop.id, phone, name, addressLine1, password);
+            res.json(result);
+        });
     } catch (error: any) {
         if (error.message === 'PHONE_ALREADY_REGISTERED') {
             return res.status(409).json({ error: 'This mobile number is already registered. Please login instead.' });
@@ -997,9 +1000,11 @@ router.post('/auth/register-request', async (req: any, res) => {
         const shop = await getMobileCustomerService().resolveShopBySlug(shopSlug);
         if (!shop) return res.status(404).json({ error: 'Shop not found' });
 
-        const label = shop.company_name || shop.name || 'Shop';
-        const out = await getMobileCustomerService().requestSignupOtp(shop.id, phone, name, addressLine1, password, label);
-        res.json(out);
+        return await runWithTenantContext({ tenantId: shop.id }, async () => {
+            const label = shop.company_name || shop.name || 'Shop';
+            const out = await getMobileCustomerService().requestSignupOtp(shop.id, phone, name, addressLine1, password, label);
+            res.json(out);
+        });
     } catch (error: any) {
         if (error.message === 'PHONE_ALREADY_REGISTERED') {
             return res.status(409).json({ error: 'This mobile number is already registered. Please login instead.' });
@@ -1034,8 +1039,10 @@ router.post('/auth/register-verify', async (req: any, res) => {
         const shop = await getMobileCustomerService().resolveShopBySlug(shopSlug);
         if (!shop) return res.status(404).json({ error: 'Shop not found' });
 
-        const result = await getMobileCustomerService().verifySignupOtpAndRegister(shop.id, phone, String(otp));
-        res.json(result);
+        return await runWithTenantContext({ tenantId: shop.id }, async () => {
+            const result = await getMobileCustomerService().verifySignupOtpAndRegister(shop.id, phone, String(otp));
+            res.json(result);
+        });
     } catch (error: any) {
         const msg = String(error?.message || '');
         if (msg === 'INVALID_OTP') {
@@ -1067,8 +1074,10 @@ router.post('/auth/login', async (req: any, res) => {
         const shop = await getMobileCustomerService().resolveShopBySlug(shopSlug);
         if (!shop) return res.status(404).json({ error: 'Shop not found' });
 
-        const result = await getMobileCustomerService().login(shop.id, phone, password);
-        res.json(result);
+        return await runWithTenantContext({ tenantId: shop.id }, async () => {
+            const result = await getMobileCustomerService().login(shop.id, phone, password);
+            res.json(result);
+        });
     } catch (error: any) {
         const msg = String(error?.message || '');
         const generic = msg.includes('blocked') ? msg : 'Invalid phone number or password';
@@ -1084,18 +1093,21 @@ router.post('/auth/forgot-password', async (req: any, res) => {
         }
         const shop = await getMobileCustomerService().resolveShopBySlug(shopSlug);
         if (!shop) return res.status(404).json({ error: 'Shop not found' });
-        const e164 = getCustomerIdentityService().normalizeInputToE164(phone);
-        if (!e164) {
-            return res.status(400).json({ error: 'Invalid phone number' });
-        }
-        try {
-            await getCustomerIdentityService().requestPasswordReset(shop.id, e164);
-        } catch {
-            // Do not reveal whether the number is registered
-        }
-        res.json({
-            ok: true,
-            message: 'If an account exists for this number, the shop will receive a reset request.',
+
+        return await runWithTenantContext({ tenantId: shop.id }, async () => {
+            const e164 = getCustomerIdentityService().normalizeInputToE164(phone);
+            if (!e164) {
+                return res.status(400).json({ error: 'Invalid phone number' });
+            }
+            try {
+                await getCustomerIdentityService().requestPasswordReset(shop.id, e164);
+            } catch {
+                // Do not reveal whether the number is registered
+            }
+            res.json({
+                ok: true,
+                message: 'If an account exists for this number, the shop will receive a reset request.',
+            });
         });
     } catch (error: any) {
         res.status(400).json({ error: error.message });

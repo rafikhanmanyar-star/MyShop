@@ -91,7 +91,11 @@ router.post('/logout', async (req: any, res) => {
 
     const jwt = await import('jsonwebtoken');
     const decoded: any = jwt.default.verify(token, process.env.JWT_SECRET!);
-    await getAuthService().logout(decoded.userId, decoded.tenantId);
+    if (typeof decoded?.userId !== 'string' || !decoded.userId ||
+        typeof decoded.tenantId !== 'string' || !decoded.tenantId || decoded.type || decoded.scope) {
+      return res.status(401).json({ error: 'Invalid session' });
+    }
+    await getAuthService().logout(decoded.userId, decoded.tenantId, token);
     res.json({ success: true, message: 'Logged out successfully' });
   } catch (error: any) {
     res.status(500).json({ error: error.message });

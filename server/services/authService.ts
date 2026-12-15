@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { runWithTenantContext } from './tenantContext.js';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { getDatabaseService } from './databaseService.js';
@@ -38,84 +40,74 @@ export class AuthService {
     const userId = generateId('user');
     const hashedPassword = await bcrypt.hash(data.password, 10);
 
-    await this.db.execute(
-      `INSERT INTO tenants (id, name, company_name, email) VALUES ($1, $2, $3, $4)`,
-      [tenantId, data.name, data.companyName || data.name, data.email]
-    );
-
-    await this.db.execute(
-      `INSERT INTO users (id, tenant_id, username, name, role, password, email, is_active)
-       VALUES ($1, $2, $3, $4, 'admin', $5, $6, TRUE)`,
-      [userId, tenantId, data.username, data.name, hashedPassword, data.email]
-    );
-
     const token = this.generateToken(userId, tenantId, data.username, 'admin');
-    await this.createSession(userId, tenantId, token, null);
+    return runWithTenantContext({ tenantId, userId }, async () => {
+      // Do not leave a tenant without an administrator if any insert fails.
+      await this.db.transaction(async (client) => {
+        await client.execute(
+          `INSERT INTO tenants (id, name, company_name, email) VALUES ($1, $2, $3, $4)`,
+          [tenantId, data.name, data.companyName || data.name, data.email]
+        );
+        await client.execute(
+          `INSERT INTO users (id, tenant_id, username, name, role, password, email, is_active)
+           VALUES ($1, $2, $3, $4, 'admin', $5, $6, TRUE)`,
+          [userId, tenantId, data.username, data.name, hashedPassword, data.email]
+        );
+        await this.createSessionWithClient(client, userId, tenantId, token, null);
+      });
 
-    // Seed enterprise Chart of Accounts for new tenant
-    try {
-      await getCoaSeedService().seedDefaultChartOfAccounts(tenantId);
-    } catch (err) {
-      console.warn('CoA seed failed for new tenant (non-fatal):', err);
-    }
+      // Seed enterprise Chart of Accounts for new tenant
+      try {
+        await getCoaSeedService().seedDefaultChartOfAccounts(tenantId);
+      } catch (err) {
+        console.warn('CoA seed failed for new tenant (non-fatal):', err);
+      }
 
-    return { token, tenantId, userId, username: data.username, role: 'admin', name: data.name };
+      return { token, tenantId, userId, username: data.username, role: 'admin', name: data.name };
+    });
   }
 
   async login(data: { username: string; password: string; orgId?: string; posClient?: boolean }) {
-    const users = await this.db.query(
-      `SELECT u.id, u.tenant_id, u.username, u.name, u.role, u.password, u.is_active
-       FROM users u WHERE u.username = $1`,
-      [data.username]
-    );
-
-    if (users.length === 0) {
+    if (typeof data.username !== 'string' || typeof data.password !== 'string' ||
+        (data.orgId != null && typeof data.orgId !== 'string')) {
       throw new Error('Invalid username or password');
     }
 
-    const activeUsers = users.filter((u: { is_active: boolean }) => u.is_active);
-    const passwordMatches: typeof users = [];
-    for (const user of activeUsers) {
-      const valid = await bcrypt.compare(data.password, user.password);
-      if (valid) passwordMatches.push(user);
-    }
+    // Resolve only public organization metadata before accessing protected rows.
+    // An omitted company is unambiguous only for a single-tenant installation.
+    const org = data.orgId?.trim();
+    const candidates = org
+      ? await this.db.query<{ id: string }>(
+          'SELECT id FROM tenants WHERE id = $1 OR slug = $1 LIMIT 2', [org])
+      : await this.db.query<{ id: string }>('SELECT id FROM tenants LIMIT 2');
+    if (candidates.length > 1) throw new Error('Select your company before signing in.');
+    const tenantId = candidates[0]?.id;
+    if (!tenantId) throw new Error('Invalid username or password');
 
-    if (passwordMatches.length === 0) {
-      const hasInactive = users.some((u: { is_active: boolean }) => !u.is_active);
-      if (hasInactive && users.every((u: { is_active: boolean }) => !u.is_active)) {
-        throw new Error('Account is deactivated. Contact your administrator.');
-      }
-      throw new Error('Invalid username or password');
-    }
-
-    let matchedUser: (typeof users)[0] | null = null;
-
-    if (data.orgId) {
-      matchedUser = passwordMatches.find((u: { tenant_id: string }) => u.tenant_id === data.orgId) ?? null;
-      if (!matchedUser) {
-        throw new Error('User does not belong to this organization or invalid password');
-      }
-    } else if (passwordMatches.length > 1) {
-      // Same username in multiple tenants — never pick an arbitrary tenant (cross-tenant data leak).
-      throw new Error(
-        'This username exists in more than one company. Select your company on the login page, then sign in again.'
+    return runWithTenantContext({ tenantId }, async () => {
+      const [matchedUser] = await this.db.query(
+        `SELECT id, tenant_id, username, name, role, password, is_active
+         FROM users WHERE username = $1 AND tenant_id = $2`,
+        [data.username, tenantId]
       );
-    } else {
-      matchedUser = passwordMatches[0];
-    }
-
-    const posClient = Boolean(data.posClient);
-    let lastErr: unknown = null;
-    for (let attempt = 0; attempt < 4; attempt++) {
-      try {
-        return await this.completeLoginAfterPasswordOk(matchedUser, posClient);
-      } catch (e) {
-        lastErr = e;
-        if (posClient && isUniqueViolation(e) && attempt < 3) continue;
-        throw e;
+      if (!matchedUser?.is_active || matchedUser.tenant_id !== tenantId ||
+          !matchedUser.password || !(await bcrypt.compare(data.password, matchedUser.password))) {
+        throw new Error('Invalid username or password');
       }
-    }
-    throw lastErr instanceof Error ? lastErr : new Error('Login failed');
+
+      const posClient = Boolean(data.posClient);
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        try {
+          return await this.completeLoginAfterPasswordOk(matchedUser, posClient);
+        } catch (e) {
+          lastErr = e;
+          if (posClient && isUniqueViolation(e) && attempt < 3) continue;
+          throw e;
+        }
+      }
+      throw lastErr instanceof Error ? lastErr : new Error('Login failed');
+    });
   }
 
   /**
@@ -216,9 +208,18 @@ export class AuthService {
     return null;
   }
 
-  async logout(userId: string, tenantId: string) {
-    await this.db.execute('DELETE FROM user_sessions WHERE user_id = $1 AND tenant_id = $2', [userId, tenantId]);
-    await this.db.execute('UPDATE users SET login_status = FALSE WHERE id = $1 AND tenant_id = $2', [userId, tenantId]);
+  async logout(userId: string, tenantId: string, token: string) {
+    return runWithTenantContext({ tenantId, userId }, () =>
+      this.db.transaction(async (client) => {
+        const deleted = await client.query(
+          'DELETE FROM user_sessions WHERE user_id = $1 AND tenant_id = $2 AND token = $3 RETURNING id',
+          [userId, tenantId, token]
+        );
+        if (deleted.length) {
+          await client.execute('UPDATE users SET login_status = FALSE WHERE id = $1 AND tenant_id = $2', [userId, tenantId]);
+        }
+      })
+    );
   }
 
   /** Public list of tenants for login company picker (no auth). */
@@ -257,10 +258,10 @@ export class AuthService {
     let branch_name: string | null = null;
     const bid = (branchId || '').trim();
     if (bid) {
-      const branches = await this.db.query(
+      const branches = await runWithTenantContext({ tenantId: row.id }, () => this.db.query(
         `SELECT name FROM shop_branches WHERE id = $1 AND tenant_id = $2 LIMIT 1`,
         [bid, row.id]
-      );
+      ));
       if (branches.length > 0) {
         branch_name = (branches[0] as { name: string }).name;
       }
@@ -279,22 +280,7 @@ export class AuthService {
     return jwt.sign(
       { userId, tenantId, username, role },
       process.env.JWT_SECRET!,
-      { expiresIn: JWT_EXPIRY }
-    );
-  }
-
-  private async createSession(userId: string, tenantId: string, token: string, posTerminalId: string | null) {
-    const sessionId = generateId('session');
-    const expiresAt = new Date();
-    expiresAt.setDate(expiresAt.getDate() + 30);
-
-    await this.db.execute(
-      `INSERT INTO user_sessions (id, user_id, tenant_id, token, expires_at, last_activity, pos_terminal_id)
-       VALUES ($1, $2, $3, $4, $5, NOW(), $6)
-       ON CONFLICT (user_id, tenant_id)
-       DO UPDATE SET token = EXCLUDED.token, expires_at = EXCLUDED.expires_at, last_activity = NOW(),
-         pos_terminal_id = EXCLUDED.pos_terminal_id`,
-      [sessionId, userId, tenantId, token, expiresAt, posTerminalId]
+      { expiresIn: JWT_EXPIRY, jwtid: randomUUID() }
     );
   }
 

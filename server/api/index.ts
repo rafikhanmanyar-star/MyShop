@@ -67,7 +67,7 @@ app.use(timeout('30s'));
 app.use(express.json({ limit: '10mb' }));
 
 app.use((req, _res, next) => {
-  console.log(`[${new Date().toISOString()}] ${req.method} ${req.url}`);
+  console.log(`[${new Date().toISOString()}] ${req.method} ${req.path}`);
   next();
 });
 
@@ -216,7 +216,8 @@ async function start() {
       await runMigrations();
       console.log('✅ Migrations complete');
       try {
-        await getPlatformAuthService().ensureDefaultSuperAdmin();
+        // Cloud administrators are provisioned separately, never from built-in credentials.
+        if (dbService.getType() === 'sqlite') await getPlatformAuthService().ensureDefaultSuperAdmin();
       } catch (seedErr) {
         console.warn(
           '⚠️ Platform super admin seed skipped:',
