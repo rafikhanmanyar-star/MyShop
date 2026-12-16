@@ -1,3 +1,4 @@
+import { shopCodeLogin } from '../config/shopCodeLogin';
 import { getApiBaseUrl } from '../config/apiUrl';
 import { getAppContext } from './appContext';
 import { debugTrace, perfMark, perfMeasure } from '../utils/perfTrace';
@@ -84,14 +85,17 @@ class ApiClient {
       ...options.headers,
     };
 
-    if (this.token) {
-      (headers as Record<string, string>)['Authorization'] = `Bearer ${this.token}`;
-    }
-    if (this.tenantId) {
-      (headers as Record<string, string>)['x-org-id'] = this.tenantId;
-    }
-    if (this.branchId) {
-      (headers as Record<string, string>)['x-branch-id'] = this.branchId;
+    // Never attach a previous shop's bearer token or branch to a fresh web login.
+    if (!(shopCodeLogin && endpoint === '/auth/login')) {
+      if (this.token) {
+        (headers as Record<string, string>)['Authorization'] = `Bearer ${this.token}`;
+      }
+      if (this.tenantId) {
+        (headers as Record<string, string>)['x-org-id'] = this.tenantId;
+      }
+      if (this.branchId) {
+        (headers as Record<string, string>)['x-branch-id'] = this.branchId;
+      }
     }
 
     try {

@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, type ReactNode } from 'react';
+import { shopCodeLogin } from '../config/shopCodeLogin';
 import { apiClient } from '../services/apiClient';
 import { authApi, type LoginResponse } from '../services/authApi';
 import { getAppContext, setAppContext } from '../services/appContext';
@@ -105,6 +106,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       org_id: orgId,
       pos_client: isPosDesktopClient(),
     });
+    if (shopCodeLogin && (!result.token || !result.tenantId || !result.userId || !result.role)) {
+      throw new Error('The server returned an incomplete sign-in response. Please try again.');
+    }
     apiClient.setAuth(result.token, result.tenantId);
 
     if (result.posTerminalId) {
@@ -123,7 +127,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     // Persist branch context: if we had QR branch for this org, keep it and set API client
     const ctx = getAppContext();
-    if (ctx.branch_id && ctx.organization_id === result.tenantId) {
+    if (shopCodeLogin) {
+      setAppContext({ organization_id: result.tenantId, branch_id: null, selected_by_qr: false });
+      apiClient.setBranchId(null);
+    } else if (ctx.branch_id && ctx.organization_id === result.tenantId) {
       apiClient.setBranchId(ctx.branch_id);
     } else if (ctx.organization_id !== result.tenantId) {
       setAppContext({ organization_id: result.tenantId, branch_id: null, selected_by_qr: false });

@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useLocation } from 'react-router-dom';
+import { shopCodeLogin } from '../config/shopCodeLogin';
 import { useAuth } from '../context/AuthContext';
 import { Store, Eye, EyeOff, Building2 } from 'lucide-react';
 import { getLoginOrgParamsFromUrl } from '../utils/urlParams';
@@ -16,6 +17,7 @@ function orgOptionLabel(row: PublicOrganizationListItem): string {
 export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: () => void }) {
   const { login } = useAuth();
   const location = useLocation();
+  const [shopCode, setShopCode] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -42,6 +44,11 @@ export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: 
 
   useEffect(() => {
     const { org_id, branch_id } = getLoginOrgParamsFromUrl();
+    if (shopCodeLogin) {
+      // A link may suggest a shop code. Only a successful login sets tenant context.
+      setShopCode(org_id?.toLowerCase() ?? '');
+      return;
+    }
     if (org_id) {
       if (branch_id) {
         setAppContext({ organization_id: org_id, branch_id, selected_by_qr: true });
@@ -58,6 +65,7 @@ export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: 
   }, [location.pathname, location.search]);
 
   useEffect(() => {
+    if (shopCodeLogin) return;
     let cancelled = false;
     setOrgsLoading(true);
     setOrgsLoadFailed(false);
@@ -78,13 +86,14 @@ export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: 
   }, []);
 
   useEffect(() => {
-    if (orgsLoading || organizations.length !== 1 || effectiveOrgId) return;
+    if (shopCodeLogin || orgsLoading || organizations.length !== 1 || effectiveOrgId) return;
     const id = organizations[0].id;
     setEffectiveOrgId(id);
     setAppContext({ organization_id: id });
   }, [orgsLoading, organizations, effectiveOrgId]);
 
   useEffect(() => {
+    if (shopCodeLogin) return;
     if (!effectiveOrgId) {
       setOrgInfo(null);
       setOrgLookupFailed(false);
@@ -134,16 +143,24 @@ export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    if (organizations.length > 0 && !effectiveOrgId) {
+    const code = shopCode.trim().toLowerCase();
+    if (shopCodeLogin && (!/^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/.test(code) || code.includes('--'))) {
+      setError('Enter a shop code with 3–48 letters, numbers or single internal hyphens.');
+      return;
+    }
+    if (!shopCodeLogin && organizations.length > 0 && !effectiveOrgId) {
       setError('Please select a company to sign in to.');
       return;
     }
     setLoading(true);
     try {
-      const ctx = getAppContext();
-      await login(username, password, ctx.organization_id || undefined);
+      await login(username, password, shopCodeLogin ? code : getAppContext().organization_id || undefined);
     } catch (err: any) {
-      setError(err.error || err.message || 'Login failed');
+      if (shopCodeLogin && err.status === 401) {
+        setError('Check your shop code, username and password.');
+      } else {
+        setError(err.error || err.message || 'Login failed');
+      }
     } finally {
       setLoading(false);
     }
@@ -171,41 +188,43 @@ export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: 
         <div className="rounded-2xl border border-border bg-card p-8 text-card-foreground shadow-erp-md">
           <h2 className="mb-2 text-xl font-semibold text-foreground">Sign in to your account</h2>
 
-          <div className="mb-4">
-            <label className="mb-1 block text-sm font-medium text-foreground">Company</label>
-            {orgsLoading && (
-              <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-sm text-muted-foreground">
-                <span className="inline-block h-4 w-4 animate-pulse rounded-full bg-muted-foreground/30" />
-                Loading companies…
-              </div>
-            )}
-            {!orgsLoading && orgsLoadFailed && (
-              <p className="text-sm text-muted-foreground">
-                Could not load the company list. You can still sign in if your administrator gave you a link with{' '}
-                <code className="rounded bg-muted px-1 py-0.5 text-xs">?org=…</code> in the URL.
-              </p>
-            )}
-            {!orgsLoading && !orgsLoadFailed && organizations.length > 0 && (
-              <select
-                value={effectiveOrgId ?? ''}
-                onChange={(e) => handleOrgSelect(e.target.value)}
-                className="input w-full"
-                aria-label="Select company"
-              >
-                <option value="">Select a company…</option>
-                {organizations.map((row) => (
-                  <option key={row.id} value={row.id}>
-                    {orgOptionLabel(row)}
-                  </option>
-                ))}
-              </select>
-            )}
-            {!orgsLoading && !orgsLoadFailed && organizations.length === 0 && (
-              <p className="text-sm text-muted-foreground">
-                No companies are registered yet. Use registration or a sign-in link from your administrator.
-              </p>
-            )}
-          </div>
+          {!shopCodeLogin && (
+            <div className="mb-4">
+              <label className="mb-1 block text-sm font-medium text-foreground">Company</label>
+              {orgsLoading && (
+                <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-sm text-muted-foreground">
+                  <span className="inline-block h-4 w-4 animate-pulse rounded-full bg-muted-foreground/30" />
+                  Loading companies…
+                </div>
+              )}
+              {!orgsLoading && orgsLoadFailed && (
+                <p className="text-sm text-muted-foreground">
+                  Could not load the company list. You can still sign in if your administrator gave you a link with{' '}
+                  <code className="rounded bg-muted px-1 py-0.5 text-xs">?org=…</code> in the URL.
+                </p>
+              )}
+              {!orgsLoading && !orgsLoadFailed && organizations.length > 0 && (
+                <select
+                  value={effectiveOrgId ?? ''}
+                  onChange={(e) => handleOrgSelect(e.target.value)}
+                  className="input w-full"
+                  aria-label="Select company"
+                >
+                  <option value="">Select a company…</option>
+                  {organizations.map((row) => (
+                    <option key={row.id} value={row.id}>
+                      {orgOptionLabel(row)}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {!orgsLoading && !orgsLoadFailed && organizations.length === 0 && (
+                <p className="text-sm text-muted-foreground">
+                  No companies are registered yet. Use registration or a sign-in link from your administrator.
+                </p>
+              )}
+            </div>
+          )}
 
           {orgLoading && (
             <div className="mb-4 flex items-center gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-sm text-muted-foreground">
@@ -244,16 +263,33 @@ export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: 
           )}
 
           {error && (
-            <div className="mb-4 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">
+            <div role="alert" className="mb-4 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">
               {error}
             </div>
           )}
 
           <form onSubmit={handleSubmit} className="space-y-4">
+            {shopCodeLogin && (
+              <div>
+                <label htmlFor="shop-code" className="mb-1 block text-sm font-medium text-foreground">Shop code</label>
+                <input
+                  id="shop-code"
+                  className="input"
+                  value={shopCode}
+                  onChange={(e) => setShopCode(e.target.value)}
+                  autoCapitalize="none"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="Enter your shop code"
+                  required
+                />
+              </div>
+            )}
             <div>
-              <label className="mb-1 block text-sm font-medium text-foreground">Username</label>
+              <label htmlFor="login-username" className="mb-1 block text-sm font-medium text-foreground">Username</label>
               <input
                 type="text"
+                id="login-username"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 required
@@ -263,10 +299,11 @@ export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: 
               />
             </div>
             <div>
-              <label className="mb-1 block text-sm font-medium text-foreground">Password</label>
+              <label htmlFor="login-password" className="mb-1 block text-sm font-medium text-foreground">Password</label>
               <div className="relative">
                 <input
                   type={showPassword ? 'text' : 'password'}
+                  id="login-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   required
@@ -276,6 +313,7 @@ export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: 
                 />
                 <button
                   type="button"
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
                   onClick={() => setShowPassword(!showPassword)}
                   className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground transition-colors hover:text-foreground"
                 >
@@ -292,16 +330,18 @@ export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: 
             </button>
           </form>
 
-          <div className="mt-6 text-center">
-            <span className="text-sm text-muted-foreground">Don&apos;t have an account? </span>
-            <button
-              type="button"
-              onClick={onSwitchToRegister}
-              className="text-sm font-medium text-primary hover:underline"
-            >
-              Create one
-            </button>
-          </div>
+          {!shopCodeLogin && (
+            <div className="mt-6 text-center">
+              <span className="text-sm text-muted-foreground">Don&apos;t have an account? </span>
+              <button
+                type="button"
+                onClick={onSwitchToRegister}
+                className="text-sm font-medium text-primary hover:underline"
+              >
+                Create one
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </div>

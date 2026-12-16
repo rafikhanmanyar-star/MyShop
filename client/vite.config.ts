@@ -87,7 +87,8 @@ export default defineConfig(({ command, mode }) => {
           navigateFallback: 'index.html',
           navigateFallbackAllowlist: [/^\//],
           navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//],
-          runtimeCaching: [
+          // Keep the shell precache, but never replay a previous shop's API or upload responses.
+          runtimeCaching: env.VITE_SHOP_CODE_LOGIN === 'true' ? [] : [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
