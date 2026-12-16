@@ -19,7 +19,7 @@ export default function LegalDocument({
   sections,
   lastUpdated = 'May 22, 2026',
 }: LegalDocumentProps) {
-  const lastUpdatedIso = '2026-05-22';
+  const lastUpdatedIso = new Date(lastUpdated + ' UTC').toISOString().slice(0, 10);
 
   return (
     <article className="py-12 sm:py-16">
@@ -65,7 +65,7 @@ export default function LegalDocument({
         <p className="mt-10 text-sm text-muted">
           Questions?{' '}
           <Link href="/contact" className="font-semibold text-primary hover:text-primary/80">
-            Contact oBo Store customer support
+            Contact OBO Stores customer support
           </Link>
         </p>
       </div>

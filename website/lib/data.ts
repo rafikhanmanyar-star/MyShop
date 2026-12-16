@@ -1,17 +1,11 @@
 export const siteConfig = {
-  name: 'oBo Store',
+  name: 'OBO Stores',
   shortName: 'oBo',
-  brand: 'oBo Store',
-  title: 'oBo Store | Smart Grocery Store in B-17 Islamabad',
-  description:
-    'Order groceries, snacks, drinks, dairy, frozen items, and household essentials from oBo Store in B-17 Islamabad. Install our smart PWA for fast delivery, real-time tracking, secure ordering, and smart shopping utilities.',
-  ogDescription:
-    'Fast grocery delivery and smart shopping in B-17 Islamabad. Order snacks, dairy, frozen items, and household essentials with real-time tracking.',
-  pwaDescription:
-    'Install the oBo Store smart grocery app to order from FMC B-17 Kohsar Plaza with real-time tracking, budget tools, and fast delivery across B-17 Islamabad.',
-  url: 'https://www.obostore.com',
-  /** Live grocery PWA / shop (Install CTA destination) */
-  shopUrl: 'https://obostores-shop.pages.dev/',
+  brand: 'OBO Stores',
+  title: 'OBO Stores | Groceries in B-17, Islamabad',
+  description: 'Call +92 341 9493062 to order groceries and household essentials from OBO Stores, Kohsar Plaza, Main Boulevard, B-17, Islamabad.',
+  ogDescription: 'Order groceries by phone or visit OBO Stores at Kohsar Plaza in B-17, Islamabad.',
+  url: 'https://obostores.com',
   logo: '/logo-brand.png',
   schemaAddress: 'FMC B-17 Kohsar Plaza Main Boulevard, Islamabad, Pakistan',
   schemaAreaServed: ['B-17 Islamabad', 'FMC B-17', 'Kohsar Plaza', 'Main Boulevard'] as const,
@@ -25,33 +19,20 @@ export const siteConfig = {
   countryCode: 'PK',
   phone: '+92 341 9493062',
   phoneE164: '+923419493062',
-  email: 'support@obostore.com',
-  promoCode: 'OBOFIRST',
-  themeColor: '#1F7A63',
+  themeColor: '#B91C1C',
   backgroundColor: '#FFFFFF',
   hours: 'Open Daily 9:00 AM – 11:00 PM',
   mapsUrl:
     'https://www.google.com/maps/search/?api=1&query=FMC+B-17+Kohsar+Plaza%2C+Main+Boulevard%2C+Sector+B-17%2C+Islamabad',
-  geo: {
-    latitude: 33.681,
-    longitude: 72.819,
-  },
-  areaServed: [
-    'FMC B-17',
-    'Multi Gardens B-17',
-    'Gulberg Greens',
-    'MPCHS B-17',
-    'Sector B-17 Islamabad',
-    'Main Boulevard B-17',
-  ],
+  areaServed: ['FMC B-17', 'Multi Gardens B-17', 'MPCHS B-17', 'Main Boulevard B-17'],
   sameAs: [] as string[],
 } as const;
 
 export const seoKeywords = [
-  'oBo Store',
+  'OBO Stores',
   'grocery store Islamabad',
   'grocery delivery B-17',
-  'smart grocery app',
+  'phone orders B-17',
   'household essentials Islamabad',
   'dairy and frozen items',
   'online grocery store Pakistan',
@@ -59,8 +40,8 @@ export const seoKeywords = [
 
 export const navLinks = [
   { label: 'Home', href: '/' },
-  { label: 'Features', href: '/features' },
-  { label: 'Utilities', href: '/utilities' },
+  { label: 'Groceries', href: '/features' },
+  { label: 'How to order', href: '/#order' },
   { label: 'About Us', href: '/about' },
   { label: 'FAQ', href: '/#faq' },
   { label: 'Contact', href: '/contact' },
@@ -161,7 +142,7 @@ export const utilities = [
 export const howItWorksLandingSteps = [
   {
     step: 1,
-    title: 'Install oBo Store',
+    title: 'Install OBO Stores',
     description: 'Add the PWA to your home screen for fast, app-like ordering.',
   },
   {
@@ -204,7 +185,7 @@ export const howItWorksSteps = [
   },
   {
     step: 6,
-    title: 'Install oBo Store',
+    title: 'Install OBO Stores',
     description: 'Add to home screen for a fast, app-like PWA experience.',
   },
 ] as const;
@@ -227,37 +208,20 @@ export const productCategories = [
 
 export const faqItems = [
   {
-    question: 'Where is oBo Store located?',
-    answer:
-      'oBo Store is located at FMC B-17 Kohsar Plaza Main Boulevard, Sector B-17, Islamabad, Pakistan.',
+    question: 'Can I order online?',
+    answer: `Online ordering is paused while we update the shop. Call ${siteConfig.phone} to place your order. You do not need an account.`,
   },
   {
-    question: 'Does oBo Store offer grocery delivery?',
-    answer:
-      'Yes. oBo Store offers grocery delivery in B-17 Islamabad through its smart PWA with fast delivery and real-time order tracking.',
+    question: 'Can I get delivery in B-17?',
+    answer: 'Tell us your street and block when you call. We’ll check availability, timing and any delivery charge before you confirm.',
   },
   {
-    question: 'What products are available at oBo Store?',
-    answer:
-      'oBo Store stocks groceries, snacks, drinks, dairy products, frozen items, household essentials, and daily-use products.',
+    question: 'How can I check a price or brand?',
+    answer: 'Tell us the product, brand and pack size. We’ll check the shelf and confirm the price with you by phone.',
   },
   {
-    question: 'Can I install oBo Store like an app?',
-    answer:
-      'Yes. oBo Store is a PWA, so you can install it on your phone and use it like an app without Google Play or the App Store.',
-  },
-  {
-    question: 'Can I track my order?',
-    answer: 'Yes. The oBo Store PWA lets customers track orders in real time from Kohsar Plaza to their doorstep.',
-  },
-  {
-    question: 'Does oBo Store offer returns?',
-    answer: 'Yes. oBo Store provides an easy return option for eligible products.',
-  },
-  {
-    question: 'Does oBo Store sell fruits and vegetables?',
-    answer:
-      'No. oBo Store focuses on packaged groceries, household essentials, snacks, drinks, dairy, and frozen items.',
+    question: 'How do I request a return?',
+    answer: 'Call the store with your receipt or order number and tell us what happened. Keep the product and packaging while we check eligibility.',
   },
 ] as const;
 

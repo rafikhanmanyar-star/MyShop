@@ -10,7 +10,7 @@ const sections = [
   {
     heading: 'Use of the service',
     paragraphs: [
-      'By using the oBo Store website or PWA, you agree to these terms. You must provide accurate contact and delivery information and use the service only for lawful personal shopping purposes.',
+      'By using the OBO Stores website or PWA, you agree to these terms. You must provide accurate contact and delivery information and use the service only for lawful personal shopping purposes.',
     ],
   },
   {
@@ -22,13 +22,13 @@ const sections = [
   {
     heading: 'PWA installation',
     paragraphs: [
-      'Installing the oBo Store PWA adds a shortcut to your device. You are responsible for keeping your device secure and for any orders placed through your installed app session.',
+      'Installing the OBO Stores PWA adds a shortcut to your device. You are responsible for keeping your device secure and for any orders placed through your installed app session.',
     ],
   },
   {
     heading: 'Limitation of liability',
     paragraphs: [
-      'oBo Store is not liable for indirect damages arising from service interruptions, third-party payment failures, or events outside our reasonable control. Our liability is limited to the value of the affected order where permitted by law.',
+      'OBO Stores is not liable for indirect damages arising from service interruptions, third-party payment failures, or events outside our reasonable control. Our liability is limited to the value of the affected order where permitted by law.',
     ],
   },
 ];
@@ -44,7 +44,7 @@ export default function TermsAndConditionsPage() {
       />
       <LegalDocument
         title="Terms and Conditions"
-        intro="These terms govern your use of the oBo Store website, progressive web app (PWA), and OBO Stores Android app on Google Play. Please read them before placing an order."
+        intro="These terms govern your use of the OBO Stores website, progressive web app (PWA), and OBO Stores Android app on Google Play. Please read them before placing an order."
         sections={sections}
       />
     </SiteShell>

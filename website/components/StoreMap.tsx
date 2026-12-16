@@ -17,7 +17,7 @@ export default function StoreMap() {
         allowFullScreen
       />
       <figcaption className="sr-only">
-        Map showing oBo Store at {siteConfig.address}, {siteConfig.addressLine2}
+        Map showing OBO Stores at {siteConfig.address}, {siteConfig.addressLine2}
       </figcaption>
     </figure>
   );

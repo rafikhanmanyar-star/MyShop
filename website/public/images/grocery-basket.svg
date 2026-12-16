@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 480">
+  <defs>
+    <linearGradient id="red" x2="0.3" y2="1">
+      <stop stop-color="#ff443e"/><stop offset="1" stop-color="#ca1723"/>
+    </linearGradient>
+    <linearGradient id="bread" x2="1" y2=".2">
+      <stop stop-color="#d66c23"/><stop offset=".47" stop-color="#ffc651"/><stop offset="1" stop-color="#e8852a"/>
+    </linearGradient>
+    <pattern id="dots" width="12" height="12" patternUnits="userSpaceOnUse"><circle cx="4" cy="4" r="2" fill="#eb9c55"/></pattern>
+    <path id="star" d="M0-18 Q2 0 17 0 Q2 2 0 18 Q-2 2 -17 0 Q-2-2 0-18"/>
+    <g id="leaf">
+      <path d="M0 0 Q-51-36-20-93 Q24-52 0 0" fill="#207052"/>
+      <path d="M3 9 Q-12-31-15-69" stroke="#8cc879" stroke-width="3" fill="none"/>
+    </g>
+    <g id="groove"><rect x="-8" y="-35" width="16" height="70" rx="8" fill="#941729"/><path d="M-8 26a8 8 0 0 0 16 0" stroke="#fc6661" stroke-width="3" fill="none"/></g>
+  </defs>
+  <circle cx="301" cy="235" r="211" fill="#ffdf98"/>
+  <circle cx="173" cy="184" r="111" fill="url(#dots)"/>
+  <circle cx="428" cy="150" r="74" fill="#fff1b9"/>
+  <ellipse cx="295" cy="433" rx="234" ry="17" fill="#f3d5b4"/>
+  <g fill="#e9312c"><use href="#star" x="85" y="131"/><use href="#star" x="519" y="283"/><use href="#star" x="387" y="48"/></g>
+  <g stroke="#e69316" stroke-linecap="round" stroke-width="7">
+    <path d="M468 90l10-21m7 40 26-18m-19 38 20-2M66 234l-21-15m20 35-20 2"/>
+  </g>
+  <path d="M121 258q5-49 51-49h247q51 0 55 49" fill="#8e192b"/>
+  <!-- A loaf, a carton of milk, pantry goods and greens -->
+  <g transform="translate(202 286) rotate(-24)">
+    <rect x="-37" y="-221" width="77" height="255" rx="39" fill="url(#bread)"/>
+    <path d="M-27-167q9-24 53-25-6 18-53 25m0 46q9-24 53-25-6 18-53 25m0 46q9-24 53-25-6 18-53 25" fill="#fff2b7"/>
+  </g>
+  <g transform="translate(265 169) rotate(-7)">
+    <path d="M-58 0l33-44h72l-17 44v119h-88" fill="#fffcf4"/>
+    <path d="M-25-43v-18h72v18L30 0h-88l33-43" fill="#3b93d6"/>
+    <path d="M47-43L68 0v116l-38 3V0Z" fill="#1a5493"/>
+    <path d="M-25-43h72M38-31H-21" stroke="#abe3ff" stroke-width="3"/>
+    <path d="M-58 83q20-17 42-6t46-5v46h-88" fill="#54b4ed"/>
+    <path d="M-13 12q-34 46 0 49 34-3 0-49" fill="#1d76bf"/>
+    <path d="M-22 42q-1 8 6 10" fill="none" stroke="white" stroke-width="4" stroke-linecap="round"/>
+  </g>
+  <g transform="translate(405 210)">
+    <use href="#leaf" transform="rotate(5) scale(1.36)"/>
+    <use href="#leaf" transform="rotate(44) scale(1.22)"/>
+    <use href="#leaf" transform="rotate(82) scale(1.15)"/>
+    <use href="#leaf" transform="rotate(-18)"/>
+  </g>
+  <g transform="translate(398 203) rotate(14)">
+    <path d="M-61-18L68-18Q59 3 65 29L73 103H-65L-54 30Z" fill="#017778"/>
+    <path d="M-60-9H67M-55 0H62" stroke="#43b69c" stroke-width="3"/>
+    <circle cx="3" cy="48" r="40" fill="#ffcd50"/>
+    <path d="M3 22v54M3 46l-14-13M3 55l17-16M3 65l-19-17" stroke="#99521c" stroke-width="5" stroke-linecap="round"/>
+  </g>
+  <g transform="translate(169 260)">
+    <circle r="51" fill="#ff8619"/>
+    <path d="M0-47q-33-50-67-34 22 41 67 34" fill="#258353"/>
+    <path d="M-3-44l8-20" stroke="#493219" stroke-width="6" stroke-linecap="round"/>
+    <path d="M-34-18l4-6m5 12 4-6" stroke="#ffcf4d" stroke-width="4" stroke-linecap="round"/>
+  </g>
+  <g transform="translate(311 257)">
+    <path d="M0-36c-67-30-68 75-10 75H9c57 0 53-104-9-75" fill="#dc2839"/>
+    <path d="M0-28q0-25-14-35" stroke="#643426" stroke-width="6" fill="none"/>
+    <path d="M0-37q9-32 43-27Q34-38 0-37" fill="#459458"/>
+  </g>
+  <!-- Basket and handles -->
+  <path d="M105 265h380l-32 140q-5 23-32 23H169q-27 0-32-23Z" fill="url(#red)"/>
+  <path d="M112 286h368l-3 15H115Z" fill="#af182c"/>
+  <rect x="88" y="250" width="416" height="40" rx="16" fill="#ed2c33"/>
+  <path d="M110 257h368" stroke="#ff7267" stroke-width="5" stroke-linecap="round"/>
+  <g stroke="#172840" fill="none" stroke-width="15" stroke-linecap="round">
+    <path d="M147 270L259 149q9-10 22-10h28q12 0 22 10l111 121"/>
+  </g>
+  <rect x="249" y="125" width="92" height="28" rx="14" fill="#253e58"/>
+  <circle cx="147" cy="270" r="6" fill="#ffc648"/><circle cx="442" cy="270" r="6" fill="#ffc648"/>
+  <g transform="translate(295 357)">
+    <use href="#groove" transform="translate(-126) rotate(-10)"/><use href="#groove" transform="translate(-96) rotate(-7)"/>
+    <use href="#groove" transform="translate(126) rotate(10)"/><use href="#groove" transform="translate(96) rotate(7)"/>
+    <g stroke="#fff9e9" stroke-width="13" fill="none">
+      <circle cx="-36" r="18"/><circle r="18"/><circle cx="36" r="18"/><path d="M-18 0V-48"/>
+    </g>
+  </g>
+</svg>

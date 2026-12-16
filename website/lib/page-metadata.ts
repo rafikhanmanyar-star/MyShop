@@ -11,10 +11,10 @@ type PageMetadataInput = {
 };
 
 const defaultOgImage = {
-  url: absoluteUrl('/images/hero-home.png'),
-  width: 685,
-  height: 617,
-  alt: 'oBo Store grocery delivery app for B-17 Islamabad',
+  url: absoluteUrl('/android-chrome-512x512.png'),
+  width: 512,
+  height: 512,
+  alt: 'OBO Stores, B-17 Islamabad',
 };
 
 /**
@@ -53,7 +53,7 @@ export function createPageMetadata({
       images: [defaultOgImage],
     },
     twitter: {
-      card: 'summary_large_image',
+      card: 'summary',
       title,
       description: openGraphDescription,
       images: [defaultOgImage.url],

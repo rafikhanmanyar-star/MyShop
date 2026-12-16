@@ -1,18 +1,26 @@
 {
   "id": "/",
-  "name": "oBo Store",
+  "name": "OBO Stores",
   "short_name": "oBo",
-  "description": "Smart grocery store in B-17 Islamabad. Order snacks, dairy, frozen items, and household essentials with fast delivery and real-time tracking.",
+  "description": "Call to order groceries from OBO Stores in B-17, Islamabad.",
   "lang": "en-PK",
   "dir": "ltr",
   "start_url": "/?source=pwa",
   "scope": "/",
   "display": "standalone",
-  "display_override": ["standalone", "minimal-ui", "browser"],
+  "display_override": [
+    "standalone",
+    "minimal-ui",
+    "browser"
+  ],
   "background_color": "#FFFFFF",
-  "theme_color": "#1F7A63",
+  "theme_color": "#B91C1C",
   "orientation": "portrait-primary",
-  "categories": ["shopping", "food", "lifestyle"],
+  "categories": [
+    "shopping",
+    "food",
+    "lifestyle"
+  ],
   "prefer_related_applications": false,
   "icons": [
     {
@@ -38,22 +46,6 @@
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "maskable"
-    }
-  ],
-  "shortcuts": [
-    {
-      "name": "Order groceries",
-      "short_name": "Order",
-      "description": "Start a new grocery order",
-      "url": "/?source=shortcut-order",
-      "icons": [{ "src": "/android-chrome-192x192.png", "sizes": "192x192", "type": "image/png" }]
-    },
-    {
-      "name": "Store location",
-      "short_name": "Visit",
-      "description": "Directions to FMC B-17 Kohsar Plaza",
-      "url": "/contact?source=shortcut-location",
-      "icons": [{ "src": "/android-chrome-192x192.png", "sizes": "192x192", "type": "image/png" }]
     }
   ]
 }

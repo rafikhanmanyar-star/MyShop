@@ -1,7 +1,7 @@
+import { productCategories } from '@/lib/data';
 import BreadcrumbJsonLd from '@/components/BreadcrumbJsonLd';
 import SiteShell from '@/components/SiteShell';
 import HowItWorks from '@/components/sections/HowItWorks';
-import TopFeatures from '@/components/sections/TopFeatures';
 import FinalCTA from '@/components/sections/FinalCTA';
 import SectionHeading from '@/components/SectionHeading';
 import { createPageMetadata } from '@/lib/page-metadata';
@@ -15,7 +15,7 @@ export default function FeaturesPage() {
       <BreadcrumbJsonLd
         items={[
           { name: 'Home', path: '/' },
-          { name: 'Features', path: '/features' },
+          { name: 'Groceries', path: '/features' },
         ]}
       />
       <section className="bg-background pt-12 sm:pt-16">
@@ -23,12 +23,16 @@ export default function FeaturesPage() {
           <SectionHeading
             level="h1"
             id="features-page-intro"
-            title="Grocery App Features"
-            description="Everything you need for grocery delivery in B-17 Islamabad — from live tracking and fast delivery to secure payments and easy returns at oBo Store."
+            title="Groceries and household essentials"
+            description="Call us to check today’s selection, pack sizes and prices."
           />
+          <ul className="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {productCategories.map(category => (
+              <li key={category} className="rounded-xl bg-[#fff7e9] p-6 text-lg font-semibold">{category}</li>
+            ))}
+          </ul>
         </div>
       </section>
-      <TopFeatures headingLevel="h2" showViewAllLink={false} />
       <HowItWorks />
       <FinalCTA />
     </SiteShell>

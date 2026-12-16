@@ -8,21 +8,6 @@ import { pageMeta } from '@/lib/pages';
 
 export const metadata: Metadata = createPageMetadata(pageMeta.deleteAccount);
 
-const deletionEmailSubject = encodeURIComponent('Account and data deletion request — OBO Stores');
-const deletionEmailBody = encodeURIComponent(
-  [
-    'Please delete my oBo Store / OBO Stores account and associated personal data.',
-    '',
-    'Registered phone number:',
-    'Full name (as on account):',
-    'Shop I order from (if known):',
-    'Reason (optional):',
-    '',
-    'I understand some order records may be kept where required by law.',
-  ].join('\n')
-);
-const deletionMailto = `mailto:${siteConfig.email}?subject=${deletionEmailSubject}&body=${deletionEmailBody}`;
-
 const sections = [
   {
     heading: 'Who can use this page',
@@ -56,12 +41,7 @@ const sections = [
   {
     heading: 'How to request deletion',
     paragraphs: [
-      'Choose one of the following methods. Include the phone number you use to sign in so we can locate your account.',
-    ],
-    listItems: [
-      `Email: send a message to ${siteConfig.email} from the address below (use the button on this page to start an email with the details we need).`,
-      `Phone / WhatsApp: call or message ${siteConfig.phone} during store hours and ask for "account deletion".`,
-      `In store: visit ${siteConfig.address}, ${siteConfig.addressLine2}, and request account deletion at the counter.`,
+      `Call ${siteConfig.phone} during store hours and ask to delete your account and personal data. Tell us the phone number you use to sign in so we can locate the account. Never share a password or one-time code.`,
     ],
   },
   {
@@ -85,22 +65,21 @@ export default function DeleteAccountPage() {
         title="Delete your account and data"
         intro={`Use this page to request deletion of your ${siteConfig.name} customer account and associated personal data. This is the official link for Google Play and our privacy policy.`}
         sections={sections}
-        lastUpdated="May 22, 2026"
+        lastUpdated="December 16, 2026"
       />
 
       <div className="section-container mx-auto max-w-3xl pb-16 sm:pb-20">
         <div className="rounded-2xl border border-primary/20 bg-primary/5 p-6 sm:p-8">
           <h2 className="text-lg font-semibold text-text-dark">Start a deletion request</h2>
           <p className="mt-2 text-sm leading-relaxed text-muted">
-            The fastest way is email. Use the button below — it opens your mail app with a template. Send
-            from an email you can access, and include your registered phone number.
+            Call during store hours and ask for account deletion.
           </p>
           <div className="mt-5 flex flex-col gap-3 sm:flex-row sm:flex-wrap">
             <a
-              href={deletionMailto}
+              href={`tel:${siteConfig.phoneE164}`}
               className="inline-flex items-center justify-center rounded-full bg-primary px-6 py-3 text-sm font-semibold text-white hover:bg-primary/90"
             >
-              Email deletion request
+              Call {siteConfig.phone}
             </a>
             <Link
               href="/contact"
@@ -115,12 +94,6 @@ export default function DeleteAccountPage() {
               Privacy Policy
             </Link>
           </div>
-          <p className="mt-4 text-xs text-muted">
-            Direct email:{' '}
-            <a href={`mailto:${siteConfig.email}`} className="font-medium text-primary hover:text-primary/80">
-              {siteConfig.email}
-            </a>
-          </p>
         </div>
       </div>
     </SiteShell>

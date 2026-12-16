@@ -4,6 +4,8 @@
 
 @layer base {
   html {
+    --font-inter: system-ui;
+    scroll-padding-top: 5rem;
     scroll-behavior: smooth;
   }
 

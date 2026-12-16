@@ -16,7 +16,7 @@ const sections = [
   {
     heading: 'How to request a return',
     paragraphs: [
-      'Contact oBo Store customer support with your order number and photos of the item and packaging. Our team will confirm eligibility and arrange a pickup or in-store return where applicable.',
+      'Contact OBO Stores customer support with your order number and photos of the item and packaging. Our team will confirm eligibility and arrange a pickup or in-store return where applicable.',
     ],
   },
   {
@@ -44,7 +44,7 @@ export default function ReturnPolicyPage() {
       />
       <LegalDocument
         title="Return Policy"
-        intro="This return policy explains how oBo Store handles returns for grocery, household, dairy, and frozen products ordered through our website and PWA."
+        intro="This return policy explains how OBO Stores handles returns for grocery, household, dairy, and frozen products ordered through our website and PWA."
         sections={sections}
       />
     </SiteShell>

@@ -1,10 +1,8 @@
 import Link from 'next/link';
 import { Clock, MapPin, Phone } from '@/components/icons';
-import OptimizedImage from '@/components/OptimizedImage';
 import SectionHeading from '@/components/SectionHeading';
 import StoreMap from '@/components/StoreMap';
 import { siteConfig } from '@/lib/data';
-import { siteImages } from '@/lib/images';
 
 type StoreSectionProps = {
   headingLevel?: 'h1' | 'h2';
@@ -15,27 +13,15 @@ type StoreSectionProps = {
 
 export default function StoreSection({
   headingLevel = 'h2',
-  title = 'Visit Our Physical Store',
-  description = 'Walk in to our FMC B-17 location on Main Boulevard at Kohsar Plaza — the same range you order online, with friendly staff on site.',
+  title = 'Visit OBO Stores',
+  description = 'Find us at Kohsar Plaza on Main Boulevard. Call ahead to check if we have what you need.',
   showContactLink = true,
 }: StoreSectionProps) {
-  const store = siteImages.storeFmcB17;
 
   return (
-    <section className="pb-16 sm:pb-20" aria-labelledby="store-heading">
+    <section className="bg-slate-50 py-12 lg:py-16" aria-labelledby="store-heading">
       <div className="section-container">
-        <div className="grid gap-8 lg:grid-cols-3 lg:items-center">
-          <figure className="overflow-hidden rounded-3xl border border-border bg-white shadow-card">
-            <OptimizedImage
-              src={store.src}
-              alt={store.alt}
-              width={store.width}
-              height={store.height}
-              sizes="(max-width: 1024px) 100vw, 320px"
-              className="h-56 w-full object-cover sm:h-64"
-            />
-          </figure>
-
+        <div className="grid gap-8 lg:grid-cols-2 lg:items-center">
           <div className="lg:px-4">
             <SectionHeading
               level={headingLevel}
@@ -64,14 +50,15 @@ export default function StoreSection({
                   href={`tel:${siteConfig.phone.replace(/\s/g, '')}`}
                   className="text-muted hover:text-primary"
                 >
-                  Call us: {siteConfig.phone}
+                  Call {siteConfig.phone}
                 </a>
               </li>
             </ul>
+            <a href={siteConfig.mapsUrl} className="mt-6 inline-block font-semibold text-cta underline">Get directions on Google Maps</a>
             {showContactLink && (
               <p className="mt-6 text-sm text-muted">
                 <Link href="/contact" className="font-semibold text-primary hover:text-primary/80">
-                  Contact oBo Store for directions, hours, and order support
+                  Contact OBO Stores for directions, hours, and order support
                 </Link>
               </p>
             )}

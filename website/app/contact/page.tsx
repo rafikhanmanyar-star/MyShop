@@ -20,7 +20,7 @@ export default function ContactPage() {
       <FaqJsonLd />
       <StoreSection
         headingLevel="h1"
-        title="Contact oBo Store"
+        title="Contact OBO Stores"
         description="Reach us for orders and support at FMC B-17 Kohsar Plaza, Main Boulevard, Islamabad — or visit our nearby grocery store in person."
         showContactLink={false}
       />

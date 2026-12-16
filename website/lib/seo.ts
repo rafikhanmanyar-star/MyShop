@@ -56,21 +56,14 @@ export function getGroceryStoreSchema() {
     name: siteConfig.name,
     url: siteConfig.url,
     logo: logoImageObject(),
-    image: [logoImageObject(), absoluteUrl('/images/store-fmc-b17.webp')],
+    image: logoImageObject(),
     telephone: siteConfig.phone,
-    email: siteConfig.email,
     priceRange: siteConfig.priceRange,
     address: postalAddress,
     areaServed: areaServedPlaces,
     openingHoursSpecification,
-    geo: {
-      '@type': 'GeoCoordinates',
-      latitude: siteConfig.geo.latitude,
-      longitude: siteConfig.geo.longitude,
-    },
     hasMap: siteConfig.mapsUrl,
     currenciesAccepted: 'PKR',
-    paymentAccepted: 'Cash, Easypaisa, JazzCash',
     description: siteConfig.description,
   };
 }
@@ -85,7 +78,6 @@ export function getOrganizationSchema() {
     url: siteConfig.url,
     logo: logoImageObject(),
     image: logoImageObject(),
-    email: siteConfig.email,
     telephone: siteConfig.phone,
     address: postalAddress,
     sameAs: siteConfig.sameAs,
@@ -93,14 +85,13 @@ export function getOrganizationSchema() {
       '@type': 'ContactPoint',
       contactType: 'customer support',
       telephone: siteConfig.phone,
-      email: siteConfig.email,
       areaServed: 'PK',
       availableLanguage: ['English', 'Urdu'],
     },
   };
 }
 
-/** WebSite — site-level entity with search action */
+/** WebSite — site-level entity */
 export function getWebSiteSchema() {
   return {
     '@type': 'WebSite',
@@ -110,14 +101,6 @@ export function getWebSiteSchema() {
     inLanguage: 'en-PK',
     description: siteConfig.description,
     publisher: { '@id': `${siteConfig.url}/#organization` },
-    potentialAction: {
-      '@type': 'SearchAction',
-      target: {
-        '@type': 'EntryPoint',
-        urlTemplate: absoluteUrl('/?q={search_term_string}'),
-      },
-      'query-input': 'required name=search_term_string',
-    },
   };
 }
 
@@ -224,18 +207,18 @@ export const seoConfig = {
     description: siteConfig.ogDescription,
     images: [
       {
-        url: '/images/hero-home.png',
-        width: 685,
-        height: 617,
-        alt: 'oBo Store grocery delivery app for B-17 Islamabad',
+        url: '/android-chrome-512x512.png',
+        width: 512,
+        height: 512,
+        alt: 'OBO Stores, B-17 Islamabad',
       },
     ],
   },
   twitter: {
-    card: 'summary_large_image' as const,
+    card: 'summary' as const,
     title: siteConfig.title,
     description: siteConfig.ogDescription,
-    images: ['/images/hero-home.png'],
+    images: ['/android-chrome-512x512.png'],
   },
   icons: {
     icon: [
@@ -253,16 +236,8 @@ export const seoConfig = {
     statusBarStyle: 'default' as const,
     title: siteConfig.shortName,
   },
-  verification: {
-    google: 'REPLACE_WITH_GOOGLE_SEARCH_CONSOLE_VERIFICATION',
-    other: {
-      'msvalidate.01': 'REPLACE_WITH_BING_WEBMASTER_VERIFICATION',
-    },
-  },
   other: {
     'geo.region': 'PK-IS',
     'geo.placename': siteConfig.city,
-    'geo.position': `${siteConfig.geo.latitude};${siteConfig.geo.longitude}`,
-    ICBM: `${siteConfig.geo.latitude}, ${siteConfig.geo.longitude}`,
   },
 };

@@ -15,11 +15,11 @@ export default function Navbar() {
   return (
     <header className="sticky top-0 z-50 border-b border-border bg-white">
       <nav className="section-container flex h-16 items-center justify-between" aria-label="Main navigation">
-        <Link href="/">
-          <Logo />
+        <Link href="/" className="flex items-center gap-2 text-lg font-bold tracking-tight">
+          <Logo /><span>OBO Stores</span>
         </Link>
 
-        <ul className="hidden items-center gap-8 md:flex">
+        <ul className="hidden items-center gap-8 lg:flex">
           {navLinks.map((link) => {
             const isActive = pathname === link.href;
             return (
@@ -40,13 +40,13 @@ export default function Navbar() {
           })}
         </ul>
 
-        <div className="hidden md:block">
+        <div className="hidden lg:block">
           <InstallButton />
         </div>
 
         <button
           type="button"
-          className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg p-2 text-text-dark md:hidden"
+          className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg p-2 text-text-dark lg:hidden"
           aria-label={open ? 'Close navigation menu' : 'Open navigation menu'}
           aria-expanded={open}
           aria-controls="mobile-navigation"
@@ -57,7 +57,7 @@ export default function Navbar() {
       </nav>
 
       {open && (
-        <div id="mobile-navigation" className="border-t border-border bg-white px-4 py-4 md:hidden">
+        <div id="mobile-navigation" className="border-t border-border bg-white px-4 py-4 lg:hidden">
           <ul className="flex flex-col gap-3">
             {navLinks.map((link) => {
               const isActive = pathname === link.href;

@@ -9,14 +9,14 @@ export const metadata = createPageMetadata(pageMeta.privacyPolicy);
 
 const appName = 'OBO Stores';
 const androidPackage = 'com.obostores.customer';
-const effectiveDate = 'May 22, 2026';
+const effectiveDate = 'December 16, 2026';
 
 const sections = [
   {
     heading: 'Who we are',
     paragraphs: [
       `This Privacy Policy describes how ${siteConfig.name} ("we", "us", or "our") collects, uses, and shares information when you use our marketing website at ${siteConfig.url}, our online grocery shop (PWA), and our Android app "${appName}" (package name ${androidPackage}) available on Google Play.`,
-      `If you have questions about this policy, contact us at ${siteConfig.email} or ${siteConfig.phone}.`,
+      `If you have questions about this policy, call ${siteConfig.phone}.`,
     ],
   },
   {
@@ -98,7 +98,7 @@ const sections = [
     listItems: [
       'Update your profile and saved addresses in the app account settings.',
       'Deny or revoke location access and notification permission in your device or browser settings.',
-      `Request access or correction of your personal data by emailing ${siteConfig.email}.`,
+      `Request access or correction of your personal data by calling ${siteConfig.phone}.`,
       'Uninstall the Android app or remove the PWA from your device at any time.',
     ],
   },
@@ -111,7 +111,7 @@ const sections = [
   {
     heading: 'International users',
     paragraphs: [
-      'oBo Store operates in Pakistan. Your information may be processed on servers located in Pakistan or other countries where our service providers operate, with appropriate safeguards where required.',
+      'OBO Stores operates in Pakistan. Your information may be processed on servers located in Pakistan or other countries where our service providers operate, with appropriate safeguards where required.',
     ],
   },
   {
