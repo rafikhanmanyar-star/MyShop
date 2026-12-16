@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import { cloudRouting } from '../middleware/cloudRouting.js';
 import path from 'path';
 import cors from 'cors';
 import timeout from 'connect-timeout';
@@ -25,7 +26,7 @@ import reportsRoutes from './routes/reports.js';
 import { startReportExportWorker } from '../services/reporting/reportExportWorker.js';
 import platformTenantsRoutes from './routes/platformTenants.js';
 import platformAuthRoutes from './routes/platformAuth.js';
-import { platformAdminMiddleware } from '../middleware/platformAdminMiddleware.js';
+import { platformAdminMiddleware, platformJwtMiddleware } from '../middleware/platformAdminMiddleware.js';
 import { runMigrations } from '../scripts/run-migrations.js';
 import { createUploadsMiddleware } from '../middleware/uploadsMiddleware.js';
 import { getPlatformAuthService } from '../services/platformAuthService.js';
@@ -39,6 +40,10 @@ const __dirname = path.dirname(__filename);
 const uploadsPath = path.resolve(process.cwd(), 'uploads');
 
 const app = express();
+const dbService = getDatabaseService();
+// Apply the hostname boundary before CORS, uploads, static pages or any API handler.
+const routing = dbService.getType() === 'postgres' ? cloudRouting(process.env) : undefined;
+if (routing) app.use(routing);
 const clientDistPath = process.env.CLIENT_DIST_PATH;
 const PORT = parseInt(process.env.PORT || '3001', 10);
 const HOST = '0.0.0.0';
@@ -52,6 +57,8 @@ const corsOrigins = process.env.CORS_ORIGIN
 
 app.use(cors({
   origin: (origin, callback) => {
+    // In split-host mode the routing middleware has already checked the origin.
+    if (routing) return callback(null, true);
     // Allow requests with no origin (Electron file://, mobile apps, server-to-server)
     if (!origin || corsOrigins.includes('*') || corsOrigins.includes(origin)) {
       callback(null, true);
@@ -138,9 +145,9 @@ app.get('/api/app-version', (req, res) => {
 // Public routes (no auth required)
 app.use('/api/auth', authRoutes);
 
-// Platform super admin auth + tenant management (JWT from /api/platform/auth/login or optional X-Platform-Admin-Secret)
+// Cloud control requires an administrator session even when an automation secret exists.
 app.use('/api/platform/auth', platformAuthRoutes);
-app.use('/api/platform/tenants', platformAdminMiddleware, platformTenantsRoutes);
+app.use('/api/platform/tenants', routing ? platformJwtMiddleware : platformAdminMiddleware, platformTenantsRoutes);
 
 // Mobile ordering routes (mix of public + customer-authenticated)
 app.use('/api/mobile', mobileRoutes);
@@ -152,7 +159,6 @@ app.get('/api/shop-test', (_req, res) => {
 });
 
 // Protected routes (auth required) — mount more specific paths first so they are not swallowed by /api/shop
-const dbService = getDatabaseService();
 app.use('/api/shop/forecast', tenantMiddleware(dbService), forecastRoutes);
 app.use('/api/shop/mobile-orders', tenantMiddleware(dbService), mobileOrdersRoutes);
 app.use('/api/shop/voice-orders', tenantMiddleware(dbService), shopVoiceOrdersRouter);
