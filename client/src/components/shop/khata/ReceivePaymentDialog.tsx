@@ -253,7 +253,7 @@ export default function ReceivePaymentDialog({ request, contacts, depositAccount
           </p>
         ) : depositAccounts.length === 0 ? (
           <p className="rounded-md border border-warning bg-warning-soft px-3 py-2 text-sm text-fg" role="alert" data-testid="receive-into-none">
-            No cash or bank account is set up, so a payment cannot be recorded yet. The owner can add one in Settings › Accounting › Pay-from accounts.
+            No cash or bank account is set up, so a payment cannot be recorded yet. The owner can add one in Settings › Accounting › Cash & Bank Accounts.
           </p>
         ) : (
           depositAccounts.length > 1 && (

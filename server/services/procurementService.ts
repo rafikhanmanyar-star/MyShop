@@ -16,7 +16,7 @@ export interface PurchaseBillItemInput {
 }
 
 /** WP-21-D7: who pays and the drawer/safe they name; set by the routes from the session (never read from the request). */
-import {validateFunding,type ReservedFunds} from './fundingGuard.js';
+import {validateFunding,fundingNameSql,type ReservedFunds} from './fundingGuard.js';
 import {todayYmdInTimezone,resolveTenantTimezone} from '../utils/shopTimezone.js';
 export type CounterCashInput = { reserved?:ReservedFunds; userId: string | null | undefined; role: string | null | undefined; request?: CashSourceRequest | null } | null;
 
@@ -1200,7 +1200,7 @@ export class ProcurementService {
     }
 
     const coaSql = `
-      SELECT je.source_id AS payment_id, a.id, a.name, a.code
+      SELECT je.source_id AS payment_id, a.id, ${fundingNameSql('a')} AS name, a.code
       FROM ledger_entries le
       JOIN journal_entries je ON je.id = le.journal_entry_id AND je.tenant_id = le.tenant_id
       JOIN accounts a ON a.id = le.account_id AND a.tenant_id = le.tenant_id
@@ -1252,7 +1252,7 @@ export class ProcurementService {
     let paymentChartAccountCode: string | null = null;
     if (payments[0].bank_account_id) {
       const bankCoa = await this.db.query(
-        `SELECT sba.chart_account_id, a.name, a.code
+        `SELECT sba.chart_account_id, COALESCE(NULLIF(trim(sba.name),''), a.name) AS name, a.code
          FROM shop_bank_accounts sba
          LEFT JOIN accounts a ON a.id = sba.chart_account_id AND a.tenant_id = sba.tenant_id
          WHERE sba.id = $1 AND sba.tenant_id = $2`,
@@ -1266,7 +1266,7 @@ export class ProcurementService {
     }
     if (!paymentChartAccountId) {
       const creditLine = await this.db.query(
-        `SELECT a.id, a.name, a.code
+        `SELECT a.id, ${fundingNameSql('a')} AS name, a.code
          FROM ledger_entries le
          JOIN journal_entries je ON je.id = le.journal_entry_id AND je.tenant_id = le.tenant_id
          JOIN accounts a ON a.id = le.account_id AND a.tenant_id = le.tenant_id

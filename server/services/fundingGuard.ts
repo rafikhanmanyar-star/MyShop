@@ -25,6 +25,12 @@ export const fundingPredicate = `
   AND NOT EXISTS(SELECT 1 FROM shop_bank_accounts peer WHERE peer.tenant_id=a.tenant_id
     AND peer.chart_account_id=a.id AND peer.is_active AND peer.id<>b.id)`;
 
+// 1.2.17: the name the owner gave a cash/bank account (shop_bank_accounts.name), falling back to the
+// chart leaf's name. Display only: ids, codes, balances and postings still use the chart account.
+export const fundingNameSql=(chart='a')=>`COALESCE((SELECT NULLIF(trim(sba_n.name),'') FROM shop_bank_accounts sba_n
+    WHERE sba_n.tenant_id=${chart}.tenant_id AND sba_n.chart_account_id=${chart}.id
+    ORDER BY CASE WHEN sba_n.is_active THEN 0 ELSE 1 END, sba_n.created_at, sba_n.id LIMIT 1),${chart}.name)`;
+
 export function allowedFund(tenant:string,code:string,roles?:ReservedFunds){
   return !unavailable.has(code) && !restrictedFunds(tenant,code,roles);
 }

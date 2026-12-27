@@ -61,8 +61,8 @@ export default function AccountingSection({ label, canEdit }: SectionProps) {
     <div className="max-w-[1100px]">
       <SectionHeading>{label}</SectionHeading>
       <div className="grid grid-cols-1 gap-3.5 min-[901px]:grid-cols-2">
-        <Card title="Pay-from accounts" subtitle="Cash and bank accounts that expenses and supplier payments can come from">
-          {failed ? <p role="alert">Pay-from accounts unavailable. <button onClick={()=>retry(n=>n+1)}>Retry</button></p> : payFrom == null ? (
+        <Card title="Cash & Bank Accounts" subtitle="Cash and bank accounts that receive sales and customer payments, and pay expenses and suppliers">
+          {failed ? <p role="alert">Cash & bank accounts unavailable. <button onClick={()=>retry(n=>n+1)}>Retry</button></p> : payFrom == null ? (
             <div className="text-sm text-fg-subtle">Loading…</div>
           ) : payFrom.length === 0 ? (
             <div className="text-sm text-fg-subtle">None yet. A cash account is created when the shop is set up; you can add a bank account below.</div>

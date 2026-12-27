@@ -7,6 +7,8 @@ export type PayFromAccountOption = {
   funding_type?: string;
   id: string;
   name: string;
+  /** 1.2.17: the chart leaf behind a named cash/bank account (e.g. "Main Bank Account" for "Nayapay"). */
+  chart_name?: string;
   code?: string;
 };
 
@@ -15,6 +17,8 @@ type RawAccount = {
   funding_type?: string;
   id: string;
   name: string;
+  /** 1.2.17: the chart leaf behind a named cash/bank account (e.g. "Main Bank Account" for "Nayapay"). */
+  chart_name?: string;
   code?: string;
   type?: string;
   level?: number | null;
@@ -72,7 +76,7 @@ export function filterPayFromChartAccounts(
       if (isCashOrBankAssetCode(code)) return true;
       return true;
     })
-    .map((a) => ({ id: a.id, name: a.name, code: a.code, funding_id:a.funding_id, funding_type:a.funding_type }))
+    .map((a) => ({ id: a.id, name: a.name, code: a.code, funding_id:a.funding_id, funding_type:a.funding_type, ...(a.chart_name ? { chart_name: a.chart_name } : {}) }))
     .sort(
       (a, b) =>
         (a.code || '').localeCompare(b.code || '') || a.name.localeCompare(b.name)
@@ -89,7 +93,7 @@ export function pickDefaultPayFromAccountId(accounts: PayFromAccountOption[]): s
   const cash =
     accounts.find((a) => a.code === '11101') ??
     accounts.find((a) => a.code === 'AST-100') ??
-    accounts.find((a) => /cash/i.test(a.name));
+    accounts.find((a) => /cash/i.test(chartNameOf(a)));
   return String((cash ?? accounts[0]).id);
 }
 
@@ -104,7 +108,7 @@ export function paymentMethodForPayFromAccount(code?: string): 'Cash' | 'Bank' {
 
 /** Cash-style accounts for POS (vs online/bank). */
 export function isPosCashStylePayFromAccount(acc: PayFromAccountOption): boolean {
-  return paymentMethodForPayFromAccount(acc.code) === 'Cash' || /cash/i.test(acc.name);
+  return paymentMethodForPayFromAccount(acc.code) === 'Cash' || /cash/i.test(chartNameOf(acc));
 }
 
 /** POS payment methods that post to a chart-of-accounts receive account. */
@@ -138,4 +142,12 @@ export function resolvePayFromAccountForPos(
   }
   const defaultId = pickDefaultPayFromAccountId(list);
   return list.find((a) => a.id === defaultId) ?? list[0];
+}
+
+/**
+ * 1.2.17: the till sorts accounts into Cash and Online by the chart leaf, exactly as before, so naming a bank
+ * account (for example "Cash Plus Bank") never moves it between lists. Older cached lists have no chart_name.
+ */
+function chartNameOf(acc: { name: string; chart_name?: string }): string {
+  return acc.chart_name ?? acc.name;
 }

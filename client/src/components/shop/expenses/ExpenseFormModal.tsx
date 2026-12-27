@@ -83,7 +83,7 @@ const ExpenseFormModal: React.FC<ExpenseFormModalProps> = ({ isOpen, onClose, on
         const expenseAcc = accountsRaw.filter((a: any) => a.expense_visible===true && a.expense_eligible === true && a.type === 'Expense' && a.is_active !== false && a.isActive !== false);
         const banks = Array.isArray(bankRes) ? bankRes : (bankRes as any)?.data ?? [];
         if(!expenseAcc.length)setError('No expense account is approved for entry yet. The owner or accountant can approve one in Settings › Accounting (chart of accounts).');
-        else if(!banks.some((b:any)=>b.is_active!==false && b.available!==false))setError('No cash or bank account to pay from. The owner can add one in Settings › Accounting › Pay-from accounts.');
+        else if(!banks.some((b:any)=>b.is_active!==false && b.available!==false))setError('No cash or bank account to pay from. The owner can add one in Settings › Accounting › Cash & Bank Accounts.');
         setExpenseAccounts(
           expenseAcc.map((a: any) => ({ id: a.id, name: a.name, code: a.code }))
         );

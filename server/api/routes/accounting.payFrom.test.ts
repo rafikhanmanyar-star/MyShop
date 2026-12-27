@@ -50,6 +50,15 @@ describe('GET /accounting/pay-from-accounts', () => {
     expect(q.params).toEqual(['tenant-1']);
   });
 
+  it('1.2.17: names each account by its configured cash/bank name and keeps the ledger name as chart_name', async () => {
+    await fetch(`${base}/pay-from-accounts`, { headers: { 'x-role': 'pos_cashier' } });
+    const sql = queries.at(-1)!.sql;
+    expect(sql).toMatch(/COALESCE\(NULLIF\(trim\(b\.name\),''\),a\.name\) AS name/);
+    expect(sql).toMatch(/a\.name AS chart_name/);
+    expect(sql).toMatch(/a\.id,/); // the chart account id (what a sale posts to) is unchanged
+    expect(sql).toMatch(/b\.id AS funding_id/);
+  });
+
   it('keeps the full chart (with balances) admin/accountant-only', async () => {
     expect((await fetch(`${base}/accounts`, { headers: { 'x-role': 'pos_cashier' } })).status).toBe(403);
     expect((await fetch(`${base}/accounts`, { headers: { 'x-role': 'accountant' } })).status).toBe(200);

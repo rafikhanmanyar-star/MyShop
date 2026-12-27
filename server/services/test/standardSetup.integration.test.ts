@@ -123,6 +123,12 @@ describe.skipIf(!url)(`UAT25 D-01/D-02 (${EDITION}): a wizard-made shop has appr
     expect(all).toHaveLength(4);
     expect(new Set(all.map((b: any) => b.chart_code)).size).toBe(4); // every link is unique, so every one is usable
     expect(all.every((b: any) => b.available)).toBe(true);
+    // 1.2.17: the till's Cash/Online/Split lists show the configured names, not the ledger leaf names.
+    const payFrom = (await api('GET', '/api/shop/accounting/pay-from-accounts')).body;
+    const byCode = Object.fromEntries(payFrom.map((a: any) => [a.code, [a.name, a.chart_name]]));
+    expect(byCode['11101']).toEqual(['Main Cash Account', 'Cash on Hand']);
+    expect(byCode['11102']).toEqual(['Synthetic Bank', 'Main Bank Account']);
+    expect(byCode['11103']).toEqual(['Synthetic Bank 2', 'Secondary Bank Account']);
   });
 
   it('D-01: a bank-paid expense on a default category posts once, Dr expense Cr bank', async () => {

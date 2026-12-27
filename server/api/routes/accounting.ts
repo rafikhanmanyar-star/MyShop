@@ -33,7 +33,9 @@ import {allowedFund,fundingPredicate} from '../../services/fundingGuard.js';
 router.get('/pay-from-accounts', checkRole(['admin', 'accountant', 'pos_cashier']), async (req: any, res) => {
     try {
         const rows = await getDatabaseService().query(
-            `SELECT a.id,a.name,a.code,a.type,a.level,a.is_active,a.parent_account_id,
+            // 1.2.17: `name` is the owner's name for the cash/bank account (e.g. "Nayapay"); `chart_name` is the
+            // ledger leaf (e.g. "Main Bank Account"). Ids, codes and posting are unchanged.
+            `SELECT a.id,COALESCE(NULLIF(trim(b.name),''),a.name) AS name,a.name AS chart_name,a.code,a.type,a.level,a.is_active,a.parent_account_id,
                     b.id AS funding_id,b.account_type AS funding_type
                FROM (SELECT * FROM accounts WHERE tenant_id = $1 AND type = 'Asset') a
                JOIN shop_bank_accounts b ON ${fundingPredicate}
