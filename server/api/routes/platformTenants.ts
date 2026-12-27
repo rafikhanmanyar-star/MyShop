@@ -1,7 +1,23 @@
+import { editionRouter } from '../editionRouter.js';
 import express from 'express';
 import { getTenantManagementService } from '../../services/tenantManagementService.js';
+import { platformJwtMiddleware, type PlatformRequest } from '../../middleware/platformAdminMiddleware.js';
+import { getDatabaseService } from '../../services/databaseService.js';
+import { CompanyError, saveCompany } from '../../services/platformCompanyService.js';
 
-const router = express.Router();
+const router = editionRouter('platform/tenants');
+
+async function writeCompany(req: PlatformRequest, res: express.Response, id: string | null) {
+  try {
+    const company = await saveCompany(req.platformAdmin, id, req.body);
+    res.status(id === null ? 201 : 200).json(company);
+  } catch (error) {
+    if (error instanceof CompanyError) return res.status(error.status).json({ error: error.message });
+    res.status(500).json({ error: 'Could not confirm the save. Refresh the list before retrying.' });
+  }
+}
+
+router.post('/', platformJwtMiddleware, (req, res) => writeCompany(req, res, null));
 
 /** GET /api/platform/tenants — list all tenants (paginated) */
 router.get('/', async (req, res) => {
@@ -33,6 +49,9 @@ router.get('/:id', async (req, res) => {
 
 /** PATCH /api/platform/tenants/:id — update tenant */
 router.patch('/:id', async (req, res) => {
+  if (getDatabaseService().getType() === 'postgres') {
+    return platformJwtMiddleware(req, res, () => { void writeCompany(req, res, req.params.id); });
+  }
   try {
     const row = await getTenantManagementService().updateTenant(req.params.id, req.body || {});
     res.json(row);
@@ -50,6 +69,9 @@ router.patch('/:id', async (req, res) => {
  * Requires query confirmTenantId=<id> to avoid accidental wipes (cascades to all tenant data).
  */
 router.delete('/:id', async (req, res) => {
+  if (getDatabaseService().getType() === 'postgres') {
+    return res.status(403).json({ error: 'Permanent deletion is disabled for cloud companies.' });
+  }
   try {
     const id = req.params.id;
     const confirm = typeof req.query.confirmTenantId === 'string' ? req.query.confirmTenantId.trim() : '';

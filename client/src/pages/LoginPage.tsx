@@ -1,11 +1,18 @@
 import React, { useState, useEffect } from 'react';
 import { useLocation } from 'react-router-dom';
+import { shopCodeLogin } from '../config/shopCodeLogin';
 import { useAuth } from '../context/AuthContext';
 import { Store, Eye, EyeOff, Building2 } from 'lucide-react';
 import { getLoginOrgParamsFromUrl } from '../utils/urlParams';
 import { setAppContext, getAppContext } from '../services/appContext';
 import { authApi, type PublicOrganizationInfo, type PublicOrganizationListItem } from '../services/authApi';
 import ThemeToggle from '../components/ui/ThemeToggle';
+import { LAST_USERNAME_KEY } from '../components/shell/sessionKeys';
+import { getSetupStatus, hasFeature } from '../config/edition';
+import { pendingRestoreJob, listRestorePending, forgetListRestore } from '../services/fullBackup';
+
+/** Company list, company lookup and self sign-up are Cloud-only (publicRegister): an offline shop has one hidden tenant. */
+const cloudPublic = () => hasFeature('publicRegister');
 
 function orgOptionLabel(row: PublicOrganizationListItem): string {
   const company = row.company_name?.trim();
@@ -16,7 +23,17 @@ function orgOptionLabel(row: PublicOrganizationListItem): string {
 export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: () => void }) {
   const { login } = useAuth();
   const location = useLocation();
-  const [username, setUsername] = useState('');
+  const [shopCode, setShopCode] = useState('');
+  // "Switch user" in the account menu leaves the previous username here (read once).
+  const [username, setUsername] = useState(() => {
+    try {
+      const last = localStorage.getItem(LAST_USERNAME_KEY) ?? '';
+      localStorage.removeItem(LAST_USERNAME_KEY);
+      return last;
+    } catch {
+      return '';
+    }
+  });
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
@@ -42,6 +59,11 @@ export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: 
 
   useEffect(() => {
     const { org_id, branch_id } = getLoginOrgParamsFromUrl();
+    if (shopCodeLogin) {
+      // A link may suggest a shop code. Only a successful login sets tenant context.
+      setShopCode(org_id?.toLowerCase() ?? '');
+      return;
+    }
     if (org_id) {
       if (branch_id) {
         setAppContext({ organization_id: org_id, branch_id, selected_by_qr: true });
@@ -58,6 +80,11 @@ export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: 
   }, [location.pathname, location.search]);
 
   useEffect(() => {
+    if (shopCodeLogin) return;
+    if (!cloudPublic()) {
+      setOrgsLoading(false);
+      return;
+    }
     let cancelled = false;
     setOrgsLoading(true);
     setOrgsLoadFailed(false);
@@ -78,14 +105,15 @@ export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: 
   }, []);
 
   useEffect(() => {
-    if (orgsLoading || organizations.length !== 1 || effectiveOrgId) return;
+    if (shopCodeLogin || orgsLoading || organizations.length !== 1 || effectiveOrgId) return;
     const id = organizations[0].id;
     setEffectiveOrgId(id);
     setAppContext({ organization_id: id });
   }, [orgsLoading, organizations, effectiveOrgId]);
 
   useEffect(() => {
-    if (!effectiveOrgId) {
+    if (shopCodeLogin) return;
+    if (!effectiveOrgId || !cloudPublic()) {
       setOrgInfo(null);
       setOrgLookupFailed(false);
       setOrgLoading(false);
@@ -134,16 +162,25 @@ export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    if (organizations.length > 0 && !effectiveOrgId) {
+    const code = shopCode.trim().toLowerCase();
+    if (shopCodeLogin && (!/^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/.test(code) || code.includes('--'))) {
+      setError('Enter a shop code with 3–48 letters, numbers or single internal hyphens.');
+      return;
+    }
+    if (!shopCodeLogin && organizations.length > 0 && !effectiveOrgId) {
       setError('Please select a company to sign in to.');
       return;
     }
     setLoading(true);
     try {
-      const ctx = getAppContext();
-      await login(username, password, ctx.organization_id || undefined);
+      await login(username, password, shopCodeLogin ? code : getAppContext().organization_id || undefined);
+      forgetListRestore();
     } catch (err: any) {
-      setError(err.error || err.message || 'Login failed');
+      if (shopCodeLogin && err.status === 401) {
+        setError('Check your shop code, username and password.');
+      } else {
+        setError(err.error || err.message || 'Login failed');
+      }
     } finally {
       setLoading(false);
     }
@@ -171,6 +208,12 @@ export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: 
         <div className="rounded-2xl border border-border bg-card p-8 text-card-foreground shadow-erp-md">
           <h2 className="mb-2 text-xl font-semibold text-foreground">Sign in to your account</h2>
 
+          {!cloudPublic() && getSetupStatus()?.shopName && (
+            <p className="mb-4 text-sm text-muted-foreground">
+              Signing in to <b className="text-foreground">{getSetupStatus()?.shopName}</b>
+            </p>
+          )}
+          {cloudPublic() && !shopCodeLogin && (
           <div className="mb-4">
             <label className="mb-1 block text-sm font-medium text-foreground">Company</label>
             {orgsLoading && (
@@ -206,6 +249,7 @@ export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: 
               </p>
             )}
           </div>
+          )}
 
           {orgLoading && (
             <div className="mb-4 flex items-center gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-sm text-muted-foreground">
@@ -243,17 +287,48 @@ export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: 
             </div>
           )}
 
+          {!cloudPublic() && listRestorePending() && !pendingRestoreJob() && (
+            <div data-testid="restore-signed-out" className="mb-4 rounded-lg border border-primary/30 bg-primary/10 px-3 py-2.5 text-sm">
+              The backup was restored and you were signed out, because the restored shop has its own users. Sign in with an account from the backup.
+            </div>
+          )}
+
+          {!cloudPublic() && pendingRestoreJob() && (
+            // UAT26 D-3: a restore brings back the backup's own users, so this tab was signed out while it finished.
+            <div data-testid="restore-signed-out" className="mb-4 rounded-lg border border-primary/30 bg-primary/10 px-3 py-2.5 text-sm">
+              A backup restore was running and signed you out, because the restored shop has its own users.
+              Sign in with an account from the backup, then open Settings › Backup &amp; restore to see how the restore ended.
+            </div>
+          )}
+
           {error && (
-            <div className="mb-4 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">
+            <div role="alert" className="mb-4 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">
               {error}
             </div>
           )}
 
           <form onSubmit={handleSubmit} className="space-y-4">
+            {shopCodeLogin && (
+              <div>
+                <label htmlFor="shop-code" className="mb-1 block text-sm font-medium text-foreground">Shop code</label>
+                <input
+                  id="shop-code"
+                  className="input"
+                  value={shopCode}
+                  onChange={(e) => setShopCode(e.target.value)}
+                  autoCapitalize="none"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="Enter your shop code"
+                  required
+                />
+              </div>
+            )}
             <div>
-              <label className="mb-1 block text-sm font-medium text-foreground">Username</label>
+              <label htmlFor="login-username" className="mb-1 block text-sm font-medium text-foreground">Username</label>
               <input
                 type="text"
+                id="login-username"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 required
@@ -263,10 +338,11 @@ export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: 
               />
             </div>
             <div>
-              <label className="mb-1 block text-sm font-medium text-foreground">Password</label>
+              <label htmlFor="login-password" className="mb-1 block text-sm font-medium text-foreground">Password</label>
               <div className="relative">
                 <input
                   type={showPassword ? 'text' : 'password'}
+                  id="login-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   required
@@ -276,6 +352,7 @@ export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: 
                 />
                 <button
                   type="button"
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
                   onClick={() => setShowPassword(!showPassword)}
                   className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground transition-colors hover:text-foreground"
                 >
@@ -292,6 +369,7 @@ export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: 
             </button>
           </form>
 
+          {cloudPublic() && !shopCodeLogin && (
           <div className="mt-6 text-center">
             <span className="text-sm text-muted-foreground">Don&apos;t have an account? </span>
             <button
@@ -302,6 +380,7 @@ export default function LoginPage({ onSwitchToRegister }: { onSwitchToRegister: 
               Create one
             </button>
           </div>
+          )}
         </div>
       </div>
     </div>

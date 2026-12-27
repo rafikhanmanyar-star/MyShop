@@ -1,3 +1,4 @@
+import { workOwner } from './mobileSession';
 /** In-app notification inbox (order SSE + budget alerts), persisted per shop slug. */
 
 export type NotificationKind = 'order' | 'budget' | 'feedback';
@@ -20,7 +21,7 @@ const MAX_ITEMS = 80;
 const listeners = new Set<() => void>();
 
 function storageKey(shopSlug: string) {
-    return `myshop_customer_notif_v1_${shopSlug}`;
+    return `myshop_customer_notif_v2_${workOwner(shopSlug) ?? 'guest'}`;
 }
 
 export function subscribeCustomerNotifications(listener: () => void) {
@@ -41,7 +42,7 @@ function emitChange() {
 }
 
 function loadRaw(shopSlug: string): CustomerNotificationItem[] {
-    if (!shopSlug || typeof localStorage === 'undefined') return [];
+    if (!shopSlug || !workOwner(shopSlug) || typeof localStorage === 'undefined') return [];
     try {
         const raw = localStorage.getItem(storageKey(shopSlug));
         if (!raw) return [];
@@ -53,6 +54,7 @@ function loadRaw(shopSlug: string): CustomerNotificationItem[] {
 }
 
 function saveRaw(shopSlug: string, items: CustomerNotificationItem[]) {
+    if (!workOwner(shopSlug)) return;
     try {
         localStorage.setItem(storageKey(shopSlug), JSON.stringify(items.slice(0, MAX_ITEMS)));
     } catch {
@@ -138,6 +140,10 @@ export function markRead(shopSlug: string, id: string) {
     saveRaw(shopSlug, items);
 }
 
+export function removeNotification(shopSlug:string,id:string){
+    if(!workOwner(shopSlug))return;
+    saveRaw(shopSlug,loadRaw(shopSlug).filter(item=>item.id!==id));
+}
 export function clearAll(shopSlug: string) {
     saveRaw(shopSlug, []);
 }

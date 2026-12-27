@@ -1,3 +1,4 @@
+import {hybrid} from '../services/channel';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { customerApi } from '../api';
 
@@ -51,6 +52,10 @@ export function OrderChatPanel({ orderId, disabled, refreshToken = 0, onNewMessa
 
     useEffect(() => {
         void load();
+        if (hybrid()) {
+            const timer = window.setInterval(() => void load(), 8000);
+            return () => window.clearInterval(timer);
+        }
     }, [load, refreshToken]);
 
     useEffect(() => {
@@ -94,7 +99,7 @@ export function OrderChatPanel({ orderId, disabled, refreshToken = 0, onNewMessa
                     💬 Chat with rider & shop
                 </h3>
                 <p style={{ fontSize: 12, color: '#3b82f6', margin: '4px 0 0' }}>
-                    Ask about delivery, address, or timing
+                    {hybrid() ? 'You, the assigned rider and shop staff can see every message.' : 'Ask about delivery, address, or timing'}
                 </p>
             </div>
 

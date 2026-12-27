@@ -4,7 +4,7 @@ import type { RiderSummary } from '../../api';
 
 export function DashboardHero({ summary }: { summary: RiderSummary | null }) {
   const { riderName, shopSlug } = useRider();
-  const { online, setOnline, onlineBusy, profileLoading } = useRiderWork();
+  const { profile, online, setOnline, onlineBusy, profileLoading } = useRiderWork();
   const initial = (riderName || 'R').charAt(0).toUpperCase();
 
   return (
@@ -17,21 +17,21 @@ export function DashboardHero({ summary }: { summary: RiderSummary | null }) {
           <h1 className="r-hero__name">{riderName || 'Rider'}</h1>
           <p className="r-hero__meta">
             {shopSlug ? `${shopSlug} · ` : ''}
-            {summary?.delivered_today ?? 0} deliveries today
+            {summary?.delivered_today ?? 0} {summary?.delivered_today === 1 ? 'delivery' : 'deliveries'} today
           </p>
         </div>
       </div>
       <div className="r-toggle-row">
         <div>
-          <strong style={{ fontSize: 15 }}>{online ? 'Online' : 'Offline'}</strong>
+          <strong style={{ fontSize: 15 }}>{!profile ? (profileLoading?'Checking availability':'Availability unknown') : profile.status==='BUSY'?'On delivery':online?'Online':'Offline'}</strong>
           <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--r-muted)' }}>
-            {online ? 'Receiving new assignments' : 'Not accepting orders'}
+            {!profile ? 'Check your connection' : profile.status==='BUSY'?'Delivery in progress':online?'Available for assignments':'Not accepting orders'}
           </p>
         </div>
         <button
           type="button"
           className={`r-toggle ${online ? 'is-on' : ''}`}
-          disabled={onlineBusy || profileLoading}
+          disabled={!profile || onlineBusy || profileLoading}
           aria-pressed={online}
           onClick={() => void setOnline(!online)}
         >

@@ -141,6 +141,7 @@ function FilterCombobox({
 }
 
 interface FilterPanelProps {
+    catalogueOrder?:boolean;
     isOpen: boolean;
     onClose: () => void;
     categories: CategoryRow[];
@@ -151,6 +152,7 @@ interface FilterPanelProps {
 }
 
 export default function FilterPanel({
+    catalogueOrder,
     isOpen,
     onClose,
     categories,
@@ -316,7 +318,7 @@ export default function FilterPanel({
                                     className={`filter-sort-pill ${localFilters.sortBy === opt.value ? 'active' : ''}`}
                                     onClick={() => setLocalFilters({ ...localFilters, sortBy: opt.value })}
                                 >
-                                    {opt.label}
+                                    {catalogueOrder&&opt.value==='best_selling'?'Catalogue order':opt.label}
                                 </button>
                             ))}
                         </div>

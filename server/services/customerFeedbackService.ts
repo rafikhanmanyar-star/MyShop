@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { getDatabaseService } from './databaseService.js';
 import { notifyCustomerFeedbackUpdated } from './realtimeFeedbackNotify.js';
 
@@ -112,7 +113,7 @@ function mapFeedbackRow(row: any, extras?: Record<string, unknown>) {
         product_quality_rating: row.product_quality_rating ?? null,
         product_request: row.product_name
             ? {
-                  product_name: row.product_name,
+                  product_name: row.product_name, quantity:row.requested_quantity, unit:row.requested_unit, pack:row.pack_context,
                   brand: row.brand,
                   category: row.category,
                   notes: row.request_notes,
@@ -182,6 +183,7 @@ export class CustomerFeedbackService {
         tenantId: string,
         customerId: string,
         input: {
+            requestId?: string;
             feedbackType: FeedbackType;
             message?: string;
             orderId?: string | null;
@@ -189,6 +191,9 @@ export class CustomerFeedbackService {
             deliveryRating?: number | null;
             productQualityRating?: number | null;
             productRequest?: {
+                quantity?: string | number;
+                unit?: string;
+                pack?: string;
                 productName?: string;
                 brand?: string;
                 category?: string;
@@ -242,88 +247,133 @@ export class CustomerFeedbackService {
         const feedbackId = generateId('cfb');
         const now = new Date().toISOString();
 
-        await this.db.query(
-            `INSERT INTO customer_feedback
-             (id, tenant_id, customer_id, order_id, feedback_type, message, status, priority, severity_score, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, 'submitted', $7, $8, $9, $9)`,
-            [
-                feedbackId,
-                tenantId,
-                customerId,
-                input.orderId || null,
-                feedbackType,
-                message,
-                priority,
-                severityScore,
-                now,
-            ]
-        );
-
-        if (overallRating || deliveryRating || productQualityRating) {
-            await this.db.query(
-                `INSERT INTO feedback_ratings
-                 (id, tenant_id, feedback_id, overall_rating, delivery_rating, product_quality_rating)
-                 VALUES ($1, $2, $3, $4, $5, $6)`,
-                [
-                    generateId('fbr'),
-                    tenantId,
-                    feedbackId,
-                    overallRating,
-                    deliveryRating,
-                    productQualityRating,
-                ]
-            );
+        // A lost HTTP acknowledgement must not duplicate demand or the attachments.
+        // Reserve the key and write every child inside the same tenant transaction.
+        const requestId = input.requestId;
+        const product = input.productRequest;
+        const pack = sanitizeText(product?.pack,120) || null;
+        const unit = product?.unit || null;
+        const raw = String(product?.quantity ?? '').trim();
+        const quantity = raw ? Number(raw) : null;
+        if ((unit || raw) && (!unit || !['pack','piece','kg','g','L','ml'].includes(unit)
+            || !/^\d{1,9}(\.\d{1,3})?$/.test(raw) || !quantity || quantity<=0
+            || (['pack','piece'].includes(unit) && !Number.isInteger(quantity)))) {
+            throw Object.assign(new Error('Use a positive quantity and unit. Packs and pieces must be whole.'),{statusCode:400});
         }
-
-        if (feedbackType === 'product_request' || input.productRequest?.productName) {
-            const pr = input.productRequest || {};
-            const productName = sanitizeText(pr.productName, 200);
-            if (!productName) {
-                throw Object.assign(new Error('Product name is required for product requests'), { statusCode: 400 });
+        if (requestId !== undefined && (typeof requestId !== 'string' || !/^[a-f0-9-]{32,36}$/i.test(requestId))) {
+            throw Object.assign(new Error('Invalid feedback request ID'), { statusCode: 400 });
+        }
+        const replay = await this.db.transaction<string | undefined>(async tx => {
+            if (requestId) {
+                const hash = (values: unknown[]) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
+                // Slash is excluded by the POS key grammar. Never claim a financial request key.
+                const key = 'feedback/' + hash([tenantId, customerId, requestId]);
+                const pr = input.productRequest;
+                const fingerprint = hash([feedbackType, message, input.orderId, overallRating, deliveryRating,
+                    productQualityRating, pr?.productName, pr?.category, pr?.brand, pr?.notes, pr?.barcode, input.attachmentUrls,
+                    ...(pack || quantity ? [pack,quantity,unit] : [])]);
+                const claimed = await tx.query(
+                    `INSERT INTO idempotency_keys
+                     (tenant_id, idem_key, scope, request_hash, status, response_status, response_body, completed_at)
+                     VALUES ($1, $2, 'customer-feedback', $3, 'completed', 201, $4, $5)
+                     ON CONFLICT (tenant_id, idem_key) DO NOTHING RETURNING idem_key`,
+                    [tenantId, key, fingerprint, JSON.stringify({ feedbackId }), now]);
+                if (!claimed.length) {
+                    const [prior] = await tx.query(
+                        "SELECT response_body FROM idempotency_keys WHERE tenant_id=$1 AND idem_key=$2 AND request_hash=$3 AND scope='customer-feedback'",
+                        [tenantId, key, fingerprint]);
+                    const saved = typeof prior?.response_body === 'string' ? JSON.parse(prior.response_body) : prior?.response_body;
+                    if (!saved?.feedbackId) {
+                        throw Object.assign(new Error('Feedback changed after submission. Check feedback history.'), { statusCode: 409 });
+                    }
+                    return saved.feedbackId;
+                }
             }
-            const brand = sanitizeText(pr.brand, 120) || null;
-            const category = sanitizeText(pr.category, 120) || null;
-            const notes = sanitizeText(pr.notes, 500) || null;
-            const barcode = sanitizeText(pr.barcode, 64) || null;
-            const normalizedKey = normalizeProductKey(productName, brand);
-
-            await this.db.query(
-                `INSERT INTO product_requests
-                 (id, tenant_id, feedback_id, customer_id, product_name, brand, category, notes, barcode, normalized_key, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+            await tx.query(
+                `INSERT INTO customer_feedback
+                 (id, tenant_id, customer_id, order_id, feedback_type, message, status, priority, severity_score, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, 'submitted', $7, $8, $9, $9)`,
                 [
-                    generateId('preq'),
-                    tenantId,
                     feedbackId,
+                    tenantId,
                     customerId,
-                    productName,
-                    brand,
-                    category,
-                    notes,
-                    barcode,
-                    normalizedKey,
+                    input.orderId || null,
+                    feedbackType,
+                    message,
+                    priority,
+                    severityScore,
                     now,
                 ]
             );
-        }
 
-        const urls = (input.attachmentUrls || [])
-            .map((u) => sanitizeText(u, 512))
-            .filter((u) => u.startsWith('/uploads/feedback/'));
-        for (const url of urls.slice(0, 5)) {
-            await this.db.query(
-                `INSERT INTO feedback_attachments (id, tenant_id, feedback_id, url, kind, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6)`,
-                [
-                    generateId('fatt'),
-                    tenantId,
-                    feedbackId,
-                    url,
-                    feedbackType === 'product_request' ? 'recommendation' : 'photo',
-                    now,
-                ]
-            );
-        }
+            if (overallRating || deliveryRating || productQualityRating) {
+                await tx.query(
+                    `INSERT INTO feedback_ratings
+                     (id, tenant_id, feedback_id, overall_rating, delivery_rating, product_quality_rating)
+                     VALUES ($1, $2, $3, $4, $5, $6)`,
+                    [
+                        generateId('fbr'),
+                        tenantId,
+                        feedbackId,
+                        overallRating,
+                        deliveryRating,
+                        productQualityRating,
+                    ]
+                );
+            }
+
+            if (feedbackType === 'product_request' || input.productRequest?.productName) {
+                const pr = input.productRequest || {};
+                const productName = sanitizeText(pr.productName, 200);
+                if (!productName) {
+                    throw Object.assign(new Error('Product name is required for product requests'), { statusCode: 400 });
+                }
+                const brand = sanitizeText(pr.brand, 120) || null;
+                const category = sanitizeText(pr.category, 120) || null;
+                const notes = sanitizeText(pr.notes, 500) || null;
+                const barcode = sanitizeText(pr.barcode, 64) || null;
+                const normalizedKey = normalizeProductKey(productName, brand);
+
+                await tx.query(
+                    `INSERT INTO product_requests
+                     (id, tenant_id, feedback_id, customer_id, product_name, brand, category, notes, barcode, normalized_key, created_at, requested_quantity, requested_unit, pack_context)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,$12,$13,$14)`,
+                    [
+                        generateId('preq'),
+                        tenantId,
+                        feedbackId,
+                        customerId,
+                        productName,
+                        brand,
+                        category,
+                        notes,
+                        barcode,
+                        normalizedKey,
+                        now,quantity,unit,pack,
+                    ]
+                );
+            }
+
+            const urls = (input.attachmentUrls || [])
+                .map((u) => sanitizeText(u, 512))
+                .filter((u) => u.startsWith('/uploads/feedback/'));
+            for (const url of urls.slice(0, 5)) {
+                await tx.query(
+                    `INSERT INTO feedback_attachments (id, tenant_id, feedback_id, url, kind, created_at)
+                     VALUES ($1, $2, $3, $4, $5, $6)`,
+                    [
+                        generateId('fatt'),
+                        tenantId,
+                        feedbackId,
+                        url,
+                        feedbackType === 'product_request' ? 'recommendation' : 'photo',
+                        now,
+                    ]
+                );
+            }
+            return undefined;
+        });
+        if (replay) return this.getFeedbackById(tenantId, replay, customerId);
 
         await notifyCustomerFeedbackUpdated({
             tenantId,
@@ -349,7 +399,7 @@ export class CustomerFeedbackService {
         const rows = await this.db.query(
             `SELECT f.*,
                     r.overall_rating, r.delivery_rating, r.product_quality_rating,
-                    pr.product_name, pr.brand, pr.category, pr.notes AS request_notes, pr.barcode,
+                    pr.product_name, pr.brand, pr.category, pr.notes AS request_notes, pr.barcode, pr.requested_quantity, pr.requested_unit, pr.pack_context,
                     (SELECT COUNT(*) FROM feedback_replies fr WHERE fr.feedback_id = f.id AND fr.tenant_id = f.tenant_id) AS reply_count
              FROM customer_feedback f
              LEFT JOIN feedback_ratings r ON r.feedback_id = f.id AND r.tenant_id = f.tenant_id
@@ -374,7 +424,7 @@ export class CustomerFeedbackService {
             `SELECT f.*,
                     mc.name AS customer_name, mc.phone AS customer_phone,
                     r.overall_rating, r.delivery_rating, r.product_quality_rating,
-                    pr.product_name, pr.brand, pr.category, pr.notes AS request_notes, pr.barcode
+                    pr.product_name, pr.brand, pr.category, pr.notes AS request_notes, pr.barcode, pr.requested_quantity, pr.requested_unit, pr.pack_context
              FROM customer_feedback f
              LEFT JOIN mobile_customers mc ON mc.id = f.customer_id AND mc.tenant_id = f.tenant_id
              LEFT JOIN feedback_ratings r ON r.feedback_id = f.id AND r.tenant_id = f.tenant_id
@@ -465,7 +515,7 @@ export class CustomerFeedbackService {
             `SELECT f.*,
                     mc.name AS customer_name, mc.phone AS customer_phone,
                     r.overall_rating, r.delivery_rating, r.product_quality_rating,
-                    pr.product_name, pr.brand, pr.category, pr.notes AS request_notes, pr.barcode, pr.normalized_key,
+                    pr.product_name, pr.brand, pr.category, pr.notes AS request_notes, pr.barcode, pr.requested_quantity, pr.requested_unit, pr.pack_context, pr.normalized_key,
                     (SELECT COUNT(*) FROM feedback_replies fr WHERE fr.feedback_id = f.id AND fr.tenant_id = f.tenant_id) AS reply_count,
                     (SELECT COUNT(DISTINCT pr2.customer_id) FROM product_requests pr2
                      WHERE pr2.tenant_id = f.tenant_id AND pr.normalized_key IS NOT NULL
@@ -598,7 +648,9 @@ export class CustomerFeedbackService {
 
     async getProductRequestAnalytics(tenantId: string, limit = 20) {
         const rows = await this.db.query(
-            `SELECT pr.normalized_key,
+            `SELECT pr.normalized_key, pr.requested_unit, pr.pack_context, pr.barcode,
+                    SUM(pr.requested_quantity) AS units,
+                    SUM(COUNT(*)) OVER () AS requests_in_scope,
                     MAX(pr.product_name) AS product_name,
                     MAX(pr.brand) AS brand,
                     MAX(pr.category) AS category,
@@ -607,7 +659,7 @@ export class CustomerFeedbackService {
                     MAX(pr.created_at) AS last_requested_at
              FROM product_requests pr
              WHERE pr.tenant_id = $1
-             GROUP BY pr.normalized_key
+             GROUP BY pr.normalized_key, pr.requested_unit, pr.pack_context, pr.barcode, lower(trim(pr.product_name)), lower(trim(pr.brand))
              HAVING COUNT(*) >= 1
              ORDER BY request_count DESC, last_requested_at DESC
              LIMIT $2`,
@@ -627,7 +679,8 @@ export class CustomerFeedbackService {
 
         return {
             topProducts: rows.map((r: any) => ({
-                normalized_key: r.normalized_key,
+                normalized_key: r.normalized_key, pack:r.pack_context, unit:r.requested_unit, barcode:r.barcode,
+                quantity:r.units==null ? null : Number(r.units),
                 product_name: r.product_name,
                 brand: r.brand,
                 category: r.category,
@@ -641,7 +694,7 @@ export class CustomerFeedbackService {
                 request_count: Number(r.request_count),
             })),
             summary: {
-                total_requests: rows.reduce((s: number, r: any) => s + Number(r.request_count), 0),
+                total_requests: Number(rows[0]?.requests_in_scope || 0),
                 high_demand_count: rows.filter((r: any) => Number(r.request_count) >= 3).length,
             },
         };

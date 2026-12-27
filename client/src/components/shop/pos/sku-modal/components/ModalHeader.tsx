@@ -88,6 +88,7 @@ export function ModalHeader({
                         <React.Fragment key={s.id}>
                             <button
                                 type="button"
+                                aria-current={activeSection === s.id ? 'location' : undefined}
                                 onClick={() => onSectionClick(s.id)}
                                 className={`rounded-lg px-2 py-1 text-xs font-medium transition-colors ${
                                     activeSection === s.id

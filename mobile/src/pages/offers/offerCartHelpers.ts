@@ -7,6 +7,7 @@ import {
 } from '../../utils/offerPricing';
 
 export type OfferDetailResponse = {
+  hybridQuote?: import('../../services/bridge').CartQuote;
   id: string;
   title: string;
   offer_type: string;
@@ -60,6 +61,7 @@ export function buildOfferCartItem(offer: OfferDetailResponse, quantity: number)
 
   return {
     offerId: offer.id,
+    hybridQuote: offer.hybridQuote,
     title: offer.title,
     quantity,
     merchandisePerBundle: finalSubtotal,

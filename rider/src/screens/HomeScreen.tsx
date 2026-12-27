@@ -1,3 +1,4 @@
+import {hybrid,riderScope} from '../lib/hybrid';
 import { useQuery } from '@tanstack/react-query';
 import { useMemo } from 'react';
 import { riderApi } from '../api';
@@ -11,15 +12,17 @@ export default function HomeScreen() {
   const netOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
 
   const { data: summary, isLoading } = useQuery({
-    queryKey: ['rider-summary', deliveryFeedRevision],
+    queryKey: ['rider-summary', riderScope(), deliveryFeedRevision],
+    networkMode:hybrid()?'always':'online',
     queryFn: () => riderApi.getSummary(),
-    enabled: netOnline,
+    enabled: hybrid() || netOnline,
   });
 
   const { data: activeOrders } = useQuery({
-    queryKey: ['rider-active-one', deliveryFeedRevision],
+    queryKey: ['rider-active-one', riderScope(), deliveryFeedRevision],
+    networkMode:hybrid()?'always':'online',
     queryFn: () => riderApi.getOrders({ bucket: 'active', limit: 1 }),
-    enabled: netOnline,
+    enabled: hybrid() || netOnline,
   });
 
   const activeOrderId = useMemo(

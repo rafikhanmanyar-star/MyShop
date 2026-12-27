@@ -1,5 +1,11 @@
+/**
+ * Bill page scan bar (prototype `billscan`): "Scanner ready", a qty-prefix chip (type 12* then scan = qty 12),
+ * one big input for barcode or item name, a match dropdown, and for an unknown code "Create item from this
+ * barcode" (opens the inline new-item card). With the input empty, ↑/↓ move the selected line and Del removes it.
+ */
 import React, { useRef } from 'react';
-import { PackagePlus, Search } from 'lucide-react';
+import Badge from '../../ui/Badge';
+import Button from '../../ui/Button';
 
 export type ProductOption = {
   id: string;
@@ -22,11 +28,18 @@ export interface ProductSearchInputProps {
   onSearchChange: (q: string) => void;
   onOpenChange: (open: boolean) => void;
   onSelectProduct: (p: ProductOption) => void;
+  /** Full item form (every field). */
   onAddSku: () => void;
   onEnterAdd?: (p: ProductOption) => void;
-  /** Hide the “Same catalog as Stock Master…” helper (e.g. dense purchase bill modal). */
+  /** Unknown code or name: open the inline new-item card with it. */
+  onCreateItem?: (query: string) => void;
+  /** Pending quantity for the next scan (from "12*"). */
+  qtyPrefix?: number | null;
+  onQtyPrefix?: (n: number | null) => void;
+  /** Line navigation while the input is empty. */
+  onLineKey?: (key: 'up' | 'down' | 'delete') => void;
+  onHand?: (productId: string) => number | null;
   hideCatalogHint?: boolean;
-  /** Ref to the search input (focus after global barcode wedge redirect). */
   inputRef?: React.Ref<HTMLInputElement>;
 }
 
@@ -41,118 +54,132 @@ export default function ProductSearchInput({
   onSelectProduct,
   onAddSku,
   onEnterAdd,
-  hideCatalogHint = false,
+  onCreateItem,
+  qtyPrefix,
+  onQtyPrefix,
+  onLineKey,
+  onHand,
   inputRef,
 }: ProductSearchInputProps) {
   const wrapRef = useRef<HTMLDivElement>(null);
+  const query = productSearch.trim();
+  const lower = query.toLowerCase();
 
   const filtered = products.filter(
     (p) =>
-      !productSearch ||
-      p.name?.toLowerCase().includes(productSearch.toLowerCase()) ||
-      p.sku?.toLowerCase().includes(productSearch.toLowerCase()) ||
-      (p.barcode &&
-        (p.barcode === productSearch.trim() || p.barcode.toLowerCase().includes(productSearch.trim().toLowerCase())))
+      !query ||
+      p.name?.toLowerCase().includes(lower) ||
+      p.sku?.toLowerCase().includes(lower) ||
+      (p.barcode && (p.barcode === query || p.barcode.toLowerCase().includes(lower)))
   );
-
-  const exactBarcode =
-    productSearch.trim() && products.find((p) => p.barcode && p.barcode.trim() === productSearch.trim());
-  const singleMatch = filtered.length === 1 ? filtered[0] : null;
-  const enterTarget = exactBarcode ?? singleMatch;
+  const exactBarcode = query && products.find((p) => p.barcode && p.barcode.trim() === query);
+  const enterTarget = exactBarcode || (filtered.length >= 1 && query ? filtered[0] : null);
 
   return (
-    <div ref={wrapRef} className="relative space-y-0.5">
-      <label className="label mb-0.5 block">Add products</label>
-      <div className="relative">
-        <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-        <input
-          ref={inputRef}
-          id="procurement-bill-product-search"
-          type="text"
-          value={productSearch}
-          onChange={(e) => {
-            onSearchChange(e.target.value);
-            onOpenChange(true);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && enterTarget && onEnterAdd) {
-              e.preventDefault();
+    <div ref={wrapRef} className="relative flex flex-wrap items-center gap-2.5 bg-brand-soft px-4 py-2" data-testid="bill-scan-bar">
+      <Badge tone="ok">Scanner ready</Badge>
+      {qtyPrefix ? <Badge tone="brand">× {qtyPrefix}</Badge> : null}
+      <input
+        ref={inputRef}
+        id="procurement-bill-product-search"
+        type="text"
+        autoComplete="off"
+        value={productSearch}
+        aria-label="Scan barcode or type item name"
+        onChange={(e) => {
+          const v = e.target.value;
+          const m = v.match(/^(\d+)\*$/);
+          if (m && onQtyPrefix) {
+            onQtyPrefix(Math.max(1, parseInt(m[1], 10)));
+            onSearchChange('');
+            return;
+          }
+          onSearchChange(v);
+          onOpenChange(true);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            if (!query) return;
+            if (enterTarget && onEnterAdd) {
               onEnterAdd(enterTarget);
               onOpenChange(false);
-              return;
+            } else if (onCreateItem) {
+              onCreateItem(query);
+              onOpenChange(false);
             }
-            if (!dropdownOpen && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+            return;
+          }
+          if (e.key === 'Escape') {
+            if (query || qtyPrefix) {
               e.preventDefault();
-              onOpenChange(true);
+              e.stopPropagation();
+              onSearchChange('');
+              onQtyPrefix?.(null);
+              onOpenChange(false);
             }
-          }}
-          onClick={() => onOpenChange(true)}
-          onBlur={(e) => {
-            if (wrapRef.current?.contains(e.relatedTarget as Node)) return;
-            onOpenChange(false);
-          }}
-          placeholder="Search product, SKU, or scan barcode..."
-          className="input input-text py-2 pl-9 pr-3 transition-all duration-200 placeholder:text-muted-foreground"
-        />
-      </div>
-      {!hideCatalogHint && (
-        <p className="hidden text-xs leading-snug text-muted-foreground md:block">
-          Same catalog as Stock Master. Press Enter when one product matches or barcode scans.
-        </p>
-      )}
-      {!loadingData && products.length === 0 && (
-        <p className="text-xs text-warning">No products yet. Add SKUs in Inventory first.</p>
-      )}
-      {dropdownOpen && (
-        <ul className="absolute z-20 mt-1 max-h-56 w-full overflow-y-auto rounded-xl border border-border bg-card py-1 shadow-erp-md custom-scrollbar">
+            return;
+          }
+          if (!query && onLineKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'Delete')) {
+            e.preventDefault();
+            onLineKey(e.key === 'ArrowUp' ? 'up' : e.key === 'ArrowDown' ? 'down' : 'delete');
+          }
+        }}
+        onClick={() => query && onOpenChange(true)}
+        onBlur={(e) => {
+          if (wrapRef.current?.contains(e.relatedTarget as Node)) return;
+          onOpenChange(false);
+        }}
+        placeholder="Scan barcode or type item name, then Enter…"
+        className="input h-11 min-w-[220px] flex-1 text-base"
+      />
+      <span className="hidden text-caption text-fg-muted lg:inline">
+        Scan again = +1 · <kbd>12*</kbd> then scan = qty 12 · <kbd>↑</kbd><kbd>↓</kbd> line · <kbd>Del</kbd> remove · <kbd>Esc</kbd> clear
+      </span>
+      {!loadingData && products.length === 0 && <span className="text-caption text-warning">No items yet: create one from a barcode.</span>}
+
+      {dropdownOpen && query && (
+        <div className="absolute left-4 right-4 top-full z-20 mt-1 overflow-hidden rounded-lg border border-border bg-surface-1 shadow-card">
           {filtered.length === 0 ? (
-            <li className="px-3 py-4 text-center text-sm text-muted-foreground">
-              {productSearch ? `No products matching "${productSearch}"` : 'Type name, SKU, or scan barcode'}
-            </li>
+            <div className="flex flex-wrap items-center gap-2 bg-warning-soft px-3 py-2.5 text-sm text-fg">
+              {/^\d{4,}$/.test(query) ? (
+                <span>
+                  Barcode <b className="font-mono">{query}</b> is not in your items.
+                </span>
+              ) : (
+                <span>No item matches “{query}”.</span>
+              )}
+              <Button type="button" size="sm" onMouseDown={(e) => e.preventDefault()} onClick={() => { onCreateItem?.(query); onOpenChange(false); }}>
+                {/^\d{4,}$/.test(query) ? 'Create item from this barcode' : 'Create this item'}
+              </Button>
+              <Button type="button" size="sm" variant="ghost" onMouseDown={(e) => e.preventDefault()} onClick={() => { onAddSku(); onOpenChange(false); }}>
+                Full item form…
+              </Button>
+            </div>
           ) : (
-            filtered.slice(0, 15).map((p) => {
-              const cost = Number(p.cost_price ?? p.costPrice ?? p.average_cost ?? 0);
-              return (
-                <li key={p.id}>
-                  <button
-                    type="button"
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => {
-                      onSelectProduct(p);
-                      onOpenChange(false);
-                    }}
-                    className="flex w-full items-start justify-between gap-2 border-b border-border px-3 py-2.5 text-left transition-all duration-200 last:border-0 hover:bg-accent"
-                  >
-                    <span>
-                      <span className="font-medium text-foreground">{p.name}</span>
-                      <span className="ml-2 font-mono text-xs text-muted-foreground">SKU: {p.sku || '—'}</span>
-                      {p.barcode && (
-                        <span className="ml-2 font-mono text-xs text-muted-foreground/80">Barcode: {p.barcode}</span>
-                      )}
-                    </span>
-                    <span className="numeric-data shrink-0 text-sm font-semibold text-primary">
-                      {currencyLabel} {cost.toLocaleString()}
-                    </span>
-                  </button>
-                </li>
-              );
-            })
+            <table className="w-full text-sm">
+              <tbody>
+                {filtered.slice(0, 8).map((p, i) => {
+                  const cost = Number(p.cost_price ?? p.costPrice ?? p.average_cost ?? 0);
+                  const oh = onHand?.(p.id);
+                  return (
+                    <tr
+                      key={p.id}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => { onSelectProduct(p); onOpenChange(false); }}
+                      className={`cursor-pointer border-b border-border last:border-0 hover:bg-surface-2 ${i === 0 ? 'bg-brand-soft' : ''}`}
+                    >
+                      <td className="px-3 py-2 font-medium text-fg">{p.name}</td>
+                      <td className="px-3 py-2 font-mono text-caption text-fg-subtle">{p.barcode || p.sku || ''}</td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums text-fg-muted">last cost {currencyLabel} {cost.toLocaleString()}</td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums text-fg-muted">{oh != null ? `${oh} on hand` : ''}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           )}
-          <li className="border-t border-border">
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                onAddSku();
-                onOpenChange(false);
-              }}
-              className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm font-semibold text-primary transition-all duration-200 hover:bg-accent"
-            >
-              <PackagePlus className="h-4 w-4 shrink-0" />
-              Add new SKU{productSearch.trim() ? `: "${productSearch.trim()}"` : ''}
-            </button>
-          </li>
-        </ul>
+        </div>
       )}
     </div>
   );

@@ -1,3 +1,5 @@
+import {pageShop} from './channel';
+import {workOwner} from './mobileSession';
 /**
  * Offline order queue: IndexedDB store for pending orders when offline.
  * Synced to API when back online.
@@ -29,6 +31,7 @@ export interface PendingOrderPayload {
 export interface PendingOrderItem {
     localId: string;
     shopSlug: string;
+    owner?:string;
     payload: PendingOrderPayload;
     createdAt: string;
     status: 'pending' | 'syncing' | 'synced' | 'failed';
@@ -63,7 +66,7 @@ export async function addPendingOrder(shopSlug: string, payload: PendingOrderPay
     const localId = generateLocalId();
     const item: PendingOrderItem = {
         localId,
-        shopSlug,
+        shopSlug, owner:workOwner(shopSlug),
         payload,
         createdAt: new Date().toISOString(),
         status: 'pending',
@@ -86,7 +89,7 @@ export async function getAllPendingOrders(): Promise<PendingOrderItem[]> {
         req.onsuccess = () => {
             db.close();
             const items = (req.result as PendingOrderItem[]).filter(
-                (i) => i.status === 'pending' || i.status === 'failed'
+                (i) => i.owner && i.shopSlug===pageShop() && i.owner===workOwner(i.shopSlug) && (i.status === 'pending' || i.status === 'failed')
             );
             resolve(items.sort((a, b) => a.createdAt.localeCompare(b.createdAt)));
         };

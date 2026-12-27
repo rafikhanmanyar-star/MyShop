@@ -2,11 +2,10 @@ import React, { useState, useEffect } from 'react';
 import { procurementApi } from '../../../services/shopApi';
 import {
   formatPayFromAccountLabel,
-  paymentMethodForPayFromAccount,
-  pickDefaultPayFromAccountId,
   type PayFromAccountOption,
 } from '../../../utils/payFromAccounts';
 import Button from '../../ui/Button';
+import { localYmd } from '../../../utils/localYmd';
 import Select from '../../ui/Select';
 
 export type SupplierPaymentEditFormState = {
@@ -57,13 +56,14 @@ export function SupplierPaymentEditDialog({
   vendors,
   payFromAccounts,
   onClose,
-  onSaved,
+  onSubmitCorrection,
 }: {
   paymentId: string | null;
   vendors: any[];
   payFromAccounts: PayFromAccountOption[];
   onClose: () => void;
-  onSaved: () => void;
+  /** Posted payments are corrected: the changed payment goes to the Corrections dialog to confirm. */
+  onSubmitCorrection: (edited: Record<string, unknown>) => void;
 }) {
   const [loadingPayment, setLoadingPayment] = useState(false);
   const [updatingPayment, setUpdatingPayment] = useState(false);
@@ -97,8 +97,8 @@ export function SupplierPaymentEditDialog({
         setForm({
           supplierId: payment.supplier_id,
           amount: Number(payment.amount) || 0,
-          chartAccountId: chartId ? String(chartId) : pickDefaultPayFromAccountId(payFromAccounts),
-          paymentDate: (payment.payment_date || '').toString().slice(0, 10),
+          chartAccountId: chartId ? String(chartId) : '',
+          paymentDate: localYmd(payment.payment_date),
           reference: payment.reference || '',
           notes: payment.notes || '',
         });
@@ -225,29 +225,20 @@ export function SupplierPaymentEditDialog({
                     alert('This payment is not linked to any bills; it cannot be edited here.');
                     return;
                   }
-                  setUpdatingPayment(true);
-                  try {
-                    const payAcc = payFromAccounts.find((a) => a.id === form.chartAccountId);
-                    await procurementApi.updateSupplierPayment(paymentId, {
-                      supplierId: form.supplierId,
-                      amount: form.amount,
-                      paymentMethod: paymentMethodForPayFromAccount(payAcc?.code),
-                      chartAccountId: form.chartAccountId,
-                      paymentDate: form.paymentDate,
-                      reference: form.reference || undefined,
-                      notes: form.notes || undefined,
-                      allocations,
-                    });
-                    onSaved();
-                    onClose();
-                  } catch (err: unknown) {
-                    alert(procurementErr(err, 'Failed to update payment'));
-                  } finally {
-                    setUpdatingPayment(false);
-                  }
+                  const payAcc = payFromAccounts.find((a) => a.id === form.chartAccountId);
+                  onSubmitCorrection({
+                    amount: form.amount,
+                    paymentMethod: payAcc?.funding_type==='Cash'?'Cash' as const:'Bank' as const,
+                    chartAccountId: form.chartAccountId,
+                    bankAccountId: payAcc?.funding_id,
+                    paymentDate: form.paymentDate,
+                    notes: form.notes || undefined,
+                    allocations,
+                  });
+                  onClose();
                 }}
               >
-                {updatingPayment ? 'Saving...' : 'Save'}
+                {updatingPayment ? 'Saving...' : 'Continue'}
               </Button>
               <Button variant="outline" type="button" disabled={updatingPayment} onClick={() => !updatingPayment && onClose()}>
                 Cancel

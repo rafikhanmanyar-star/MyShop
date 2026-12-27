@@ -1,3 +1,4 @@
+import {hybrid,riderScope} from '../lib/hybrid';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
@@ -24,7 +25,8 @@ export default function QueueScreen() {
   const netOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
 
   const { data, isLoading, error } = useQuery({
-    queryKey: ['rider-orders', tab, deliveryFeedRevision],
+    queryKey: ['rider-orders', riderScope(), tab, deliveryFeedRevision],
+    networkMode:hybrid()?'always':'online',
     queryFn: () => riderApi.getOrders({ bucket: tab, limit: 40 }),
     placeholderData: () => {
       const cached = useOfflineStore.getState().getCachedOrders(tab);
@@ -34,6 +36,7 @@ export default function QueueScreen() {
 
   const onAccept = async (orderId: string) => {
     try {
+      if (!netOnline && hybrid()) throw Error('Reconnect to accept this assignment');
       if (!netOnline) {
         enqueue({ type: 'accept', orderId });
         showToast('Saved offline — will sync when online');
@@ -54,6 +57,7 @@ export default function QueueScreen() {
   return (
     <div className="r-page">
       <h2 style={{ margin: '0 0 12px', fontSize: 22, fontWeight: 800 }}>Delivery queue</h2>
+
       <div className="r-tabs">
         {TABS.map((t) => (
           <button

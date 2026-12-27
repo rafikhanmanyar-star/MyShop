@@ -1,0 +1,84 @@
+{
+  "appId": "com.myshop.standalone",
+  "productName": "MyShop POS",
+  "icon": "build/icon.png",
+  "afterPack": "scripts/afterPack-standalone.cjs",
+  "publish": null,
+  "directories": {
+    "output": "release/standalone"
+  },
+  "extraMetadata": {
+    "myshopProduct": "standalone"
+  },
+  "files": [
+    "package.json",
+    "electron/**/*",
+    "!electron/**/*.test.js",
+    "!electron/runtime/fixtures/**"
+  ],
+  "asarUnpack": [
+    "electron/runtime/**"
+  ],
+  "extraResources": [
+    {
+      "from": "build/server-prod",
+      "to": "server",
+      "filter": [
+        "dist/**/*",
+        "migrations/**/*",
+        "package.json"
+      ]
+    },
+    {
+      "from": "client/dist",
+      "to": "client/dist",
+      "filter": [
+        "**/*"
+      ]
+    },
+    {
+      "from": "build/runtime/node",
+      "to": "node",
+      "filter": [
+        "node.exe",
+        "LICENSE"
+      ]
+    },
+    {
+      "from": "build/runtime/pgsql",
+      "to": "pgsql",
+      "filter": [
+        "**/*"
+      ]
+    },
+    {
+      "from": "build/runtime/RUNTIME-MANIFEST.json",
+      "to": "RUNTIME-MANIFEST.json"
+    },
+    {
+      "from": "build/prereq",
+      "to": "prereq",
+      "filter": [
+        "vc_redist.x64.exe",
+        "PREREQ-MANIFEST.json"
+      ]
+    }
+  ],
+  "win": {
+    "target": [
+      "nsis"
+    ],
+    "signAndEditExecutable": false
+  },
+  "nsis": {
+    "oneClick": false,
+    "perMachine": true,
+    "allowElevation": true,
+    "allowToChangeInstallationDirectory": true,
+    "shortcutName": "MyShop POS",
+    "uninstallDisplayName": "MyShop POS",
+    "artifactName": "MyShop-POS-Setup-${version}.${ext}",
+    "deleteAppDataOnUninstall": false,
+    "include": "build/installer.nsh"
+  }
+}

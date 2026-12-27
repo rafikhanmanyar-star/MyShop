@@ -1,8 +1,17 @@
+import { notificationStream } from '../notificationStream.js';
+import { editionRouter } from '../editionRouter.js';
 import express from 'express';
+import { NOT_A_COUNTER } from './lan.js';
+import { SalesTaxRefused, getTaxSettings } from '../../services/salesTaxService.js';
+import { OpeningCashRefused, getOpeningCashService } from '../../services/openingCashService.js';
+import { getDatabaseService } from '../../services/databaseService.js';
 import { getShopService } from '../../services/shopService.js';
 import { getRiderService } from '../../services/riderService.js';
 import { getRiderAuthService } from '../../services/riderAuthService.js';
-import { getSalesReturnService } from '../../services/salesReturnService.js';
+import { getSalesReturnService, CashRefundRefused } from '../../services/salesReturnService.js';
+import { checkPosSale } from '../../services/pos/posControls.js';
+import { idempotent } from '../../services/idempotency.js';
+import { getHeldSalesService, heldSaleReviewOn } from '../../services/heldSalesService.js';
 import { getOfferService } from '../../services/offerService.js';
 import { getTenantManagementService } from '../../services/tenantManagementService.js';
 import { checkRole } from '../../middleware/roleMiddleware.js';
@@ -10,7 +19,10 @@ import * as fs from 'fs';
 import multer from 'multer';
 import path from 'path';
 import sharp from 'sharp';
-import recipesAdminRoutes from './recipesAdmin.js';
+import categoriesRoutes from './categories.js';
+import settingsRoutes from './settings.js';
+import { hasFeature, type EditionFeature } from '../../config/edition.js';
+import { sendPlainError } from '../../utils/plainErrors.js';
 
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => {
@@ -45,11 +57,78 @@ const categoryIconUpload = multer({
   },
 });
 
-const router = express.Router();
+const router = editionRouter('shop');
 
 console.log('✅ Shop router initialized');
 
-router.use('/admin/recipes', recipesAdminRoutes);
+/** 404s a route group whose feature is not part of this edition (see shared/editionFeatures.ts). */
+function requireFeature(feature: EditionFeature): express.RequestHandler {
+  return (_req, res, next) => {
+    if (hasFeature(feature)) return next();
+    res.status(404).json({ error: 'Not found' });
+  };
+}
+
+// Recipe administration excluded.
+router.use('/riders', requireFeature('riders'));
+router.use('/offers', requireFeature('offers'));
+// Pull sync for the browser offline mirror: Cloud's offline queue only. Simple and Network read from the API.
+router.use('/sync', requireFeature('offlineSaleQueue'));
+// Owner review of held offline sales (UAT F17): switched off in every edition pending a separate decision.
+router.use('/held-sales', (_req, res, next) => (heldSaleReviewOn() ? next() : res.status(404).json({ error: 'Not found' })));
+
+/**
+ * Simple / Network (Option A): is a change an older version left in a browser already in the books? Read-only.
+ * sale → by sale number; purchase bill → by bill number; category → by name; product → by SKU or name;
+ * expense / supplier payment → a similar entry (same amount, same day) is only a "possible" match.
+ */
+router.post('/browser-changes/check', requireFeature('legacyBrowserChanges'), checkRole(['admin']), async (req: any, res) => {
+  try {
+    const { getDatabaseService } = await import('../../services/databaseService.js');
+    const db = getDatabaseService();
+    const items: any[] = Array.isArray(req.body?.items) ? req.body.items.slice(0, 500) : [];
+    const t = req.tenantId;
+    const results = [];
+    for (const i of items) {
+      const ref = i?.ref == null ? null : String(i.ref);
+      const amount = Number.isFinite(Number(i?.amount)) ? Number(i.amount) : null;
+      const day = i?.date ? String(i.date).slice(0, 10) : null;
+      let found: 'yes' | 'possible' | 'no' | 'unknown' = 'unknown';
+      let detail = '';
+      if (i?.kind === 'sale' && ref) {
+        const r = (await db.query(`SELECT id, created_at, grand_total FROM shop_sales WHERE tenant_id = $1 AND sale_number = $2`, [t, ref]))[0];
+        found = r ? 'yes' : 'no';
+        detail = r ? `sale ${ref} recorded ${new Date(r.created_at).toISOString().slice(0, 16).replace('T', ' ')}, PKR ${Number(r.grand_total)}` : `no sale numbered ${ref}`;
+      } else if (i?.kind === 'purchase_bill' && ref) {
+        const r = (await db.query(`SELECT id FROM purchase_bills WHERE tenant_id = $1 AND bill_number = $2`, [t, ref]))[0];
+        found = r ? 'yes' : 'no';
+        detail = r ? `bill ${ref} is in Purchases` : `no bill numbered ${ref}`;
+      } else if (i?.kind === 'category' && ref) {
+        const r = (await db.query(`SELECT id FROM categories WHERE tenant_id = $1 AND lower(name) = lower($2) LIMIT 1`, [t, ref]).catch(() => []))[0];
+        found = r ? 'yes' : 'no';
+        detail = r ? `category "${ref}" exists` : `no category "${ref}"`;
+      } else if (i?.kind === 'product' && ref) {
+        const r = (await db.query(`SELECT id, name FROM shop_products WHERE tenant_id = $1 AND (sku = $2 OR lower(name) = lower($2)) LIMIT 1`, [t, ref]))[0];
+        found = r ? 'possible' : 'no';
+        detail = r ? `a product "${r.name}" matches` : `no product "${ref}"`;
+      } else if (i?.kind === 'expense' && amount != null) {
+        const rows = await db.query(`SELECT id FROM expenses WHERE tenant_id = $1 AND amount = $2 ${day ? 'AND expense_date::date = $3::date' : ''} LIMIT 5`, day ? [t, amount, day] : [t, amount]);
+        found = rows.length ? 'possible' : 'no';
+        detail = rows.length ? `${rows.length} expense(s) of PKR ${amount}${day ? ` on ${day}` : ''} in the books` : `no expense of PKR ${amount}${day ? ` on ${day}` : ''}`;
+      } else if (i?.kind === 'supplier_payment' && amount != null) {
+        const rows = await db.query(`SELECT id FROM supplier_payments WHERE tenant_id = $1 AND amount = $2 ${day ? 'AND payment_date::date = $3::date' : ''} LIMIT 5`, day ? [t, amount, day] : [t, amount]);
+        found = rows.length ? 'possible' : 'no';
+        detail = rows.length ? `${rows.length} supplier payment(s) of PKR ${amount} in the books` : `no supplier payment of PKR ${amount}`;
+      } else {
+        detail = 'cannot be matched automatically; compare by hand';
+      }
+      results.push({ key: i?.key, found, detail });
+    }
+    res.json({ results });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
 
 // --- Offline sync (bootstrap + incremental) ---
 router.get('/sync/bootstrap', checkRole(['admin', 'pos_cashier', 'accountant']), async (req: any, res) => {
@@ -81,6 +160,18 @@ router.get('/dashboard/overview', checkRole(['admin', 'pos_cashier', 'accountant
   }
 });
 
+// Sales Today / Unique Customers Today (1.2.14): live, uncached, on the shop's own business day.
+router.get('/dashboard/daily-activity', checkRole(['admin', 'pos_cashier', 'accountant']), async (req: any, res) => {
+  try {
+    const raw = typeof req.query.branchId === 'string' ? req.query.branchId : '';
+    const data = await getShopService().getDailyActivity(req.tenantId, raw && raw !== 'all' ? raw : null);
+    res.set('Cache-Control', 'no-store');
+    res.json(data);
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 router.get('/public-test', (_req, res) => {
   res.json({ message: 'Shop routes are working' });
 });
@@ -100,7 +191,7 @@ router.post('/branches', checkRole(['admin']), async (req: any, res) => {
     const branchId = await getShopService().createBranch(req.tenantId, req.body);
     res.status(201).json({ id: branchId, message: 'Branch registered successfully' });
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    sendPlainError(res, error, 'branches'); // uat.29 R-5
   }
 });
 
@@ -109,7 +200,7 @@ router.put('/branches/:id', checkRole(['admin']), async (req: any, res) => {
     await getShopService().updateBranch(req.tenantId, req.params.id, req.body);
     res.json({ success: true, message: 'Branch updated successfully' });
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    sendPlainError(res, error, 'branches'); // uat.29 R-5
   }
 });
 
@@ -242,43 +333,8 @@ router.delete('/terminals/:id', async (req: any, res) => {
   }
 });
 
-// --- Categories ---
-router.get('/categories', async (req: any, res) => {
-  try {
-    const categories = await getShopService().getShopCategories(req.tenantId);
-    res.json(categories);
-  } catch (error: any) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-router.post('/categories', async (req: any, res) => {
-  try {
-    const id = await getShopService().createShopCategory(req.tenantId, req.body);
-    res.status(201).json({ id, message: 'Category created' });
-  } catch (error: any) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-router.put('/categories/:id', async (req: any, res) => {
-  try {
-    await getShopService().updateShopCategory(req.tenantId, req.params.id, req.body);
-    res.json({ success: true, message: 'Category updated' });
-  } catch (error: any) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-router.delete('/categories/:id', async (req: any, res) => {
-  try {
-    await getShopService().deleteShopCategory(req.tenantId, req.params.id);
-    res.json({ success: true, message: 'Category deleted' });
-  } catch (error: any) {
-    const status = error.statusCode || 500;
-    res.status(status).json({ error: error.message });
-  }
-});
+// --- Categories (WP-20: reads for all roles, writes owner-only) ---
+router.use('/categories', categoriesRoutes);
 
 // --- Shop brands (POS + mobile filter) ---
 router.get('/brands', async (req: any, res) => {
@@ -320,20 +376,6 @@ router.delete('/brands/:id', async (req: any, res) => {
 // --- Products ---
 router.get('/products', async (req: any, res) => {
   try {
-    console.log('--- GET /api/shop/products ---');
-    console.log('Headers:', {
-      authorization: req.headers.authorization ? 'Bearer ***' : 'none',
-      tenantId: req.headers.tenantid || req.headers.tenant_id,
-      orgId: req.headers.orgid || req.headers.org_id
-    });
-    console.log('Params:', req.params);
-    console.log('Query:', req.query);
-    console.log('Decoded Request User/Tenant:', {
-      tenantId: req.tenantId,
-      userId: req.userId,
-      role: req.userRole
-    });
-
     if (!req.tenantId) {
       console.warn('❌ Missing tenantId for products request');
       return res.status(400).json({ success: false, message: 'Missing tenantId', code: 'MISSING_TENANT' });
@@ -342,7 +384,6 @@ router.get('/products', async (req: any, res) => {
     // Determine tenant fallback (using tenantId instead of organization_id)
     const tenantId = req.tenantId;
 
-    console.log(`Executing getProducts for tenantId = ${tenantId}`);
 
     // Attempt DB fetch
     const products = await getShopService().getProducts(tenantId);
@@ -462,7 +503,7 @@ router.post('/upload-image', (req, res, next) => {
   });
 });
 
-router.post('/upload-category-icon', (req, res, next) => {
+router.post('/upload-category-icon', checkRole(['admin']), (req, res, next) => {
   categoryIconUpload.single('image')(req, res, async (err) => {
     if (err instanceof multer.MulterError) {
       return res.status(400).json({ error: `Upload error: ${err.message}` });
@@ -573,13 +614,31 @@ router.get('/inventory/skus', async (req: any, res) => {
   }
 });
 
-router.post('/inventory/adjust', async (req: any, res) => {
+router.post('/inventory/count',checkRole(['admin','accountant']),async(req:any,res)=>{
+  try{res.json(await getShopService().reviewCounts(req.tenantId,req.user.userId,req.body))}
+  catch(e:any){res.status(e.statusCode||409).json({error:e.message})}
+})
+// uat.33 (Rafi, 27 Dec, item 3): adjust and transfer are on the Stock screen and Inventory > Adjustments, which only the owner
+// can open (App.tsx /inventory, every edition), so the server now refuses other roles too. Counts keep their own route.
+router.post('/inventory/adjust', checkRole(['admin']), async (req: any, res) => {
   try {
-    const data = { ...req.body, userId: req.user?.userId || 'system' };
-    const result = await getShopService().adjustInventory(req.tenantId, data);
+    // uat.32/33: an opening load is only for the imports, and a count line only for the count review.
+    const { openingLoad: _openingLoad, countLine: _countLine, ...body } = req.body ?? {};
+    const userId = req.user?.userId || 'system';
+    // uat.32 review M-1: the posting depends on the type, so only the two kinds the screens make are accepted. A transfer
+    // moves both legs at once (it used to send only the source leg, and the units never arrived).
+    if (body.type === 'Transfer') {
+      if (!body.destinationWarehouseId) return res.status(400).json({ error: 'Choose the destination warehouse for the transfer.' });
+      return res.status(200).json(await getShopService().transferStock(req.tenantId, {
+        productId: body.productId, sourceWarehouseId: body.warehouseId, destinationWarehouseId: body.destinationWarehouseId,
+        quantity: Number(body.quantity), referenceId: body.referenceId, reason: body.reason, userId,
+      }));
+    }
+    if (body.type !== 'Adjustment') return res.status(400).json({ error: 'Unknown stock change type.' });
+    const result = await getShopService().adjustInventory(req.tenantId, { ...body, userId });
     res.status(200).json(result);
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    res.status(error.statusCode || 500).json({ error: error.message });
   }
 });
 
@@ -596,6 +655,11 @@ router.get('/inventory/movements', async (req: any, res) => {
 
 router.get('/inventory/expiry-summary', async (req: any, res) => {
   try {
+    const product=String(req.query.productId||''),warehouse=String(req.query.warehouseId||'');
+    if(product&&warehouse) {
+      const rows=await getShopService().getAdjustmentLots(req.tenantId,product,warehouse);
+      return res.json({rows});
+    }
     const summary = await getShopService().getInventoryExpirySummary(req.tenantId);
     res.json(summary);
   } catch (error: any) {
@@ -625,6 +689,7 @@ router.get('/sales', checkRole(['admin', 'pos_cashier', 'accountant']), async (r
     const raw = req.query?.days;
     const days = raw != null && raw !== '' ? parseInt(String(raw), 10) : null;
     const sales = await getShopService().getSales(req.tenantId, {
+      hybridBuyer: req.userRole==='admin', branch:req.branchId,
       days: days != null && Number.isFinite(days) && days > 0 ? days : null,
     });
     res.json(sales);
@@ -634,26 +699,39 @@ router.get('/sales', checkRole(['admin', 'pos_cashier', 'accountant']), async (r
 });
 
 router.post('/sales', checkRole(['admin', 'pos_cashier']), async (req: any, res) => {
+  // WP-05 Shop Network: checkout only on a registered counter (a revoked one is refused at once).
+  if (hasFeature('lanPairing') && !req.device) {
+    return res.status(403).json({ error: NOT_A_COUNTER, code: 'DEVICE_NOT_REGISTERED' });
+  }
   try {
-    const body = { ...req.body, userId: req.userId ?? req.body?.userId };
+    // Who sells comes from the session only; shiftId in the body is a request the service checks (UAT F11).
+    const { userId: _u, userRole: _r, ...rest } = req.body ?? {};
+    const body = { ...rest, userId: req.userId ?? null, userRole: req.userRole ?? null };
+    // WP-05-7 (Shop Network): the sale's terminal is the approved device's own, never one named in the request.
+    if (hasFeature('lanPairing')) body.terminalId = req.device?.terminalId ?? null;
     const pm = (body.paymentMethod || '').toLowerCase();
     if (pm.includes('khata') && !body.customerId) {
       return res.status(400).json({ error: 'Customer is required when payment method is Khata / Credit' });
     }
-    const result = await getShopService().createSale(req.tenantId, body);
+    // WP-08: the day (Simple), the counter's shift (Network/Cloud) and approvals, before anything is posted.
+    const { approvalToken, ...saleBody } = body;
+    await checkPosSale(req.tenantId, { ...saleBody, approvalToken }, { userId: req.userId ?? null, role: req.userRole ?? null, deviceTerminalId: req.device?.terminalId ?? null });
+    const result = await getShopService().createSale(req.tenantId, saleBody);
     if (req.timedout) return;
     const saleId = typeof result === 'object' && result?.id != null ? result.id : result;
     const barcode_value = typeof result === 'object' && result?.barcode_value != null ? result.barcode_value : undefined;
     res.status(201).json({ id: saleId, barcode_value, message: 'Sale completed successfully' });
   } catch (error: any) {
     if (req.timedout) return;
+    if (error instanceof CashRefundRefused) return res.status(error.statusCode).json({ error: error.message, code: error.code, heldId: (error as any).heldId, ...((error as any).reasons ? { reasons: (error as any).reasons } : {}) });
+    if (error instanceof SalesTaxRefused) return res.status(400).json({ error: error.message, code: error.code, detail: error.detail });
     const message = (error && typeof error === 'object' && 'message' in error)
       ? error.message
       : String(error ?? 'Internal server error');
     const safeMessage = message || 'Internal server error';
     console.error('POST /shop/sales failed:', safeMessage, error);
     const isClientError =
-      /insufficient stock|deactivated sku|must have at least|customer required|payment account|not found/i.test(
+      /insufficient stock|deactivated sku|must have at least|customer required|payment account|not found|cannot be combined/i.test(
         safeMessage
       );
     res.status(isClientError ? 400 : 500).json({ error: safeMessage });
@@ -670,6 +748,69 @@ router.get('/sales/returns', checkRole(['admin', 'pos_cashier', 'accountant']), 
   }
 });
 
+// Held offline sales: the owner's review list, and post / decline (owner only, reason required, audited).
+router.get('/held-sales', checkRole(['admin']), async (req: any, res) => {
+  try {
+    res.json(await getHeldSalesService().list(req.tenantId, req.query.status === 'all' ? 'all' : 'held'));
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+router.post('/held-sales/:id/post', checkRole(['admin']), async (req: any, res) => {
+  try {
+    res.json(await getHeldSalesService().post(req.tenantId, req.params.id, {
+      mode: req.body?.mode, shiftId: req.body?.shiftId, note: req.body?.note, reason: req.body?.reason,
+      actor: { id: req.userId, role: req.userRole, name: req.user?.name ?? req.user?.username ?? '' },
+    }));
+  } catch (error: any) {
+    if (error instanceof CashRefundRefused) return res.status(error.statusCode).json({ error: error.message, code: error.code });
+    res.status(/insufficient stock|not found/i.test(String(error?.message)) ? 400 : 500).json({ error: error.message });
+  }
+});
+router.post('/held-sales/:id/preview', checkRole(['admin']), async (req: any, res) => {
+  try {
+    res.json(await getHeldSalesService().preview(req.tenantId, req.params.id, {
+      mode: req.body?.mode, shiftId: req.body?.shiftId, note: req.body?.note, reason: req.body?.reason,
+      actor: { id: req.userId, role: req.userRole, name: req.user?.name ?? req.user?.username ?? '' },
+    }));
+  } catch (error: any) {
+    if (error instanceof CashRefundRefused) return res.status(error.statusCode).json({ error: error.message, code: error.code });
+    res.status(/insufficient stock|not found/i.test(String(error?.message)) ? 400 : 500).json({ error: error.message });
+  }
+});
+router.post('/held-sales/:id/decline', checkRole(['admin']), async (req: any, res) => {
+  try {
+    res.json(await getHeldSalesService().decline(req.tenantId, req.params.id, {
+      reason: req.body?.reason, goodsTaken: req.body?.goodsTaken, cashKept: req.body?.cashKept, overageNotThisSale: req.body?.overageNotThisSale === true,
+      actor: { id: req.userId, role: req.userRole, name: req.user?.name ?? '' },
+    }));
+  } catch (error: any) {
+    if (error instanceof CashRefundRefused) return res.status(error.statusCode).json({ error: error.message, code: error.code });
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// UAT F10 reconciliation: past cash refunds no drawer accounts for (read-only), and the owner's audited decision.
+router.get('/sales/returns/unattributed-cash', checkRole(['admin']), async (req: any, res) => {
+  try {
+    res.json(await getSalesReturnService().listUnattributedCashRefunds(req.tenantId));
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.post('/sales/returns/:id/attribute-drawer', checkRole(['admin']), async (req: any, res) => {
+  try {
+    res.json(await getSalesReturnService().attributeCashRefundToDrawer(req.tenantId, req.params.id, {
+      shiftId: String(req.body?.shiftId ?? ''), reason: String(req.body?.reason ?? ''), dryRun: req.body?.dryRun === true,
+      actor: { id: req.userId, name: req.user?.name ?? req.user?.username ?? '', role: req.userRole },
+    }));
+  } catch (error: any) {
+    if (error instanceof CashRefundRefused) return res.status(error.statusCode).json({ error: error.message, code: error.code });
+    res.status(500).json({ error: error.message });
+  }
+});
+
 router.get('/sales/returns/:id', checkRole(['admin', 'pos_cashier', 'accountant']), async (req: any, res) => {
   try {
     const row = await getSalesReturnService().getReturnById(req.tenantId, req.params.id);
@@ -680,13 +821,22 @@ router.get('/sales/returns/:id', checkRole(['admin', 'pos_cashier', 'accountant'
   }
 });
 
-router.post('/sales/returns', checkRole(['admin', 'pos_cashier']), async (req: any, res) => {
+/**
+ * A return as the service takes it: who refunds comes from the session only (UAT F10). The body cannot name the user,
+ * the role, or a shift/terminal for the refund; only drawerShiftId, which the service checks (open, this shop, and the
+ * cashier's own for a cashier).
+ */
+function returnInputFromRequest(req: any) {
+  const { userId: _u, userRole: _r, shiftId: _s, terminalId: _t, ...body } = req.body ?? {};
+  return { ...body, userId: req.userId ?? null, userRole: req.userRole ?? null, drawerShiftId: body.drawerShiftId ?? null };
+}
+
+router.post('/sales/returns', checkRole(['admin', 'pos_cashier']), idempotent('sales_return.create'), async (req: any, res) => {
   try {
-    const body = { ...req.body, userId: req.userId ?? req.body?.userId };
-    const result = await getSalesReturnService().createReturn(req.tenantId, body);
-    res.status(201).json(result);
+    res.status(201).json(await getSalesReturnService().createReturn(req.tenantId, returnInputFromRequest(req)));
   } catch (error: any) {
-    const status = /not found|void|already|exceeds|required|Invalid/i.test(String(error.message)) ? 400 : 500;
+    if (error instanceof CashRefundRefused) return res.status(error.statusCode).json({ error: error.message, code: error.code });
+    const status = /not found|void|already|exceeds|required|Invalid|Use FULL|return type|whole number|cannot be negative|must be positive/i.test(String(error.message)) ? 400 : 500;
     res.status(status).json({ error: error.message || 'Failed to create return' });
   }
 });
@@ -712,11 +862,10 @@ router.get('/sales-returns/:id', checkRole(['admin', 'pos_cashier', 'accountant'
 
 router.post('/sales-returns', checkRole(['admin', 'pos_cashier']), async (req: any, res) => {
   try {
-    const body = { ...req.body, userId: req.userId ?? req.body?.userId };
-    const result = await getSalesReturnService().createReturn(req.tenantId, body);
-    res.status(201).json(result);
+    res.status(201).json(await getSalesReturnService().createReturn(req.tenantId, returnInputFromRequest(req)));
   } catch (error: any) {
-    const status = /not found|void|already|exceeds|required|Invalid/i.test(String(error.message)) ? 400 : 500;
+    if (error instanceof CashRefundRefused) return res.status(error.statusCode).json({ error: error.message, code: error.code });
+    const status = /not found|void|already|exceeds|required|Invalid|Use FULL|return type|whole number|cannot be negative|must be positive/i.test(String(error.message)) ? 400 : 500;
     res.status(status).json({ error: error.message || 'Failed to create return' });
   }
 });
@@ -771,7 +920,98 @@ router.get('/policies', async (req: any, res) => {
   }
 });
 
-router.post('/policies', async (req: any, res) => {
+// WP-10 decision Q5: settings writes are owner-only.
+// WP-08-Q6: sales-tax settings (Settings › Accounting). Off unless the owner registers the shop; audited.
+router.get('/sales-tax', async (req: any, res) => {
+  try {
+    const db = getDatabaseService();
+    const t = await getTaxSettings(db, req.tenantId);
+    const rated = (await db.query(`SELECT COUNT(*) AS n FROM shop_products WHERE tenant_id = $1 AND COALESCE(tax_rate, 0) > 0`, [req.tenantId]))[0];
+    res.json({ ...t, itemsWithRate: Number(rated?.n) || 0 });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.put('/sales-tax', checkRole(['admin']), async (req: any, res) => {
+  try {
+    const b = req.body ?? {};
+    const registered = b.registered === true;
+    const inclusive = b.inclusive === true;
+    const registrationNo = String(b.registrationNo ?? '').trim();
+    const defaultRate = Number(b.defaultRate ?? 0);
+    if (registered && (!registrationNo || registrationNo.length > 40)) {
+      return res.status(400).json({ error: 'Enter the sales-tax registration number (up to 40 characters).', code: 'TAX_REGISTRATION_REQUIRED' });
+    }
+    if (!Number.isFinite(defaultRate) || defaultRate < 0 || defaultRate > 100) {
+      return res.status(400).json({ error: 'The default rate must be between 0 and 100 %.', code: 'TAX_RATE_INVALID' });
+    }
+    const db = getDatabaseService();
+    const before = await getTaxSettings(db, req.tenantId);
+    await db.transaction(async (tx: any) => {
+      await tx.query(
+        `INSERT INTO shop_policies (tenant_id, sales_tax_registered, sales_tax_registration_no, tax_inclusive, default_tax_rate, sales_tax_needs_review, updated_at)
+         VALUES ($1, $2, $3, $4, $5, FALSE, NOW())
+         ON CONFLICT (tenant_id) DO UPDATE SET sales_tax_registered = $2, sales_tax_registration_no = $3, tax_inclusive = $4,
+           default_tax_rate = $5, sales_tax_needs_review = FALSE, updated_at = NOW()`,
+        [req.tenantId, registered, registered ? registrationNo : null, inclusive, defaultRate]
+      );
+      const { writeAudit } = await import('../../services/corrections/audit.js');
+      await writeAudit(tx, req.tenantId, {
+        entity: 'settings', entityId: 'sales_tax', action: 'sales_tax_settings_changed',
+        actor: { id: req.userId, name: req.user?.username ?? '', role: req.userRole }, reason: b.reason ? String(b.reason).slice(0, 300) : null,
+        before: { registered: before.registered, inclusive: before.inclusive, registrationNo: before.registrationNo, defaultRate: before.defaultRate, needsReview: before.needsReview },
+        after: { registered, inclusive, registrationNo: registered ? registrationNo : null, defaultRate },
+      });
+    });
+    res.json(await getTaxSettings(db, req.tenantId));
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Opening cash in the books (owner direction 2026-09-29): a one-time opening balance for a new shop, and an
+// owner-reviewed reconciliation (preview, then confirm that exact preview) for an existing one. Owner only; nothing
+// posts by itself. The counted float of each day is never journaled.
+const cashActor = (req: any) => ({ id: String(req.userId ?? ''), role: String(req.userRole ?? ''), name: req.user?.name ?? req.user?.username ?? '' });
+const cashFail = (res: express.Response, e: any) =>
+  e instanceof OpeningCashRefused
+    ? res.status(e.statusCode).json({ error: e.message, code: e.code, ...e.extra })
+    : res.status(500).json({ error: e?.message || 'Cash in the books failed' });
+
+router.get('/cash/books', checkRole(['admin', 'accountant']), async (req: any, res) => {
+  try {
+    res.json(await getOpeningCashService().status(req.tenantId));
+  } catch (e) {
+    cashFail(res, e);
+  }
+});
+
+router.post('/cash/opening-balance', checkRole(['admin']), idempotent('cash.opening_balance'), async (req: any, res) => {
+  try {
+    res.status(201).json(await getOpeningCashService().recordOpeningBalance(req.tenantId, cashActor(req), req.body ?? {}));
+  } catch (e) {
+    cashFail(res, e);
+  }
+});
+
+router.post('/cash/reconciliation/preview', checkRole(['admin']), async (req: any, res) => {
+  try {
+    res.json(await getOpeningCashService().previewReconciliation(req.tenantId, cashActor(req), req.body ?? {}));
+  } catch (e) {
+    cashFail(res, e);
+  }
+});
+
+router.post('/cash/reconciliation', checkRole(['admin']), idempotent('cash.reconciliation'), async (req: any, res) => {
+  try {
+    res.status(201).json(await getOpeningCashService().confirmReconciliation(req.tenantId, cashActor(req), req.body ?? {}));
+  } catch (e) {
+    cashFail(res, e);
+  }
+});
+
+router.post('/policies', checkRole(['admin']), async (req: any, res) => {
   try {
     const policies = await getShopService().updatePolicies(req.tenantId, req.body);
     res.json(policies);
@@ -784,7 +1024,7 @@ router.post('/policies', async (req: any, res) => {
 router.get('/bank-accounts', checkRole(['admin', 'accountant', 'pos_cashier']), async (req: any, res) => {
   try {
     const activeOnly = req.query.activeOnly !== 'false';
-    const list = await getShopService().getBankAccounts(req.tenantId, activeOnly);
+    const list = await getShopService().getBankAccounts(req.tenantId, activeOnly, req.app.locals.hybridAccountRoles);
     res.json(list);
   } catch (error: any) {
     res.status(500).json({ error: error.message });
@@ -796,12 +1036,12 @@ router.post('/bank-accounts', checkRole(['admin', 'accountant']), async (req: an
     const id = await getShopService().createBankAccount(req.tenantId, req.body);
     res.status(201).json({ id, message: 'Bank account created' });
   } catch (error: any) {
-    const status = error.statusCode === 409 ? 409 : 500;
+    const status = error.statusCode === 409 || error.statusCode === 400 ? error.statusCode : 500;
     res.status(status).json({ error: error.message });
   }
 });
 
-router.put('/bank-accounts/:id', async (req: any, res) => {
+router.put('/bank-accounts/:id', checkRole(['admin', 'accountant']), async (req: any, res) => {
   try {
     await getShopService().updateBankAccount(req.tenantId, req.params.id, req.body);
     res.json({ success: true, message: 'Bank account updated' });
@@ -810,7 +1050,7 @@ router.put('/bank-accounts/:id', async (req: any, res) => {
   }
 });
 
-router.delete('/bank-accounts/:id', async (req: any, res) => {
+router.delete('/bank-accounts/:id', checkRole(['admin', 'accountant']), async (req: any, res) => {
   try {
     await getShopService().deleteBankAccount(req.tenantId, req.params.id);
     res.json({ success: true, message: 'Bank account deactivated' });
@@ -965,7 +1205,7 @@ router.get('/branding', async (req: any, res) => {
   }
 });
 
-router.post('/branding', async (req: any, res) => {
+router.post('/branding', checkRole(['admin']), async (req: any, res) => {
   try {
     const branding = await getShopService().updateTenantBranding(req.tenantId, req.body);
     res.json(branding);
@@ -1010,7 +1250,7 @@ router.get('/pos-settings', async (req: any, res) => {
   }
 });
 
-router.post('/pos-settings', async (req: any, res) => {
+router.post('/pos-settings', checkRole(['admin']), async (req: any, res) => {
   try {
     const settings = await getShopService().updatePosSettings(req.tenantId, req.body);
     res.json(settings);
@@ -1106,7 +1346,12 @@ router.get(
   }
 );
 
-// --- Settings edit lock (multi-user: one editor at a time for Settings module) ---
+// --- WP-10 Settings API (approvals, general, per-section locks) ---
+router.use('/settings', settingsRoutes);
+
+// --- Legacy shop-wide Settings edit lock (clients before WP-10; new clients use /settings/locks/:section) ---
+// Only the owner can hold it: other roles get a no-op lock so an older cashier or accountant
+// client that merely opens Settings can no longer lock the owner out.
 router.get('/settings/edit-lock', checkRole(['admin', 'pos_cashier', 'accountant']), async (req: any, res) => {
   try {
     const status = await getShopService().getSettingsEditLock(req.tenantId);
@@ -1123,6 +1368,10 @@ router.post('/settings/edit-lock', checkRole(['admin', 'pos_cashier', 'accountan
     const userName = (req.body?.userName as string | undefined)?.trim() || req.user?.username || null;
     if (!userId) {
       return res.status(400).json({ error: 'Missing user context' });
+    }
+    const holdsLocks = req.user?.role === 'admin';
+    if (!holdsLocks && (action === 'acquire' || action === 'heartbeat')) {
+      return res.json({ acquired: true, ok: true, expiresAt: new Date(Date.now() + 90_000).toISOString(), readOnly: true });
     }
     if (action === 'acquire') {
       const result = await getShopService().acquireSettingsEditLock(req.tenantId, userId, userName);
@@ -1205,44 +1454,20 @@ router.delete('/offers/:id', checkRole(['admin']), async (req: any, res) => {
 // Realtime (SSE): same pg_notify channel as accounting daily stream — for POS/cashier refresh on returns, etc.
 router.get('/realtime/stream', checkRole(['admin', 'pos_cashier', 'accountant']), async (req: any, res) => {
   const tenantId = req.tenantId;
-  res.writeHead(200, {
-    'Content-Type': 'text/event-stream',
-    'Cache-Control': 'no-cache',
-    Connection: 'keep-alive',
-    'X-Accel-Buffering': 'no',
-  });
-  res.write(`data: ${JSON.stringify({ type: 'connected', tenantId })}\n\n`);
-  const heartbeat = setInterval(() => {
-    res.write(`data: ${JSON.stringify({ type: 'heartbeat', timestamp: new Date().toISOString() })}\n\n`);
-  }, 30000);
-  const { getDatabaseService } = await import('../../services/databaseService.js');
-  const db = getDatabaseService();
-  const pool = db.getPool();
-  let pgClient: any = null;
-  if (pool) {
-    try {
-      pgClient = await pool.connect();
-      await pgClient.query('LISTEN daily_report_updated');
-      pgClient.on('notification', (msg: any) => {
-        try {
-          const payload = JSON.parse(msg.payload);
-          if (payload.tenantId === tenantId) {
-            res.write(`data: ${JSON.stringify({ type: payload.type || 'daily_report_updated', ...payload })}\n\n`);
-          }
-        } catch (err) {
-          console.error('SSE shop realtime parse error:', err);
+  return notificationStream(req, res, {
+    pool: () => getDatabaseService().getPool(),
+    connected: { tenantId },
+    channels: ['daily_report_updated'],
+    receive(msg, send) {
+      try {
+        const payload = JSON.parse(msg.payload ?? '');
+        if (payload.tenantId === tenantId) {
+          send({ type: payload.type || 'daily_report_updated', ...payload });
         }
-      });
-    } catch (err) {
-      console.error('SSE shop realtime LISTEN error:', err);
-    }
-  }
-  req.on('close', () => {
-    clearInterval(heartbeat);
-    if (pgClient) {
-      pgClient.query('UNLISTEN daily_report_updated').catch(() => {});
-      pgClient.release();
-    }
+      } catch (err) {
+        console.error('SSE shop realtime parse error:', err);
+      }
+    },
   });
 });
 

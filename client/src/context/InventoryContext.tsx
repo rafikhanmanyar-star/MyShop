@@ -1,5 +1,7 @@
 
 import React, { createContext, useContext, useState, useCallback, useMemo, useRef, startTransition } from 'react';
+import { IS_STANDALONE } from '../config/edition';
+import { canReachServer } from '../config/connectivity';
 import { useLocation } from 'react-router-dom';
 import {
     InventoryItem,
@@ -22,12 +24,14 @@ import {
 import { subscribeToOnline } from '../services/productSyncService';
 import { showAppToast } from '../utils/appToast';
 import type { ProductApiResult } from '../services/shopApi';
+import { notRecorded, syncMirrorAllowed, writeQueueAllowed } from '../offline/browserQueue';
 import { getAllLocalSkus, getMirrorWarehouses, getSyncMeta, isOfflineMirrorForTenant } from '../offline/localDb';
 import { routeNeedsCatalog } from '../utils/routeNeedsCatalog';
 import { mapRowsInChunks, parseJsonRecord } from '../utils/catalogMapping';
 import { resolvePosWarehouseWithStock } from '../components/shop/pos/posProductCardUtils';
 import { perfMark, perfMeasure, perfWarn, debugTrace } from '../utils/perfTrace';
 import { consumeLastCatalogSyncResult } from '../offline/syncEngine';
+import { createCoalescedRunner, GENERIC_CHANGE_EVENT, onShopData, STOCK_EVENTS } from '../services/shopDataEvents';
 
 interface InventoryContextType {
     items: InventoryItem[];
@@ -39,8 +43,8 @@ interface InventoryContextType {
     addItem: (item: InventoryItem, imageFile?: File) => Promise<InventoryItem>;
     updateItem: (id: string, updates: Partial<InventoryItem>) => Promise<void>;
     deleteItem: (id: string) => Promise<void>;
-    updateStock: (itemId: string, warehouseId: string, delta: number, type: any, referenceId: string, notes?: string) => void;
-    requestTransfer: (transfer: Omit<StockTransfer, 'id' | 'timestamp' | 'status'>) => void;
+    updateStock: (itemId: string, warehouseId: string, delta: number, type: any, referenceId: string, notes?: string,expectedOnHand?:number,firstLot?:string) => void;
+    requestTransfer: (transfer: Omit<StockTransfer, 'id' | 'timestamp' | 'status'>, key?: string) => Promise<void>;
     approveAdjustment: (adjustmentId: string) => void;
     refreshWarehouses: () => Promise<void>; // Refresh warehouses list
     refreshItems: (options?: { force?: boolean }) => Promise<void>;
@@ -57,6 +61,8 @@ interface InventoryContextType {
     // Filters & Dashboard Data
     lowStockItems: InventoryItem[];
     totalInventoryValue: number;
+    /** Why the catalogue could not be loaded (null when it loaded): a rejected or failed request is not an empty shop. */
+    loadError: string | null;
 }
 
 const InventoryContext = createContext<InventoryContextType | undefined>(undefined);
@@ -207,6 +213,7 @@ function mapSkuRowToInventoryItem(r: any): InventoryItem {
         warehouseReserved: Object.keys(wsRes).length ? wsRes : undefined,
         warehouseSellable: Object.keys(wsSell).length ? wsSell : undefined,
         nearestExpiry: nearestExpiry ?? undefined,
+        warehouseExpiry: r.warehouse_expiry ?? undefined,
         salesDeactivated: Boolean(r.sales_deactivated),
     };
 }
@@ -305,9 +312,11 @@ function mapMovementRows(movementList: any[]): StockMovement[] {
         sku: m.sku || undefined,
         type: m.type as any,
         quantity: parseFloat(m.quantity),
+        warehouseOnHand: m.warehouse_on_hand == null ? m.warehouse_on_hand : Number(m.warehouse_on_hand),
         beforeQty: 0,
         afterQty: 0,
         warehouseId: m.warehouse_id,
+        businessRef:m.business_ref,
         referenceId: m.reference_id || 'N/A',
         timestamp: m.created_at,
         userId: m.user_id || 'system',
@@ -352,6 +361,8 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const catalogFetchInFlightRef = useRef(false);
     const lastCatalogTenantRef = useRef<string | null>(null);
     const lastMirrorReloadAtRef = useRef(0);
+    /** Bumped on sign-out, tenant switch and unmount: only these abandon a catalog load (not a route change). */
+    const catalogGenRef = useRef(0);
     const refreshInFlightRef = useRef<Promise<void> | null>(null);
     const lastRefreshAtRef = useRef(0);
     const MIN_REFRESH_INTERVAL_MS = 30_000;
@@ -412,7 +423,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (!tenantId) return;
         debugTrace('catalog:idb-reload:start', { source });
         perfMark(`catalog:idb-reload:${source}`);
-        const mirrorOk = await isOfflineMirrorForTenant(tenantId);
+        const mirrorOk = syncMirrorAllowed() && (await isOfflineMirrorForTenant(tenantId));
         if (!mirrorOk) return;
         const localRows = await getAllLocalSkus();
         if (!localRows.length) return;
@@ -449,12 +460,15 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }, []);
     const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
     const [items, setItems] = useState<InventoryItem[]>([]);
+    const [loadError, setLoadError] = useState<string | null>(null);
     const [movements, setMovements] = useState<StockMovement[]>([]);
     const [adjustments, setAdjustments] = useState<StockAdjustment[]>([]);
     const [transfers, setTransfers] = useState<StockTransfer[]>([]);
 
     React.useEffect(() => {
         if (!isAuthenticated) {
+            catalogGenRef.current += 1;
+            setMovements([]);
             catalogHydratedTenantRef.current = null;
             catalogFetchInFlightRef.current = false;
             lastCatalogTenantRef.current = null;
@@ -463,6 +477,8 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
         const tenantId = user?.tenantId ?? null;
         if (tenantId && lastCatalogTenantRef.current && lastCatalogTenantRef.current !== tenantId) {
+            catalogGenRef.current += 1;
+            setMovements([]);
             catalogHydratedTenantRef.current = null;
             catalogFetchInFlightRef.current = false;
             setCatalogReady(false);
@@ -477,7 +493,11 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         // Guard BEFORE the async timer fires so re-navigation during a slow obo fetch
         // doesn't start a second concurrent fetch (large catalogs take 10-20 s).
         catalogFetchInFlightRef.current = true;
-        let cancelled = false;
+        // Leaving the route must not abandon the load: the in-flight flag would stay set and the catalog POS sells
+        // from would stay empty for the rest of the session (UAT: new SKU never appeared in POS).
+        const gen = catalogGenRef.current;
+        const cancelled = () => catalogGenRef.current !== gen;
+        let started = false;
         const startDelayMs = pathname === '/pos' ? 80 : 350;
 
         const markCatalogHydrated = () => {
@@ -491,13 +511,13 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         };
 
         const fetchFromApi = async (source: string) => {
-            if (cancelled) return;
+            if (cancelled()) return;
             perfMark(`catalog:api:${source}`);
             const [warehousesList, skuPack] = await Promise.all([
                 shopApi.getWarehouses(),
                 shopApi.getInventorySkus({ page: 1, limit: 10000, forPos: true }),
             ]);
-            if (cancelled) return;
+            if (cancelled()) return;
 
             const whs: Warehouse[] = warehousesList.map((w: any) => ({
                 id: w.id,
@@ -538,7 +558,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         };
 
         const fetchData = async () => {
-            if (cancelled) {
+            if (cancelled()) {
                 catalogFetchInFlightRef.current = false;
                 return;
             }
@@ -554,7 +574,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             try {
                 perfMark('catalog:fetch-start', { pathname, tenantId: user?.tenantId });
                 const tenantId = user?.tenantId ?? (typeof localStorage !== 'undefined' ? localStorage.getItem('tenant_id') : null);
-                const mirrorOk = tenantId ? await isOfflineMirrorForTenant(tenantId) : false;
+                const mirrorOk = tenantId && syncMirrorAllowed() ? await isOfflineMirrorForTenant(tenantId) : false;
                 const localRows = mirrorOk ? await getAllLocalSkus() : [];
                 const localWhRows = mirrorOk ? await getMirrorWarehouses() : [];
                 const hadLocalMirror = localRows.length > 0;
@@ -568,7 +588,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                     perfMeasure('catalog:mirror-ready', 'catalog:mirror-hit', { rows: mappedLocal.length });
                     markCatalogHydrated();
 
-                    if (cancelled) return;
+                    if (cancelled()) return;
 
                     const lastSync = await getSyncMeta('last_delta_sync_at');
                     const mirrorFresh = lastSync && Date.now() - Date.parse(lastSync) < MIRROR_FRESH_MS;
@@ -584,7 +604,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                     }
 
                     await new Promise((r) => window.setTimeout(r, API_DEFER_AFTER_MIRROR_MS));
-                    if (cancelled) return;
+                    if (cancelled()) return;
                 }
 
                 await fetchFromApi(hadLocalMirror ? 'after-mirror' : 'cold');
@@ -605,18 +625,24 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         };
 
         const timer = window.setTimeout(() => {
+            started = true;
             void fetchData();
         }, startDelayMs);
 
         return () => {
-            cancelled = true;
             window.clearTimeout(timer);
+            // Not started yet: release the guard so the next catalog route schedules the load again.
+            if (!started && catalogGenRef.current === gen) catalogFetchInFlightRef.current = false;
             if (backgroundApiTimerRef.current !== undefined) {
                 window.clearTimeout(backgroundApiTimerRef.current);
                 backgroundApiTimerRef.current = undefined;
             }
         };
     }, [isAuthenticated, pathname, user?.tenantId, applyCatalogItems, reloadFromLocalMirror]);
+
+    React.useEffect(() => () => {
+        catalogGenRef.current += 1;
+    }, []);
 
     /** Always listen for sync-done when authenticated (not only on catalog routes). */
     React.useEffect(() => {
@@ -670,11 +696,16 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
     }, []);
 
+    const movementRequest = useRef(0);
     const loadMovements = useCallback(async () => {
+        const request = ++movementRequest.current;
+        const generation = catalogGenRef.current;
+        const current = () => generation === catalogGenRef.current && request === movementRequest.current;
         try {
             const movementList = await shopApi.getMovements(undefined, 5000);
-            setMovements(mapMovementRows(movementList || []));
+            if (current()) setMovements(mapMovementRows(movementList || []));
         } catch (e) {
+            if (current() && IS_STANDALONE) setMovements([]);
             console.error('Failed to load inventory movements:', e);
         }
     }, []);
@@ -725,10 +756,12 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 fetchAndCacheImage(`${getBaseUrl()}${path}`, path).catch(() => {});
             });
             lastRefreshAtRef.current = Date.now();
+            setLoadError(null);
             perfMeasure('catalog:refresh', 'catalog:refresh', { rows: mappedItems.length });
         } catch (error: any) {
             console.error('Failed to refresh products:', error);
-            if (isRetryableServerOrNetworkError(error)) {
+            setLoadError(String(error?.message ?? error?.error ?? 'The items could not be loaded.'));
+            if (isRetryableServerOrNetworkError(error) && syncMirrorAllowed()) {
                 try {
                     const localRows = await getAllLocalSkus();
                     if (localRows.length > 0) {
@@ -777,6 +810,42 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
     }, []);
 
+    /**
+     * Stock changed (a sale, a sales return, a correction, a purchase bill posted / edited / deleted here or on another PC): reload the catalog
+     * POS and Items sell from, NOW. 1.2.14: this used to react only to `inventory_updated`, which the server never sends for a return, and
+     * POSContext added a fixed 15 s wait on top, so a return's stock showed up late. It now follows the shop's shared change events
+     * (services/shopDataEvents): stock-changing events reload at once (single-flight, one trailing re-run for changes that arrive mid-refresh);
+     * the server's generic "something was posted" event (purchases, expenses ...) is merged into one reload after a quiet second.
+     */
+    React.useEffect(() => {
+        if (!isAuthenticated) return;
+        const reload = createCoalescedRunner(async () => {
+            if (catalogHydratedTenantRef.current == null) return; // not loaded yet: the first load reads the current stock
+            const busy = refreshInFlightRef.current !== null; // a refresh that started before this change may be carrying old stock
+            await refreshItems({ force: true });
+            if (busy) await refreshItems({ force: true });
+        });
+        let quiet: number | undefined;
+        const offStock = onShopData(STOCK_EVENTS, (d) => {
+            // a sale THIS PC just rang already deducted its stock locally (applySaleStockDeductions); the server's echo reconciles it
+            if (d.type === 'sale_created' && d.source === 'local') return;
+            reload();
+        });
+        const offGeneric = onShopData([GENERIC_CHANGE_EVENT], () => {
+            if (quiet !== undefined) window.clearTimeout(quiet);
+            quiet = window.setTimeout(() => { quiet = undefined; reload(); }, 1000);
+        });
+        // WP-06: after the MyShop service was unreachable, stock may have changed elsewhere (another counter).
+        const onReconnected = () => reload();
+        window.addEventListener('app:reconnected', onReconnected);
+        return () => {
+            if (quiet !== undefined) window.clearTimeout(quiet);
+            offStock();
+            offGeneric();
+            window.removeEventListener('app:reconnected', onReconnected);
+        };
+    }, [isAuthenticated, refreshItems]);
+
     React.useEffect(() => {
         const runSync = async () => {
             const result = await processPendingProductQueue();
@@ -784,7 +853,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         };
         const unsub = subscribeToOnline(runSync);
         let timer: number | undefined;
-        if (typeof navigator !== 'undefined' && navigator.onLine) {
+        if (canReachServer()) {
             timer = window.setTimeout(() => {
                 void runSync();
             }, 10_000);
@@ -801,7 +870,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         delta: number,
         type: any,
         referenceId: string,
-        notes?: string
+        notes?: string, expectedOnHand?:number,firstLot?:string
     ) => {
         try {
             await shopApi.adjustInventory({
@@ -809,50 +878,17 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 warehouseId,
                 quantity: delta,
                 type,
-                referenceId,
+                referenceId,expectedOnHand,firstLot,
                 reason: notes
             });
 
-            // Update local state optmistically or fetch again
-            setItems(prev => prev.map(item => {
-                if (item.id === itemId) {
-                    const beforeQty = item.onHand;
-                    const afterQty = beforeQty + delta;
-
-                    // Add movement log
-                    const movement: StockMovement = {
-                        id: crypto.randomUUID(),
-                        itemId,
-                        itemName: item.name,
-                        type,
-                        quantity: delta,
-                        beforeQty,
-                        afterQty,
-                        warehouseId,
-                        referenceId,
-                        timestamp: new Date().toISOString(),
-                        userId: 'admin-1',
-                        notes
-                    };
-                    setMovements(m => [movement, ...m]);
-
-                    return {
-                        ...item,
-                        onHand: afterQty,
-                        available: item.available + delta,
-                        warehouseStock: {
-                            ...item.warehouseStock,
-                            [warehouseId]: (item.warehouseStock[warehouseId] || 0) + delta
-                        }
-                    };
-                }
-                return item;
-            }));
+            // Reload durable quantities, expiry and references. Never add a delta twice after retry.
+            await Promise.allSettled([refreshItems({force:true}),loadMovements()]);
         } catch (error) {
             console.error('Failed to update stock:', error);
             throw error;
         }
-    }, []);
+    }, [refreshItems,loadMovements]);
 
     const addItem = useCallback(async (item: InventoryItem, imageFile?: File) => {
         const payload: PendingProductPayload = {
@@ -890,7 +926,8 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             return placeholder;
         };
 
-        if (!isOnline()) {
+        // Simple / Network (Option A): the product is created on the server or not at all; never kept in the browser.
+        if (!isOnline() && writeQueueAllowed()) {
             try {
                 const placeholder = await saveOfflineAndReturn();
                 return placeholder;
@@ -915,6 +952,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                     imageRelPath = uploadRes.imageUrl || undefined;
                 }
             } catch (uploadErr: any) {
+                if (!writeQueueAllowed()) throw notRecorded(uploadErr);
                 if (isRetryableServerOrNetworkError(uploadErr)) {
                     const placeholder = await saveOfflineAndReturn();
                     alert('Product saved locally. It will sync to the cloud when the server is available.');
@@ -950,6 +988,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 await refreshItems({ force: true });
                 return mapServerProductToItem(verifyRes.data);
             } catch (createErr: any) {
+                if (!writeQueueAllowed()) throw notRecorded(createErr);
                 if (isRetryableServerOrNetworkError(createErr)) {
                     const placeholder = await saveOfflineAndReturn();
                     alert('Product saved locally. It will sync to the cloud when the server is available.');
@@ -1044,20 +1083,23 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
     }, [refreshItems]);
 
-    const requestTransfer = useCallback((transfer: Omit<StockTransfer, 'id' | 'timestamp' | 'status'>) => {
-        const newTransfer: StockTransfer = {
-            ...transfer,
-            id: crypto.randomUUID(),
-            timestamp: new Date().toISOString(),
-            status: 'In-Transit'
-        };
-        setTransfers(prev => [newTransfer, ...prev]);
-
-        // Update stock for in-transit
-        transfer.items.forEach(item => {
-            updateStock(item.itemId, transfer.sourceWarehouseId, -item.quantity, 'Transfer', newTransfer.id, `Transfer to ${transfer.destinationWarehouseId}`);
-        });
-    }, [updateStock]);
+    const requestTransfer = useCallback(async (transfer: Omit<StockTransfer, 'id' | 'timestamp' | 'status'>, key?: string) => {
+        const id = key || crypto.randomUUID();
+        // uat.32: the server moves both legs at once (the source used to lose the units and the destination never got them).
+        for (const [i, item] of transfer.items.entries()) {
+            await shopApi.adjustInventory({
+                productId: item.itemId,
+                warehouseId: transfer.sourceWarehouseId,
+                destinationWarehouseId: transfer.destinationWarehouseId,
+                quantity: item.quantity,
+                type: 'Transfer',
+                referenceId: transfer.items.length > 1 ? `${id}-${i}` : id,
+                reason: transfer.notes ? `Transfer: ${transfer.notes}` : 'Transfer',
+            });
+        }
+        setTransfers(prev => [{ ...transfer, id, timestamp: new Date().toISOString(), status: 'Received' }, ...prev]);
+        await Promise.allSettled([refreshItems({ force: true }), loadMovements()]);
+    }, [refreshItems, loadMovements]);
 
     const approveAdjustment = useCallback((adjustmentId: string) => {
         setAdjustments(prev => prev.map(adj => {
@@ -1095,8 +1137,9 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         catalogReady,
         loadMovements,
         lowStockItems,
-        totalInventoryValue
-    }), [items, warehouses, movements, adjustments, transfers, addItem, updateItem, deleteItem, updateStock, requestTransfer, approveAdjustment, refreshWarehouses, refreshItems, applySaleStockDeductions, catalogReady, loadMovements, lowStockItems, totalInventoryValue]);
+        totalInventoryValue,
+        loadError
+    }), [loadError, items, warehouses, movements, adjustments, transfers, addItem, updateItem, deleteItem, updateStock, requestTransfer, approveAdjustment, refreshWarehouses, refreshItems, applySaleStockDeductions, catalogReady, loadMovements, lowStockItems, totalInventoryValue]);
 
     return <InventoryContext.Provider value={value}>{children}</InventoryContext.Provider>;
 };

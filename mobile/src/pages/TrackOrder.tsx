@@ -1,3 +1,6 @@
+import {DeliveryMap} from '../components/DeliveryMap';
+import {hybrid} from '../services/channel';
+import { getAuthTokenForShop } from '../services/mobileSession';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { GoogleMap, Marker, Polyline, useJsApiLoader } from '@react-google-maps/api';
@@ -8,7 +11,10 @@ import { OrderChatPanel } from '../components/OrderChatPanel';
 const mapContainerStyle = { width: '100%', height: 300 };
 
 type OrderShape = {
+    gps_at?:number;
+    gps_age_ms?:number;
     status: string;
+    delivery_status?: string;
     payment_method?: string;
     delivery_lat?: number | string | null;
     delivery_lng?: number | string | null;
@@ -93,13 +99,15 @@ export default function TrackOrder() {
 
     const apiKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined)?.trim() || '';
 
+    const [offline,setOffline]=useState(false);
     const loadOrder = useCallback(async () => {
         if (!id) return;
         try {
             const data = await customerApi.getOrder(id);
-            setOrder(data);
+            setOffline(false);
+            setOrder({...data,gps_at:data.gps_age_ms==null?undefined:Date.now()-data.gps_age_ms});
         } catch (err: any) {
-            showToast(err.message);
+            setOffline(true);showToast(err.message);
         } finally {
             setLoading(false);
         }
@@ -121,7 +129,8 @@ export default function TrackOrder() {
 
     useEffect(() => {
         if (!state.isLoggedIn || !id) return;
-        const token = localStorage.getItem('mobile_token');
+        if (hybrid()) return;
+        const token = getAuthTokenForShop(state.shopSlug);
         if (!token) return;
         const qs = new URLSearchParams({ access_token: token });
         const url = `${getApiBaseUrl()}/mobile/orders/${encodeURIComponent(id)}/stream?${qs.toString()}`;
@@ -154,11 +163,11 @@ export default function TrackOrder() {
     }, [id]);
 
     useEffect(() => {
-        if (!order || order.status !== 'OutForDelivery') return;
+        if (hybrid() || !order || order.delivery_status === 'FAILED' || order.status !== 'OutForDelivery') return;
         void fetchEta();
         const t = window.setInterval(() => void fetchEta(), 45_000);
         return () => clearInterval(t);
-    }, [order?.status, fetchEta]);
+    }, [order?.status, order?.delivery_status, fetchEta]);
 
     if (loading) {
         return (
@@ -177,6 +186,13 @@ export default function TrackOrder() {
                 </button>
             </div>
         );
+    }
+
+    if (order.delivery_status === 'FAILED' || order.status === 'Cancelled') {
+        return <div className="page fade-in">
+            <p>{order.status === 'Cancelled' ? 'Order cancelled' : 'Delivery failed'}</p>
+            <Link to={`/${shopSlug}/orders/${id}`}>Back to order</Link>
+        </div>;
     }
 
     const isPickup = order.payment_method === 'SelfCollection';
@@ -221,19 +237,19 @@ export default function TrackOrder() {
 
             {!isPickup && order.status === 'OutForDelivery' && (
                 <div style={{ marginBottom: 12 }}>
-                    <p style={{ fontWeight: 700, fontSize: 16, margin: '0 0 8px' }}>On the way</p>
+                    <p style={{ fontWeight: 700, fontSize: 16, margin: '0 0 8px' }}>{hybrid()&&order.delivery_status==='ARRIVED'?'Rider has arrived':hybrid()&&order.delivery_status==='PICKED'?'Picked up':'On the way'}</p>
                     {etaLabel && (
                         <p style={{ color: '#047857', fontWeight: 600, margin: '0 0 8px' }}>{etaLabel}</p>
                     )}
                     {!etaLabel && etaMin == null && order.status === 'OutForDelivery' && (
                         <p style={{ fontSize: 13, color: 'var(--text-muted)' }}>
-                            ETA appears when the rider&apos;s location is available.
+                            {hybrid()?'Driving ETA unavailable':"ETA appears when the rider's location is available."}
                         </p>
                     )}
                 </div>
             )}
 
-            {hasCust && apiKey ? (
+            {hybrid() ? (order.status==='OutForDelivery'?<div style={{height:300}}><DeliveryMap lat={dlat} lng={dlng} offline={offline} fix={hasRider&&order.gps_at?{lat:rlat,lng:rlng,at:order.gps_at}:null}/></div>:<p>{order.status==='Delivered'?'Delivered':order.delivery_status==='ASSIGNED'?'Rider assigned · waiting for pickup':'Waiting for pickup'}</p>) : hasCust && apiKey ? (
                 <div style={{ borderRadius: 'var(--radius-lg)', overflow: 'hidden', marginBottom: 16 }}>
                     <TrackMapBody
                         apiKey={apiKey}
@@ -245,14 +261,14 @@ export default function TrackOrder() {
                 </div>
             ) : hasCust && !apiKey ? (
                 <p style={{ fontSize: 13, color: 'var(--text-muted)', marginBottom: 16 }}>
-                    Map preview needs <code>VITE_GOOGLE_MAPS_API_KEY</code> on the storefront build. Your location is still
+                    Map preview is unavailable. Your location is still
                     saved for the rider.
                 </p>
             ) : (
                 <p style={{ fontSize: 13, color: 'var(--text-muted)' }}>No delivery coordinates on this order.</p>
             )}
 
-            {!isPickup && id && order.status !== 'Cancelled' ? (
+            {!isPickup && id ? (
                 <OrderChatPanel orderId={id} refreshToken={chatRevision} />
             ) : null}
 

@@ -1,3 +1,6 @@
+import {createPortal} from 'react-dom';
+import {useReportBackdrop} from '../../../ui/useReportBackdrop';
+import {useFocusTrap} from '../../../../hooks/useFocusTrap';
 import React, { useEffect } from 'react';
 import { motion } from 'framer-motion';
 import {
@@ -13,6 +16,8 @@ import { SourceBadge } from './SourceBadge';
 import { ledgerLineTotals } from './LedgerToolbar';
 import { downloadJournalPdf } from './journalPdf';
 import { printJournalEntry } from './printJournal';
+import { Link } from 'react-router-dom';
+import { sourceDocumentLink } from '../../../corrections/sourceDocument';
 
 interface JournalDrawerProps {
   entry: LedgerJournalEntry | null;
@@ -48,6 +53,9 @@ export const JournalDrawer: React.FC<JournalDrawerProps> = ({
       label: `${l.accountCode || ''} — ${l.accountName || ''}`,
     })) || [];
 
+  const panel = React.useRef<HTMLElement>(null);
+  useFocusTrap(panel, open);
+  const backdrop = useReportBackdrop(onClose);
   /** Lock scroll while drawer content is mounted (animating open or shut). */
   useEffect(() => {
     if (!entry) return;
@@ -61,11 +69,12 @@ export const JournalDrawer: React.FC<JournalDrawerProps> = ({
   useEffect(() => {
     if (!entry) return;
     const handler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (open && e.key === 'Escape' && !e.defaultPrevented &&
+          !document.querySelector('[data-pos-modal="true"]')) onClose();
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [entry, onClose]);
+  }, [entry, open, onClose]);
 
   if (!entry) return null;
 
@@ -80,24 +89,25 @@ export const JournalDrawer: React.FC<JournalDrawerProps> = ({
     downloadJournalPdf(entry, { storeLabel, createdBy: createdByFallback });
   };
 
-  return (
+  return createPortal(
     <>
       <motion.button
         type="button"
         aria-label="Close journal details backdrop"
-        className="fixed inset-0 z-40 bg-slate-900/35 backdrop-blur-[2px]"
+        tabIndex={-1}
+        className="fixed inset-0 z-[9900] bg-slate-900/35 backdrop-blur-[2px]"
         aria-hidden={!open}
         initial={{ opacity: 0 }}
         animate={{ opacity: open ? 1 : 0 }}
         transition={{ duration: 0.22 }}
         style={{ pointerEvents: open ? 'auto' : 'none' }}
-        onClick={onClose}
+        {...backdrop}
       />
-      <motion.aside
+      <motion.aside ref={panel}
         role="dialog"
         aria-modal="true"
         aria-labelledby="journal-drawer-title"
-        className="fixed inset-y-0 right-0 z-50 flex w-full max-w-[480px] flex-col bg-white shadow-2xl dark:bg-[#111827] dark:shadow-black/40"
+        className="fixed inset-y-0 right-0 z-[9901] flex w-full max-w-[480px] flex-col bg-white shadow-2xl dark:bg-[#111827] dark:shadow-black/40"
         initial={false}
         animate={{ x: open ? 0 : '100%' }}
         transition={{ type: 'spring', stiffness: 340, damping: 36 }}
@@ -140,13 +150,14 @@ export const JournalDrawer: React.FC<JournalDrawerProps> = ({
             </h3>
             <dl className="grid grid-cols-1 gap-x-4 gap-y-3 text-sm sm:grid-cols-2">
               <div>
-                <dt className="text-xs text-muted-foreground dark:text-[#94A3B8]">Date</dt>
+                <dt className="text-xs text-muted-foreground dark:text-[#94A3B8]">Journal date</dt>
                 <dd className="font-medium tabular-nums text-foreground dark:text-[#E5E7EB]">{dateDisp}</dd>
               </div>
               <div>
                 <dt className="text-xs text-muted-foreground dark:text-[#94A3B8]">Source</dt>
                 <dd className="mt-1">
                   <SourceBadge source={entry.sourceModule} />
+                  {entry.sourceModule==='Hybrid' && <span>{entry.reference.startsWith('HR-')?'Rider handover':'Hybrid invoice'} {entry.orderRef && ' · H-'+entry.orderRef.slice(0,8).toUpperCase()}</span>}
                 </dd>
               </div>
               <div className="sm:col-span-2">
@@ -193,7 +204,15 @@ export const JournalDrawer: React.FC<JournalDrawerProps> = ({
         {/* Footer */}
         <div className="shrink-0 border-t border-[#E5E7EB] bg-white/95 px-6 py-4 backdrop-blur dark:border-[#1F2937] dark:bg-[#111827]/95">
           <div className="flex flex-wrap gap-2">
-            {isAdmin && (
+            {entry && sourceDocumentLink(entry.sourceModule, entry.orderRef??entry.sourceId) && (
+              <Link
+                to={sourceDocumentLink(entry.sourceModule, entry.orderRef??entry.sourceId)!.to}
+                className="inline-flex min-w-[7rem] flex-1 items-center justify-center gap-2 rounded-xl border border-border px-3 py-2.5 text-sm font-semibold text-fg hover:border-border-strong"
+              >
+                Read-only · {sourceDocumentLink(entry.sourceModule, entry.orderRef??entry.sourceId)!.label}
+              </Link>
+            )}
+            {isAdmin && !(entry && sourceDocumentLink(entry.sourceModule, entry.orderRef??entry.sourceId)) && (
               <button
                 type="button"
                 onClick={() => onEdit()}
@@ -228,6 +247,6 @@ export const JournalDrawer: React.FC<JournalDrawerProps> = ({
           </div>
         </div>
       </motion.aside>
-    </>
+    </>,document.body
   );
 };

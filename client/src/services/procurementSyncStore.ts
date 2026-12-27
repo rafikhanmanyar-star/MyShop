@@ -14,7 +14,8 @@ export interface PendingProcurementItem {
   action: PendingProcurementAction;
   payload: any;
   createdAt: string;
-  status: 'pending' | 'syncing' | 'synced' | 'failed';
+  /** rejected: the server refused it for good (4xx); kept for the user, never retried. */
+  status: 'pending' | 'syncing' | 'synced' | 'failed' | 'rejected';
   error?: string;
 }
 
@@ -57,6 +58,17 @@ export async function getAllPendingProcurement(): Promise<PendingProcurementItem
   });
 }
 
+/** CB-2: items a page left 'syncing' when it closed or reloaded mid-send (read under the outbox lock). */
+export async function getInterruptedProcurement(): Promise<PendingProcurementItem[]> {
+  const db = await openPosOfflineDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readonly');
+    const req = tx.objectStore(STORE_NAME).getAll();
+    req.onsuccess = () => { db.close(); resolve((req.result as PendingProcurementItem[]).filter((i) => i.status === 'syncing')); };
+    req.onerror = () => { db.close(); reject(req.error); };
+  });
+}
+
 export async function setPendingProcurementStatus(
   localId: string,
   status: PendingProcurementItem['status'],
@@ -86,5 +98,19 @@ export async function removePendingProcurement(localId: string): Promise<void> {
     tx.objectStore(STORE_NAME).delete(localId);
     tx.oncomplete = () => { db.close(); resolve(); };
     tx.onerror = () => { db.close(); reject(tx.error); };
+  });
+}
+
+/** Items the server refused for good: kept until the user discards them (never silently dropped). */
+export async function getRejectedProcurement(): Promise<PendingProcurementItem[]> {
+  const db = await openPosOfflineDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readonly');
+    const req = tx.objectStore(STORE_NAME).getAll();
+    req.onsuccess = () => {
+      db.close();
+      resolve((req.result as PendingProcurementItem[]).filter((i) => i.status === 'rejected'));
+    };
+    req.onerror = () => { db.close(); reject(req.error); };
   });
 }

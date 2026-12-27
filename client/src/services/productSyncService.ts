@@ -2,22 +2,32 @@
  * POS offline product sync: queue product when offline, upload image then create when online.
  */
 
+import { writeQueueAllowed } from '../offline/browserQueue';
+import { canReachServer } from '../config/connectivity';
+import { withOutboxLock } from '../offline/outboxLock';
 import { shopApi } from './shopApi';
 import {
   addPendingProduct,
   getAllPendingProducts,
   setProductStatus,
   removePendingProduct,
+  getInterruptedProducts,
   getLocalImageBlob,
   removeLocalImageBlob,
   type PendingProductPayload,
 } from './productSyncStore';
 
 export function isOnline(): boolean {
-  return typeof navigator !== 'undefined' && navigator.onLine;
+  return canReachServer();
 }
 
-export async function processPendingProductQueue(): Promise<{ processed: number; succeeded: number; failed: number }> {
+export function processPendingProductQueue(): Promise<{ processed: number; succeeded: number; failed: number }> {
+  if (!writeQueueAllowed()) return Promise.resolve({ processed: 0, succeeded: 0, failed: 0 }); // offline editions never replay
+  return withOutboxLock('products', processPendingProductQueueLocked);
+}
+
+async function processPendingProductQueueLocked(): Promise<{ processed: number; succeeded: number; failed: number }> {
+  for (const i of await getInterruptedProducts()) await setProductStatus(i.localId, 'failed', undefined, 'Interrupted while sending; will retry.');
   const pending = await getAllPendingProducts();
   let succeeded = 0;
   let failed = 0;

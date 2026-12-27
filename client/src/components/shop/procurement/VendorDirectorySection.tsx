@@ -116,12 +116,12 @@ export default function VendorDirectorySection() {
       setIsVendorModalOpen(false);
       void loadVendors();
     } catch (e: any) {
-      alert(e?.message || 'Failed to save vendor');
+      alert(e?.message || 'Failed to save supplier');
     }
   };
 
   const handleDeactivateVendor = async (id: string) => {
-    if (!confirm('Deactivate this vendor? They will no longer appear in Procurement.')) return;
+    if (!confirm('Deactivate this supplier? They will no longer appear in Procurement.')) return;
     try {
       await shopApi.deleteVendor(id);
       void loadVendors();
@@ -135,7 +135,7 @@ export default function VendorDirectorySection() {
       await shopApi.updateVendor(id, { is_active: true });
       void loadVendors();
     } catch (e: any) {
-      alert(e?.message || 'Failed to activate vendor');
+      alert(e?.message || 'Failed to activate supplier');
     }
   };
 
@@ -193,9 +193,9 @@ export default function VendorDirectorySection() {
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
         <div>
           <div className="flex items-center gap-3">
-            <h2 className="text-2xl font-bold tracking-tight text-foreground">Vendor directory</h2>
+            <h2 className="text-2xl font-bold tracking-tight text-foreground">Supplier directory</h2>
             <span className="rounded-full bg-emerald-100 px-2.5 py-1 text-xs font-bold uppercase tracking-wider text-emerald-700">
-              {vendors.length} Vendors
+              {vendors.length} Suppliers
             </span>
           </div>
           <p className="mt-1 text-sm text-muted-foreground">Manage suppliers used in procurement and stock operations</p>
@@ -212,7 +212,7 @@ export default function VendorDirectorySection() {
             </div>
           </div>
           <Button onClick={openNewVendor} className="flex items-center gap-2 bg-primary-600 hover:bg-primary-700">
-            {ICONS.plus} Add vendor
+            {ICONS.plus} Add supplier
           </Button>
         </div>
       </div>
@@ -248,7 +248,7 @@ export default function VendorDirectorySection() {
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
               className="input rounded-md py-1.5 pl-2 pr-7 text-xs"
-              aria-label="Sort vendors"
+              aria-label="Sort suppliers"
             >
               <option value="last_active">Sort by: Last Active</option>
               <option value="name">Sort by: Name</option>
@@ -266,7 +266,7 @@ export default function VendorDirectorySection() {
             <table className="w-full text-left">
               <thead className="sticky top-0 z-10 bg-muted/95 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground backdrop-blur-sm supports-[backdrop-filter]:bg-muted/75">
                 <tr>
-                  <th className="px-6 py-3">Vendor Name</th>
+                  <th className="px-6 py-3">Supplier Name</th>
                   <th className="px-6 py-3">Company</th>
                   <th className="px-6 py-3">Contact</th>
                   <th className="px-6 py-3">Email</th>
@@ -279,8 +279,8 @@ export default function VendorDirectorySection() {
                   <tr>
                     <td colSpan={6} className="px-6 py-12 text-center text-sm text-muted-foreground">
                       {searchQuery || statusFilter !== 'all'
-                        ? 'No vendors match your filters.'
-                        : 'No vendors yet. Create one to use in Procurement.'}
+                        ? 'No suppliers match your filters.'
+                        : 'No suppliers yet. Create one to use in Procurement.'}
                     </td>
                   </tr>
                 ) : (
@@ -433,10 +433,10 @@ export default function VendorDirectorySection() {
         )}
       </Card>
 
-      <Modal isOpen={isVendorModalOpen} onClose={() => setIsVendorModalOpen(false)} title={editingVendor ? 'Edit Vendor' : 'New Vendor'} size="lg">
+      <Modal isOpen={isVendorModalOpen} onClose={() => setIsVendorModalOpen(false)} title={editingVendor ? 'Edit Supplier' : 'New Supplier'} size="lg">
         <div className="space-y-4">
           <Input
-            label="Vendor Name"
+            label="Supplier Name"
             placeholder="Contact or business name"
             value={vendorForm.name}
             onChange={(e) => setVendorForm({ ...vendorForm, name: e.target.value })}
@@ -469,7 +469,7 @@ export default function VendorDirectorySection() {
           />
           <Input
             label="Description / Notes"
-            placeholder="Optional — shown as a label on purchase bill vendor column"
+            placeholder="Optional — shown as a label on purchase bill supplier column"
             value={vendorForm.description}
             onChange={(e) => setVendorForm({ ...vendorForm, description: e.target.value })}
           />

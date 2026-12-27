@@ -1,3 +1,4 @@
+import { riderScope } from './hybrid';
 import { riderApi } from '../api';
 import { useOfflineStore, type OfflineAction } from '../stores/offlineStore';
 
@@ -42,6 +43,7 @@ export async function flushOfflineQueue(): Promise<number> {
   let done = 0;
   for (const a of [...queue]) {
     try {
+      if(!a.owner||a.owner!==riderScope())continue;
       await runAction(a);
       dequeue(a.id);
       done += 1;

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, lazy, Suspense } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
+import { CLIENT_HEADER } from '../../../services/apiClient';
 import {
   RefreshCw,
   Package,
@@ -22,6 +23,7 @@ import Select from '../../ui/Select';
 import StatCard from '../../dashboard/StatCard';
 import AssetVelocityPanel, { type AssetVelocityData } from '../../dashboard/AssetVelocityPanel';
 import RecentActivitySection from '../../dashboard/RecentActivitySection';
+import { hasFeature } from '../../../config/edition';
 
 const DailyHourlyTrendChart = lazy(() => import('../../dashboard/DailyHourlyTrendChart'));
 
@@ -53,6 +55,7 @@ export function useDailyReportStream(onUpdate: () => void, enabled = true) {
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: 'text/event-stream',
+          ...CLIENT_HEADER,
         },
         signal: controller.signal,
       })
@@ -324,13 +327,18 @@ const DailyReportSummaryPanel: React.FC<DailyReportSummaryPanelProps> = ({ urlSy
           <span className="text-[0.65rem] font-bold uppercase tracking-[0.12em] text-muted-foreground">Sales</span>
           <span className="h-px min-w-[2rem] flex-1 bg-border dark:bg-slate-700" />
         </div>
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7">
+        <div className={`grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 ${hasFeature('mobileOrders') ? 'xl:grid-cols-7' : ''}`}>
           <StatCard label="POS gross" value={`${CURRENCY} ${formatMoney(summary?.posSales ?? 0)}`} accentClass="bg-sky-500" loading={loading} />
           <StatCard label="POS returns" value={`${CURRENCY} ${formatMoney(summary?.posReturns ?? 0)}`} accentClass="bg-rose-500" loading={loading} />
           <StatCard label="Net POS" value={`${CURRENCY} ${formatMoney(summary?.netPosSales ?? 0)}`} accentClass="bg-emerald-500" loading={loading} />
-          <StatCard label="Mobile gross" value={`${CURRENCY} ${formatMoney(summary?.mobileSales ?? 0)}`} accentClass="bg-violet-500" loading={loading} />
-          <StatCard label="Mobile ret." value={`${CURRENCY} ${formatMoney(summary?.mobileReturns ?? 0)}`} accentClass="bg-rose-500" loading={loading} />
-          <StatCard label="Net mobile" value={`${CURRENCY} ${formatMoney(summary?.netMobileSales ?? 0)}`} accentClass="bg-violet-500" loading={loading} />
+          {/* Mobile-order figures exist only in Cloud (mobileOrders). */}
+          {hasFeature('mobileOrders') && (
+            <>
+            <StatCard label="Mobile gross" value={`${CURRENCY} ${formatMoney(summary?.mobileSales ?? 0)}`} accentClass="bg-violet-500" loading={loading} />
+            <StatCard label="Mobile ret." value={`${CURRENCY} ${formatMoney(summary?.mobileReturns ?? 0)}`} accentClass="bg-rose-500" loading={loading} />
+            <StatCard label="Net mobile" value={`${CURRENCY} ${formatMoney(summary?.netMobileSales ?? 0)}`} accentClass="bg-violet-500" loading={loading} />
+            </>
+          )}
           <StatCard label="Net sales" value={`${CURRENCY} ${formatMoney(summary?.netTotalSales ?? 0)}`} highlight loading={loading} />
         </div>
       </div>
@@ -449,10 +457,10 @@ const DailyReportSummaryPanel: React.FC<DailyReportSummaryPanelProps> = ({ urlSy
       <div className="flex flex-col gap-1 rounded-xl border border-emerald-200/90 bg-emerald-50/90 px-3 py-2.5 dark:border-emerald-800/50 dark:bg-emerald-950/35 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <div className="text-[0.65rem] font-bold uppercase tracking-wide text-emerald-800 dark:text-emerald-400/90">
-            Net profit (daily)
+            Gross profit (daily)
           </div>
           <div className="text-[0.65rem] text-emerald-800/75 dark:text-emerald-300/80">
-            Line margin: sale subtotal − cost; same-day returns reduce margin.
+            Line margin: sale subtotal − cost; same-day returns reduce margin. Before expenses and stock losses.
           </div>
         </div>
         <div className="text-lg font-semibold tabular-nums text-emerald-900 dark:text-emerald-200 sm:text-xl">

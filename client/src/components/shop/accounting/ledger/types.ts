@@ -1,4 +1,4 @@
-export type LedgerSourceFilter = 'all' | 'POS' | 'MobileApp' | 'Manual';
+export type LedgerSourceFilter = 'all' | 'POS' | 'MobileApp' | 'Manual' | 'Hybrid';
 
 export interface JournalLineRow {
   id?: string;
@@ -18,6 +18,8 @@ export interface LedgerJournalEntry {
   description?: string | null;
   status?: string | null;
   sourceModule?: string | null;
+  selectedLine?:{debit:number;credit:number;opening:number;closing:number};
+  orderRef?: string;
   sourceId?: string | null;
   createdAt?: string | null;
   lines: JournalLineRow[];

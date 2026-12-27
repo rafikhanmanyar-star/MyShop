@@ -1,7 +1,12 @@
+import { returnQuantityProblem } from '../shared/unitDivisibility.js';
 import { getDatabaseService } from './databaseService.js';
 import { insertReturnRestockBatch } from './inventoryBatchService.js';
 import { getAccountingService } from './accountingService.js';
 import { COA } from '../constants/accountCodes.js';
+import { returnedTax } from '../shared/salesTax.js';
+import { readEdition } from '../config/edition.js';
+import { writeAudit } from './corrections/audit.js';
+import { computeLiveShiftStats } from './shiftService.js';
 
 export type RefundMethod = 'CASH' | 'BANK' | 'WALLET' | 'ADJUSTMENT';
 export type ReturnType = 'FULL' | 'PARTIAL';
@@ -24,7 +29,63 @@ export interface CreateSalesReturnInput {
   bankAccountId?: string | null;
   notes?: string | null;
   items: ReturnLineInput[];
+  /** The signed-in user (set by the route from the session, never from the request body). */
   userId?: string | null;
+  /** The signed-in user's role (set by the route from the session). */
+  userRole?: string | null;
+  /**
+   * Cash refunds in Simple: the open shift whose drawer pays, when the refunding owner/admin has no open shift of
+   * their own (e.g. refunding a cashier's sale from that cashier's drawer). Checked on the server; a cashier can
+   * only pay from their own shift.
+   */
+  drawerShiftId?: string | null;
+}
+
+/** A cash refund the server refuses (UAT F10); the same class as every counter-cash refusal. */
+export { CashDrawerRefused as CashRefundRefused } from './cashDrawer.js';
+import { CashDrawerRefused as CashRefundRefused, counterCashSource, resolveCounterDrawer } from './cashDrawer.js';
+
+/**
+ * UAT F15: for a sale with a khata part, the money that may still be refunded: its non-khata tenders plus the khata
+ * payments applied to its debit (linked first, then oldest-first, payments only — return credits are not payments),
+ * less the cash, bank and wallet refunds already made for it. Null for a sale with no khata part.
+ */
+export async function refundableMoneyForKhataSale(client: any, tenantId: string, sale: any): Promise<{ paid: number; refunded: number; refundable: number } | null> {
+  const debit = (await client.query(
+    `SELECT id, customer_id, amount FROM khata_ledger WHERE tenant_id = $1 AND order_id = $2 AND type = 'debit' AND reverses_id IS NULL
+       AND correction_status IS DISTINCT FROM 'reversed' AND correction_status IS DISTINCT FROM 'corrected' LIMIT 1`,
+    [tenantId, sale.id]
+  ))[0];
+  if (!debit) return null;
+  const rows = await client.query(
+    `SELECT id, type, amount, linked_debit_id, created_at, correction_status FROM khata_ledger
+     WHERE tenant_id = $1 AND customer_id = $2 AND (type = 'debit' OR order_id IS NULL) ORDER BY created_at, id`,
+    [tenantId, debit.customer_id]
+  );
+  const { computeDebitRemainingById } = await import('./khataService.js');
+  const remaining = computeDebitRemainingById(rows).get(debit.id) ?? Number(debit.amount);
+  const khataPaid = roundMoney(Number(debit.amount) - remaining);
+  const details = Array.isArray(sale.payment_details) ? sale.payment_details : [];
+  let left = Number(sale.grand_total) || 0;
+  let otherTenders = 0;
+  for (const t of details) {
+    const a = Math.min(Number(t.amount) || 0, left);
+    left -= a;
+    const m = String(t.method ?? '').toLowerCase();
+    if (!(m.includes('khata') || m === 'credit')) otherTenders += a;
+  }
+  const refunded = roundMoney(Number((await client.query(
+    `SELECT COALESCE(SUM(total_return_amount), 0) AS v FROM shop_sales_returns
+     WHERE tenant_id = $1 AND original_sale_id = $2 AND refund_method <> 'ADJUSTMENT' AND reverses_id IS NULL AND correction_status IS NULL`,
+    [tenantId, sale.id]
+  ))[0].v));
+  const paid = roundMoney(khataPaid + otherTenders);
+  return { paid, refunded, refundable: roundMoney(Math.max(0, paid - refunded)) };
+}
+
+/** UAT F10: the drawer paying a cash refund (see cashDrawer.resolveCounterDrawer). */
+export function resolveCashRefundDrawer(client: any, tenantId: string, userId: string | null | undefined, role: string | null | undefined, requestedShiftId: string | null | undefined) {
+  return resolveCounterDrawer(client, tenantId, userId, role, requestedShiftId, 'refund');
 }
 
 function roundMoney(n: number): number {
@@ -55,6 +116,7 @@ async function getReturnedQtyByLine(client: any, tenantId: string, saleId: strin
      FROM shop_sales_return_items i
      JOIN shop_sales_returns r ON r.id = i.sales_return_id AND r.tenant_id = i.tenant_id
      WHERE r.tenant_id = $1 AND r.original_sale_id = $2 AND i.sale_line_item_id IS NOT NULL
+       AND r.correction_status IS NULL -- WP-17b: a reversed return and its mirror no longer count
      GROUP BY i.sale_line_item_id`,
     [tenantId, saleId]
   );
@@ -62,6 +124,26 @@ async function getReturnedQtyByLine(client: any, tenantId: string, saleId: strin
   for (const r of rows) {
     map.set(String(r.line_id), parseFloat(String(r.q)) || 0);
   }
+  return map;
+}
+
+/**
+ * WP-08-Q6: what was already given back per sold line (quantity, amount, tax), so the last units returned give back
+ * exactly what is left of the line — refund and tax alike (no rounding drift). Reversed returns do not count.
+ */
+async function getReturnedAmountsByLine(client: any, tenantId: string, id: string, mobile: boolean): Promise<Map<string, { qty: number; amount: number; tax: number }>> {
+  const col = mobile ? 'mobile_order_line_item_id' : 'sale_line_item_id';
+  const own = mobile ? 'original_mobile_order_id' : 'original_sale_id';
+  const rows = await client.query(
+    `SELECT i.${col} AS line_id, COALESCE(SUM(i.quantity), 0) AS q, COALESCE(SUM(i.total_price), 0) AS a, COALESCE(SUM(i.tax_amount), 0) AS t
+     FROM shop_sales_return_items i
+     JOIN shop_sales_returns r ON r.id = i.sales_return_id AND r.tenant_id = i.tenant_id
+     WHERE r.tenant_id = $1 AND r.${own} = $2 AND i.${col} IS NOT NULL AND r.correction_status IS NULL
+     GROUP BY i.${col}`,
+    [tenantId, id]
+  );
+  const map = new Map<string, { qty: number; amount: number; tax: number }>();
+  for (const r of rows) map.set(String(r.line_id), { qty: Number(r.q) || 0, amount: Number(r.a) || 0, tax: Number(r.t) || 0 });
   return map;
 }
 
@@ -132,20 +214,15 @@ async function resolveUnitCostForMobileReturnLine(
   return 0;
 }
 
-async function resolveWarehouseId(
-  client: any,
-  tenantId: string,
-  branchId: string | null
-): Promise<string | null> {
-  if (branchId) {
-    const branchWh = await client.query(
-      'SELECT id FROM shop_warehouses WHERE id = $1 AND tenant_id = $2 LIMIT 1',
-      [branchId, tenantId]
-    );
-    if (branchWh.length > 0) return branchWh[0].id;
-  }
-  const whRes = await client.query('SELECT id FROM shop_warehouses WHERE tenant_id = $1 LIMIT 1', [tenantId]);
-  return whRes.length > 0 ? whRes[0].id : null;
+// Branch and fulfillment warehouse can differ. Never guess the restock destination.
+async function resolveWarehouseId(client: any, tenantId: string, referenceId: string, productId: string, type: 'Sale' | 'MobileSale'): Promise<string> {
+  const rows = await client.query(
+    `SELECT DISTINCT warehouse_id FROM shop_inventory_movements
+     WHERE tenant_id=$1 AND reference_id=$2 AND product_id=$3 AND type=$4 AND quantity < 0`,
+    [tenantId, referenceId, productId, type]
+  );
+  if (rows.length !== 1 || !rows[0].warehouse_id) throw new Error('Cannot identify a unique original stock movement for return');
+  return rows[0].warehouse_id;
 }
 
 export class SalesReturnService {
@@ -167,7 +244,7 @@ export class SalesReturnService {
       `SELECT si.id AS "saleLineItemId", si.product_id AS "productId", si.quantity AS "soldQty",
               si.unit_price AS "unitPrice", si.tax_amount AS "taxAmount", si.discount_amount AS "discountAmount",
               si.subtotal AS "lineSubtotal", si.unit_cost_at_sale AS "unitCostAtSale",
-              p.name AS "productName"
+              p.name AS "productName", p.unit AS "unit"
        FROM shop_sale_items si
        LEFT JOIN shop_products p ON p.id = si.product_id AND p.tenant_id = $1
        WHERE si.sale_id = $2 AND si.tenant_id = $1
@@ -188,7 +265,7 @@ export class SalesReturnService {
 
     const hasFullReturnAlready = sale.status === 'Refunded';
     const existingFull = await this.db.query(
-      `SELECT id FROM shop_sales_returns WHERE tenant_id = $1 AND original_sale_id = $2 AND return_type = 'FULL' LIMIT 1`,
+      `SELECT id FROM shop_sales_returns WHERE tenant_id = $1 AND original_sale_id = $2 AND return_type = 'FULL' AND correction_status IS NULL LIMIT 1`,
       [tenantId, saleId]
     );
 
@@ -223,7 +300,7 @@ export class SalesReturnService {
       `SELECT oi.id AS "mobileOrderLineItemId", oi.product_id AS "productId", oi.quantity AS "soldQty",
               oi.unit_price AS "unitPrice", oi.tax_amount AS "taxAmount", oi.discount_amount AS "discountAmount",
               oi.subtotal AS "lineSubtotal", oi.unit_cost_at_sale AS "unitCostAtSale",
-              COALESCE(p.name, oi.product_name) AS "productName"
+              COALESCE(p.name, oi.product_name) AS "productName", p.unit AS "unit"
        FROM mobile_order_items oi
        LEFT JOIN shop_products p ON p.id = oi.product_id AND p.tenant_id = $1
        WHERE oi.order_id = $2 AND oi.tenant_id = $1
@@ -299,7 +376,8 @@ export class SalesReturnService {
               r.return_date AS "returnDate", r.return_type AS "returnType",
               r.refund_method AS "refundMethod", r.total_return_amount AS "totalReturnAmount",
               r.notes, r.created_at AS "createdAt",
-              u.name AS "createdByName"
+              u.name AS "createdByName",
+              r.correction_status AS "correctionStatus", r.reverses_id AS "reversesId", r.reversed_by_id AS "reversedById"
        FROM shop_sales_returns r
        LEFT JOIN shop_sales s ON s.id = r.original_sale_id AND s.tenant_id = r.tenant_id
        LEFT JOIN mobile_orders mo ON mo.id = r.original_mobile_order_id AND mo.tenant_id = r.tenant_id
@@ -311,6 +389,97 @@ export class SalesReturnService {
        LIMIT $2`,
       [tenantId, limit]
     );
+  }
+
+  /**
+   * UAT F10 reconciliation (read-only): cash refunds that no drawer accounts for — no shift recorded on the return
+   * and its maker had no shift open at that moment — with the evidence to decide where the cash came from.
+   */
+  async listUnattributedCashRefunds(tenantId: string) {
+    const rows = await this.db.query(
+      `SELECT r.id, r.return_number, r.return_type, r.total_return_amount, r.created_at, r.correction_status,
+              u.username AS refunded_by, u.role AS refunded_by_role,
+              s.id AS sale_id, s.sale_number, s.payment_method AS sale_paid_by, s.grand_total AS sale_total,
+              su.username AS sale_cashier, s.shift_id AS sale_shift_id, s.customer_id, c.name AS customer_name
+       FROM shop_sales_returns r
+       LEFT JOIN users u ON u.id = r.created_by AND u.tenant_id = r.tenant_id
+       LEFT JOIN shop_sales s ON s.id = r.original_sale_id AND s.tenant_id = r.tenant_id
+       LEFT JOIN users su ON su.id = s.user_id AND su.tenant_id = s.tenant_id
+       LEFT JOIN contacts c ON c.id = s.customer_id AND c.tenant_id = s.tenant_id
+       WHERE r.tenant_id = $1 AND r.refund_method = 'CASH' AND r.reverses_id IS NULL AND r.shift_id IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM cashier_shifts cs WHERE cs.tenant_id = r.tenant_id AND cs.cashier_id = r.created_by
+             AND cs.opening_time <= r.created_at AND (cs.closing_time IS NULL OR cs.closing_time >= r.created_at))
+       ORDER BY r.created_at`,
+      [tenantId]
+    );
+    const out = [];
+    for (const r of rows as any[]) {
+      const openThen = await this.db.query(
+        `SELECT cs.id, cs.status, cs.opening_time, cs.closing_time, cs.terminal_id, u.username AS cashier
+         FROM cashier_shifts cs LEFT JOIN users u ON u.id = cs.cashier_id AND u.tenant_id = cs.tenant_id
+         WHERE cs.tenant_id = $1 AND cs.opening_time <= $2 AND (cs.closing_time IS NULL OR cs.closing_time >= $2)
+         ORDER BY cs.opening_time`,
+        [tenantId, r.created_at]
+      );
+      const journal = await this.db.query(
+        `SELECT a.code, a.name, le.debit, le.credit FROM journal_entries j
+         JOIN ledger_entries le ON le.journal_entry_id = j.id AND le.tenant_id = j.tenant_id
+         JOIN accounts a ON a.id = le.account_id AND a.tenant_id = le.tenant_id
+         WHERE j.tenant_id = $1 AND j.source_module = 'SALES_RETURN' AND j.reference = $2 ORDER BY a.code`,
+        [tenantId, r.return_number]
+      );
+      out.push({
+        ...r,
+        amount: roundMoney(parseFloat(r.total_return_amount)),
+        refundOfUnpaidKhataSale: String(r.sale_paid_by || '').toLowerCase().includes('khata'),
+        drawersOpenAtThatTime: openThen,
+        journal,
+        canAttribute: r.correction_status == null,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * UAT F10 reconciliation: record, on the owner's decision, which open drawer paid a past cash refund that no shift
+   * accounts for. Only the return's shift/terminal change (the ledger already has the cash going out); the chosen shift
+   * must have been open when the refund was made and still be open (a closed shift's Z is final). Audited. With
+   * dryRun it only reports the drawer's expected cash before and after.
+   */
+  async attributeCashRefundToDrawer(
+    tenantId: string,
+    returnId: string,
+    input: { shiftId: string; reason: string; actor: { id: string; name?: string; role: string }; dryRun?: boolean }
+  ) {
+    if (input.actor.role !== 'admin') throw new CashRefundRefused('OWNER_ONLY', 'Only the owner can reconcile a cash refund.', 403);
+    const reason = String(input.reason ?? '').trim();
+    if (!input.dryRun && reason.length < 5) throw new CashRefundRefused('REASON_REQUIRED', 'Say where the cash came from (reason).', 400);
+    return this.db.transaction(async (client: any) => {
+      const r = (await client.query(`SELECT * FROM shop_sales_returns WHERE tenant_id = $1 AND (id = $2 OR return_number = $2) FOR UPDATE`, [tenantId, returnId]))[0];
+      if (!r) throw new CashRefundRefused('NOT_FOUND', 'Return not found.', 404);
+      const listed = (await this.listUnattributedCashRefunds(tenantId)).find((x: any) => x.id === r.id);
+      if (!listed) throw new CashRefundRefused('ALREADY_COUNTED', `${r.return_number} is not an unaccounted cash refund (it is not cash, is already in a shift, or its maker had a shift open).`);
+      if (!listed.canAttribute) throw new CashRefundRefused('REVERSED', `${r.return_number} was reversed; reconcile the reversal instead.`);
+      const sh = (await client.query(`SELECT * FROM cashier_shifts WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, input.shiftId]))[0];
+      if (!sh) throw new CashRefundRefused('DRAWER_NOT_FOUND', 'Shift not found.', 404);
+      if (sh.status !== 'open') throw new CashRefundRefused('DRAWER_CLOSED', 'That shift is closed and its Z report is final; it cannot take this refund.');
+      if (new Date(sh.opening_time).getTime() > new Date(r.created_at).getTime()) {
+        throw new CashRefundRefused('DRAWER_NOT_OPEN_THEN', 'That shift was opened after the refund was made, so the cash cannot have come from it.');
+      }
+      const before = (await computeLiveShiftStats(client, tenantId, sh)).expectedCash;
+      const amount = roundMoney(parseFloat(r.total_return_amount));
+      const result = { returnNumber: r.return_number, amount, shiftId: sh.id, expectedCashBefore: before, expectedCashAfter: roundMoney(before - amount), applied: false };
+      if (input.dryRun) return result;
+      await client.query(`UPDATE shop_sales_returns SET shift_id = $1, terminal_id = $2 WHERE tenant_id = $3 AND id = $4`, [sh.id, sh.terminal_id, tenantId, r.id]);
+      await writeAudit(client, tenantId, {
+        entity: 'sales_return', entityId: r.id, action: 'cash_refund_attributed_to_drawer',
+        actor: { id: input.actor.id, name: input.actor.name ?? '', role: input.actor.role }, reason,
+        before: { shift_id: null, expected_cash: before }, after: { shift_id: sh.id, terminal_id: sh.terminal_id, expected_cash: result.expectedCashAfter },
+      } as any);
+      const after = (await computeLiveShiftStats(client, tenantId, sh)).expectedCash;
+      return { ...result, expectedCashAfter: after, applied: true };
+    });
   }
 
   async getReturnById(tenantId: string, returnId: string) {
@@ -386,16 +555,31 @@ export class SalesReturnService {
       if (sale.status === 'Void') throw new Error('Cannot return a void sale');
       if (sale.status === 'Refunded') throw new Error('Sale was already fully returned');
       const fullDup = await client.query(
-        `SELECT id FROM shop_sales_returns WHERE tenant_id = $1 AND original_sale_id = $2 AND return_type = 'FULL' LIMIT 1`,
+        `SELECT id FROM shop_sales_returns WHERE tenant_id = $1 AND original_sale_id = $2 AND return_type = 'FULL' AND correction_status IS NULL LIMIT 1`,
         [tenantId, posSaleId]
       );
       if (fullDup.length > 0) throw new Error('A full return already exists for this sale');
 
+      // uat.30 N-6: outside Simple a cash refund also goes through a drawer: the one named, else the refunder's own single
+      // open shift, else none (as before). The shift's own cashier's refunds were counted by the time window; now by shift_id
+      // instead (the window only counts returns without a shift), so never twice.
+      const drawer =
+        refundMethod !== 'CASH'
+          ? null
+          : readEdition() === 'simple'
+            ? await resolveCashRefundDrawer(client, tenantId, input.userId, input.userRole, input.drawerShiftId)
+            : await counterCashSource(client, tenantId, input.userId, input.userRole, input.drawerShiftId ? { shiftId: input.drawerShiftId } : null, 'refund')
+                .then((s) => (s?.kind === 'drawer' ? s.shift : null));
+
       const returnedMap = await getReturnedQtyByLine(client, tenantId, posSaleId);
+      const givenBack = await getReturnedAmountsByLine(client, tenantId, posSaleId, false);
+      let totalReturnTax = 0;
 
       const lineRows = await client.query(
-        `SELECT id, product_id, quantity, unit_price, tax_amount, discount_amount, subtotal, unit_cost_at_sale
-         FROM shop_sale_items WHERE sale_id = $1 AND tenant_id = $2`,
+        `SELECT si.id, si.product_id, si.quantity, si.unit_price, si.tax_amount, si.discount_amount, si.subtotal, si.unit_cost_at_sale,
+                p.unit, p.name AS product_name
+         FROM shop_sale_items si LEFT JOIN shop_products p ON p.id = si.product_id AND p.tenant_id = si.tenant_id
+         WHERE si.sale_id = $1 AND si.tenant_id = $2`,
         [posSaleId, tenantId]
       );
       const lineById = new Map<string, any>();
@@ -408,6 +592,7 @@ export class SalesReturnService {
         restock: boolean;
         reason: string | null;
         lineTotal: number;
+        lineTax: number;
         unitCost: number;
       }[] = [];
 
@@ -421,11 +606,18 @@ export class SalesReturnService {
         const q = roundMoney(li.quantity);
         if (q <= 0) throw new Error('Return quantity must be positive');
         if (q > available + 1e-6) throw new Error(`Return qty exceeds available for a line (${available} left)`);
+        { // UAT25 MD-09: whole-unit products cannot be returned in fractions (server authority).
+          const problem = returnQuantityProblem(Number(li.quantity), { unit: line.unit, soldQty: sold, productName: line.product_name });
+          if (problem) throw new Error(problem);
+        }
 
-        const unitPrice = parseFloat(String(line.unit_price)) || 0;
         const lineSub = parseFloat(String(line.subtotal)) || 0;
-        const lineTotal = roundMoney((lineSub / sold) * q);
+        // What the customer paid for these units (tax included); the last units get exactly what is left of the line.
+        const prev = givenBack.get(lineId) ?? { qty: 0, amount: 0, tax: 0 };
+        const lineTotal = q >= available - 1e-6 ? roundMoney(lineSub - prev.amount) : roundMoney((lineSub / sold) * q);
+        const lineTax = returnedTax({ quantity: sold, taxAmount: parseFloat(String(line.tax_amount)) || 0 }, prev.qty, prev.tax, q);
         totalReturnAmount += lineTotal;
+        totalReturnTax += lineTax;
 
         const unitCost = await resolveUnitCostForReturnLine(client, tenantId, posSaleId, line);
 
@@ -435,6 +627,7 @@ export class SalesReturnService {
           restock: li.restock !== false,
           reason: li.reason?.trim() || null,
           lineTotal,
+          lineTax,
           unitCost,
         });
       }
@@ -472,15 +665,25 @@ export class SalesReturnService {
         throw new Error('Bank account is required for BANK refund');
       }
 
+      // UAT F15: money back for a khata sale only up to what was actually paid for it (sale row locked above).
+      if (refundMethod !== 'ADJUSTMENT') {
+        const cap = await refundableMoneyForKhataSale(client, tenantId, sale);
+        if (cap && totalReturnAmount > cap.refundable + 0.005) {
+          throw new CashRefundRefused(
+            'KHATA_REFUND_EXCEEDS_PAID',
+            `This khata sale has PKR ${cap.paid} paid for it and PKR ${cap.refunded} already refunded, so at most PKR ${cap.refundable} can be refunded as money. Refund the rest to khata (Adjustment).`
+          );
+        }
+      }
+
       const returnNumber = await nextReturnNumber(client, tenantId);
-      const warehouseId = await resolveWarehouseId(client, tenantId, sale.branch_id);
 
       const ins = await client.query(
         `INSERT INTO shop_sales_returns (
            tenant_id, return_number, original_sale_id, customer_id, branch_id,
            return_date, return_type, refund_method, total_return_amount, notes,
-           bank_account_id, created_by
-         ) VALUES ($1,$2,$3,$4,$5,NOW(),$6,$7,$8,$9,$10,$11)
+           bank_account_id, created_by, shift_id, terminal_id
+         ) VALUES ($1,$2,$3,$4,$5,NOW(),$6,$7,$8,$9,$10,$11,$12,$13)
          RETURNING id`,
         [
           tenantId,
@@ -494,6 +697,8 @@ export class SalesReturnService {
           input.notes ?? null,
           input.bankAccountId ?? null,
           input.userId ?? null,
+          drawer?.id ?? null,
+          drawer?.terminal_id ?? null,
         ]
       );
       const returnId = ins[0].id as string;
@@ -502,8 +707,8 @@ export class SalesReturnService {
         await client.query(
           `INSERT INTO shop_sales_return_items (
              tenant_id, sales_return_id, sale_line_item_id, product_id,
-             quantity, unit_price, total_price, reason, restock
-           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+             quantity, unit_price, total_price, reason, restock, tax_amount
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
           [
             tenantId,
             returnId,
@@ -514,15 +719,18 @@ export class SalesReturnService {
             rl.lineTotal,
             rl.reason,
             rl.restock,
+            rl.lineTax,
           ]
         );
 
-        if (rl.restock && warehouseId) {
-          await client.query(
+        if (rl.restock) {
+          const warehouseId = await resolveWarehouseId(client, tenantId, sale.id, rl.saleLine.product_id, 'Sale');
+          const restored = await client.query(
             `UPDATE shop_inventory SET quantity_on_hand = quantity_on_hand + $1
-             WHERE tenant_id = $2 AND product_id = $3 AND warehouse_id = $4`,
+             WHERE tenant_id = $2 AND product_id = $3 AND warehouse_id = $4 RETURNING id`,
             [rl.qty, tenantId, rl.saleLine.product_id, warehouseId]
           );
+          if (restored.length !== 1) throw new Error('Original stock row missing');
           const unitCost = rl.unitCost > 0 ? rl.unitCost : null;
           const totalCost = unitCost != null ? roundMoney(unitCost * rl.qty) : null;
           await insertReturnRestockBatch(
@@ -575,6 +783,8 @@ export class SalesReturnService {
              WHERE id = $3 AND tenant_id = $4`,
             [pts, totalReturnAmount, sale.loyalty_member_id, tenantId]
           );
+          // WP-17b: what this return took back, so reversing it gives back exactly that.
+          await client.query(`UPDATE shop_sales_returns SET loyalty_points_reversed = $1 WHERE id = $2 AND tenant_id = $3`, [pts, returnId, tenantId]);
         }
       }
 
@@ -598,9 +808,11 @@ export class SalesReturnService {
         }
       }
 
-      // Khata ledger: reduce customer obligation for any khata-tagged sale
+      // Khata ledger: reduce the customer's obligation only when the refund is taken off their khata
+      // (ADJUSTMENT, whose journal credits receivables). A cash, bank or wallet refund pays the customer
+      // already; crediting khata as well refunded them twice (WP-17b, tracker §4).
       const isKhata = String(sale.payment_method || '').toLowerCase().includes('khata');
-      if (isKhata && sale.customer_id && totalReturnAmount > 0) {
+      if (isKhata && refundMethod === 'ADJUSTMENT' && sale.customer_id && totalReturnAmount > 0) {
         await client.query(
           `INSERT INTO khata_ledger (tenant_id, customer_id, order_id, type, amount, note)
            VALUES ($1, $2, $3, 'credit', $4, $5)`,
@@ -608,12 +820,15 @@ export class SalesReturnService {
         );
       }
 
+      totalReturnTax = roundMoney(totalReturnTax);
+      await client.query(`UPDATE shop_sales_returns SET tax_total = $1 WHERE id = $2 AND tenant_id = $3`, [totalReturnTax, returnId, tenantId]);
       await this.postReturnAccounting(
         client,
         tenantId,
         returnId,
         returnNumber,
         totalReturnAmount,
+        totalReturnTax,
         refundMethod,
         input.bankAccountId ?? null,
         sale,
@@ -656,10 +871,14 @@ export class SalesReturnService {
       if (fullDup.length > 0) throw new Error('A full return already exists for this order');
 
       const returnedMap = await getReturnedQtyByMobileLine(client, tenantId, orderId);
+      const givenBack = await getReturnedAmountsByLine(client, tenantId, orderId, true);
+      let totalReturnTax = 0;
 
       const lineRows = await client.query(
-        `SELECT id, product_id, quantity, unit_price, tax_amount, discount_amount, subtotal, unit_cost_at_sale
-         FROM mobile_order_items WHERE order_id = $1 AND tenant_id = $2`,
+        `SELECT oi.id, oi.product_id, oi.quantity, oi.unit_price, oi.tax_amount, oi.discount_amount, oi.subtotal, oi.unit_cost_at_sale,
+                p.unit, COALESCE(p.name, oi.product_name) AS product_name
+         FROM mobile_order_items oi LEFT JOIN shop_products p ON p.id = oi.product_id AND p.tenant_id = oi.tenant_id
+         WHERE oi.order_id = $1 AND oi.tenant_id = $2`,
         [orderId, tenantId]
       );
       const lineById = new Map<string, any>();
@@ -672,6 +891,7 @@ export class SalesReturnService {
         restock: boolean;
         reason: string | null;
         lineTotal: number;
+        lineTax: number;
         unitCost: number;
       }[] = [];
 
@@ -685,10 +905,17 @@ export class SalesReturnService {
         const q = roundMoney(li.quantity);
         if (q <= 0) throw new Error('Return quantity must be positive');
         if (q > available + 1e-6) throw new Error(`Return qty exceeds available for a line (${available} left)`);
+        { // UAT25 MD-09
+          const problem = returnQuantityProblem(Number(li.quantity), { unit: line.unit, soldQty: sold, productName: line.product_name });
+          if (problem) throw new Error(problem);
+        }
 
         const lineSub = parseFloat(String(line.subtotal)) || 0;
-        const lineTotal = roundMoney((lineSub / sold) * q);
+        const prev = givenBack.get(String(lineId)) ?? { qty: 0, amount: 0, tax: 0 };
+        const lineTotal = q >= available - 1e-6 ? roundMoney(lineSub - prev.amount) : roundMoney((lineSub / sold) * q);
+        const lineTax = returnedTax({ quantity: sold, taxAmount: parseFloat(String(line.tax_amount)) || 0 }, prev.qty, prev.tax, q);
         totalReturnAmount += lineTotal;
+        totalReturnTax += lineTax;
 
         const unitCost = await resolveUnitCostForMobileReturnLine(client, tenantId, orderId, line);
 
@@ -698,6 +925,7 @@ export class SalesReturnService {
           restock: li.restock !== false,
           reason: li.reason?.trim() || null,
           lineTotal,
+          lineTax,
           unitCost,
         });
       }
@@ -736,7 +964,6 @@ export class SalesReturnService {
       }
 
       const returnNumber = await nextReturnNumber(client, tenantId);
-      const warehouseId = await resolveWarehouseId(client, tenantId, order.branch_id);
 
       const ins = await client.query(
         `INSERT INTO shop_sales_returns (
@@ -765,8 +992,8 @@ export class SalesReturnService {
         await client.query(
           `INSERT INTO shop_sales_return_items (
              tenant_id, sales_return_id, sale_line_item_id, mobile_order_line_item_id, product_id,
-             quantity, unit_price, total_price, reason, restock
-           ) VALUES ($1,$2,NULL,$3,$4,$5,$6,$7,$8,$9)`,
+             quantity, unit_price, total_price, reason, restock, tax_amount
+           ) VALUES ($1,$2,NULL,$3,$4,$5,$6,$7,$8,$9,$10)`,
           [
             tenantId,
             returnId,
@@ -777,15 +1004,18 @@ export class SalesReturnService {
             rl.lineTotal,
             rl.reason,
             rl.restock,
+            rl.lineTax,
           ]
         );
 
-        if (rl.restock && warehouseId) {
-          await client.query(
+        if (rl.restock) {
+          const warehouseId = await resolveWarehouseId(client, tenantId, order.id, rl.orderLine.product_id, 'MobileSale');
+          const restored = await client.query(
             `UPDATE shop_inventory SET quantity_on_hand = quantity_on_hand + $1
-             WHERE tenant_id = $2 AND product_id = $3 AND warehouse_id = $4`,
+             WHERE tenant_id = $2 AND product_id = $3 AND warehouse_id = $4 RETURNING id`,
             [rl.qty, tenantId, rl.orderLine.product_id, warehouseId]
           );
+          if (restored.length !== 1) throw new Error('Original stock row missing');
           const unitCostVal = rl.unitCost > 0 ? rl.unitCost : null;
           const totalCost = unitCostVal != null ? roundMoney(unitCostVal * rl.qty) : null;
           await insertReturnRestockBatch(
@@ -851,12 +1081,15 @@ export class SalesReturnService {
         customer_id: null as string | null,
       };
 
+      totalReturnTax = roundMoney(totalReturnTax);
+      await client.query(`UPDATE shop_sales_returns SET tax_total = $1 WHERE id = $2 AND tenant_id = $3`, [totalReturnTax, returnId, tenantId]);
       await this.postReturnAccounting(
         client,
         tenantId,
         returnId,
         returnNumber,
         totalReturnAmount,
+        totalReturnTax,
         refundMethod,
         input.bankAccountId ?? null,
         saleLike,
@@ -880,6 +1113,8 @@ export class SalesReturnService {
     returnId: string,
     returnNumber: string,
     totalReturnAmount: number,
+    /** WP-08-Q6: the tax part of the refund (0 for an untaxed sale). */
+    totalReturnTax: number,
     refundMethod: RefundMethod,
     bankAccountId: string | null,
     sale: any,
@@ -904,8 +1139,16 @@ export class SalesReturnService {
     await client.query(
       `INSERT INTO ledger_entries (tenant_id, journal_entry_id, account_id, debit, credit)
        VALUES ($1, $2, $3, $4, 0)`,
-      [tenantId, journalId, salesReturnsAcc, totalReturnAmount]
+      [tenantId, journalId, salesReturnsAcc, roundMoney(totalReturnAmount - totalReturnTax)]
     );
+    if (totalReturnTax > 0) {
+      const taxAcc = await getAcc(COA.TAX_PAYABLE, 'Sales Tax Payable', 'Liability');
+      await client.query(
+        `INSERT INTO ledger_entries (tenant_id, journal_entry_id, account_id, debit, credit)
+         VALUES ($1, $2, $3, $4, 0)`,
+        [tenantId, journalId, taxAcc, totalReturnTax]
+      );
+    }
 
     if (refundMethod === 'WALLET') {
       const walletAcc = await getAcc(COA.CUSTOMER_ADVANCES, 'Customer Advances (Store Credit)', 'Liability');

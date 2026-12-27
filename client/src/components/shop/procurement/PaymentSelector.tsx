@@ -17,11 +17,12 @@ export interface PaymentSelectorProps {
 }
 
 const segments: { id: PaymentStatus; label: string }[] = [
-  { id: 'Paid', label: 'Paid' },
-  { id: 'Partial', label: 'Partial' },
-  { id: 'Credit', label: 'Credit' },
+  { id: 'Credit', label: 'On account' },
+  { id: 'Partial', label: 'Part now' },
+  { id: 'Paid', label: 'Paid in full' },
 ];
 
+/** Bill page side panel: pay now (none / part / all) and the account it comes from. */
 export default function PaymentSelector({
   value,
   onChange,
@@ -34,38 +35,28 @@ export default function PaymentSelector({
   disabled,
 }: PaymentSelectorProps) {
   const showPayFrom = value === 'Paid' || value === 'Partial';
-
   return (
-    <div
-      className={`grid grid-cols-1 gap-2 xl:items-end ${showPayFrom ? 'xl:grid-cols-4' : ''}`}
-    >
-      <div className={`min-w-0 ${showPayFrom ? 'xl:col-span-2' : ''}`}>
-        <label className="label mb-0.5 block">Payment</label>
-        <div className="flex flex-wrap gap-0.5 rounded-lg border border-border bg-card p-0.5">
-          {segments.map((s) => {
-            const active = value === s.id;
-            return (
-              <button
-                key={s.id}
-                type="button"
-                disabled={disabled}
-                onClick={() => onChange(s.id)}
-                className={`button-text min-w-[4.5rem] flex-1 rounded-md px-2 py-1.5 text-center text-sm font-semibold transition-all duration-200 active:scale-[0.98] ${
-                  active
-                    ? 'bg-primary text-primary-foreground shadow-sm'
-                    : 'text-muted-foreground hover:bg-accent hover:text-primary'
-                } disabled:opacity-50`}
-              >
-                {s.label}
-              </button>
-            );
-          })}
-        </div>
+    <div className="flex flex-col gap-2.5" data-procurement-barcode-ignore>
+      <div role="radiogroup" aria-label="Pay now" className="grid grid-cols-3 gap-0.5 rounded-md border border-border bg-surface-2 p-0.5">
+        {segments.map((s) => (
+          <button
+            key={s.id}
+            type="button"
+            role="radio"
+            aria-checked={value === s.id}
+            disabled={disabled}
+            onClick={() => onChange(s.id)}
+            className={`rounded-sm px-1.5 py-1.5 text-xs font-semibold disabled:opacity-50 ${
+              value === s.id ? 'bg-surface-1 text-fg shadow-card' : 'text-fg-muted hover:text-fg'
+            }`}
+          >
+            {s.label}
+          </button>
+        ))}
       </div>
-
       {value === 'Partial' && (
-        <div data-procurement-barcode-ignore>
-          <label className="label mb-0.5 block">Amount paid</label>
+        <label className="flex items-center justify-between gap-2 text-sm text-fg-muted">
+          Pay now
           <input
             type="number"
             step="0.01"
@@ -73,32 +64,20 @@ export default function PaymentSelector({
             value={paidAmount || ''}
             onChange={(e) => onPaidAmountChange(parseFloat(e.target.value) || 0)}
             aria-label="Amount paid"
-            className="input input-text tabular-nums"
+            className="input h-8 w-28 text-right font-mono tabular-nums"
           />
-        </div>
+        </label>
       )}
       {value === 'Paid' && (
-        <div>
-          <label className="label mb-0.5 block">Amount paid</label>
-          <input
-            type="text"
-            readOnly
-            value={`${totalAmount.toLocaleString()}`}
-            aria-label="Amount paid in full"
-            className="input input-text numeric-data cursor-default bg-muted"
-          />
+        <div className="flex items-center justify-between gap-2 text-sm text-fg-muted">
+          Pay now <span className="font-mono tabular-nums text-fg">{totalAmount.toLocaleString()}</span>
         </div>
       )}
       {showPayFrom && (
-        <div>
-          <label className="label mb-0.5 block">Pay from</label>
+        <label className="flex flex-col gap-1 text-sm text-fg-muted">
+          From
           {payFromAccounts.length > 0 ? (
-            <Select
-              value={chartAccountId}
-              onChange={(e) => onChartAccountChange(e.target.value)}
-              className="w-full"
-              disabled={disabled}
-            >
+            <Select value={chartAccountId} onChange={(e) => onChartAccountChange(e.target.value)} className="w-full" disabled={disabled} aria-label="Pay from">
               <option value="">Select account…</option>
               {payFromAccounts.map((acc) => (
                 <option key={acc.id} value={acc.id}>
@@ -107,11 +86,9 @@ export default function PaymentSelector({
               ))}
             </Select>
           ) : (
-            <p className="text-xs text-muted-foreground">
-              Add a cash or bank Asset account in Settings → Chart of Accounts.
-            </p>
+            <span className="text-caption text-fg-subtle">Add a cash or bank account in Settings → Chart of Accounts.</span>
           )}
-        </div>
+        </label>
       )}
     </div>
   );

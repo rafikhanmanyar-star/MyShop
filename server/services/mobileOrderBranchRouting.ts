@@ -1,4 +1,4 @@
-import { getSellableQuantityForWarehouse } from './inventoryBatchService.js';
+import { branchWarehouseId, getSellableQuantityForWarehouse } from './inventoryBatchService.js';
 import { haversineDistanceKm } from '../utils/haversine.js';
 
 type Demand = Map<string, number>;
@@ -13,8 +13,7 @@ export function invalidateBranchGeoCache(tenantId?: string): void {
 }
 
 async function warehouseIdForBranch(client: any, tenantId: string, branchId: string): Promise<string | null> {
-    const whRes = await client.query('SELECT id FROM shop_warehouses WHERE id = $1 AND tenant_id = $2', [branchId, tenantId]);
-    return whRes.length > 0 ? whRes[0].id : null;
+    return branchWarehouseId(client, tenantId, branchId); // id, else the branch's code (review G-8)
 }
 
 /** Fulfillment store for a mobile order (branch id often equals shop_warehouses.id). */

@@ -37,11 +37,11 @@ export function StickyFooter({
                             Unsaved changes
                         </span>
                     ) : (
-                        <span>All changes saved</span>
+                        <span>No pending changes</span>
                     )}
                     {lastAutosave ? (
                         <span className="text-slate-400">
-                            · Autosaved {lastAutosave.toLocaleTimeString()}
+                            · Local draft {lastAutosave.toLocaleTimeString()}
                         </span>
                     ) : null}
                 </div>

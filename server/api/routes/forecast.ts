@@ -1,7 +1,8 @@
+import { editionRouter } from '../editionRouter.js';
 import express from 'express';
 import { getForecastService } from '../../services/ForecastService.js';
 
-const router = express.Router();
+const router = editionRouter('shop/forecast');
 
 // Get forecast dashboard
 router.get('/dashboard', async (req: any, res) => {

@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { shopApi } from '../../../services/shopApi';
+import { shopApi, shiftsApi } from '../../../services/shopApi';
+import { useAuth } from '../../../context/AuthContext';
 import { CURRENCY } from '../../../constants';
 import Button from '../../ui/Button';
 import Input from '../../ui/Input';
 import Select from '../../ui/Select';
 import { ArrowLeft, AlertTriangle, Calendar, Search } from 'lucide-react';
+import { announceShopDataChanged } from '../../../services/shopDataEvents';
+import { isDivisibleUnit, returnQuantityProblem } from '../../../../../server/shared/unitDivisibility';
 
 type LineState = Record<
   string,
@@ -70,6 +73,28 @@ export default function SalesReturnCreatePage() {
   const [banks, setBanks] = useState<any[]>([]);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [returnSource, setReturnSource] = useState<'pos' | 'mobile' | null>(null);
+  // UAT F10: a cash refund is paid from a counted drawer (an open shift); the server checks it and refuses without one.
+  const { user } = useAuth();
+  const isOwner = user?.role === 'admin';
+  const [openShifts, setOpenShifts] = useState<any[]>([]);
+  const [drawerShiftId, setDrawerShiftId] = useState('');
+  useEffect(() => {
+    if (refundMethod !== 'CASH') return;
+    shiftsApi
+      .list({ status: 'open' })
+      .then((rows: any) => setOpenShifts((Array.isArray(rows) ? rows : rows?.data ?? []).filter((r: any) => r.status === 'open')))
+      .catch(() => setOpenShifts([]));
+  }, [refundMethod]);
+  const ownOpenShifts = useMemo(() => openShifts.filter((sh) => sh.cashier_id === user?.id), [openShifts, user?.id]);
+  const cashDrawerNote =
+    refundMethod !== 'CASH'
+      ? null
+      : ownOpenShifts.length === 1 && !drawerShiftId
+        ? 'Paid from your open shift’s drawer.'
+        : isOwner
+          ? 'Choose the open shift whose drawer pays this refund.'
+          : 'Start your shift before refunding cash. Refunds to khata or bank need no shift.';
+  const needsDrawerChoice = refundMethod === 'CASH' && ownOpenShifts.length !== 1 && isOwner;
 
   const loadBanks = useCallback(async () => {
     try {
@@ -174,6 +199,29 @@ export default function SalesReturnCreatePage() {
     }));
   };
 
+  // UAT25 D-10 / MD-09: the return type follows the quantities (everything still returnable = Full), so the server's
+  // "use FULL" refusal can no longer be reached from the screen; fractions only for weighed or measured units.
+  const lineProblem = useMemo(() => {
+    for (const row of eligibility?.items ?? []) {
+      const q = Number(lineState[lineKey(row)]?.qty || '0');
+      const msg = returnQuantityProblem(Number.isFinite(q) ? q : -1, { unit: row.unit, soldQty: Number(row.soldQty) || 0, productName: row.productName });
+      if (msg) return msg;
+    }
+    return null;
+  }, [eligibility, lineState]);
+  const wholeReturn = useMemo(() => {
+    const items = eligibility?.items ?? [];
+    let any = false;
+    for (const row of items) {
+      const q = parseFloat(lineState[lineKey(row)]?.qty || '0') || 0;
+      const avail = Number(row.availableToReturn) || 0;
+      if (q > 0) any = true;
+      if (avail > 0 && q < avail - 1e-6) return false;
+    }
+    return any;
+  }, [eligibility, lineState]);
+  useEffect(() => { setReturnType(wholeReturn ? 'FULL' : 'PARTIAL'); }, [wholeReturn]);
+
   const applyFullQuantities = () => {
     if (!eligibility?.items) return;
     const next: LineState = { ...lineState };
@@ -195,6 +243,10 @@ export default function SalesReturnCreatePage() {
   const validateLineQuantitiesBeforeReview = useCallback((): boolean => {
     if (!eligibility?.items?.length) return false;
     setError(null);
+    if (lineProblem) {
+      setError(lineProblem);
+      return false;
+    }
     let anyPositive = false;
     for (const row of eligibility.items) {
       const k = lineKey(row);
@@ -223,7 +275,7 @@ export default function SalesReturnCreatePage() {
       return false;
     }
     return true;
-  }, [eligibility, lineState]);
+  }, [eligibility, lineState, lineProblem]);
 
   const submit = async () => {
     if (!eligibility?.sale?.id) return;
@@ -264,6 +316,10 @@ export default function SalesReturnCreatePage() {
       setError('Enter at least one line with return quantity');
       return;
     }
+    if (needsDrawerChoice && !drawerShiftId) {
+      setError('Choose the open shift whose drawer pays this cash refund.');
+      return;
+    }
     if (refundMethod === 'BANK' && !bankAccountId) {
       setError('Select a bank account for BANK refund');
       return;
@@ -275,6 +331,7 @@ export default function SalesReturnCreatePage() {
         returnType,
         refundMethod,
         bankAccountId: refundMethod === 'BANK' ? bankAccountId : refundMethod === 'CASH' ? undefined : undefined,
+        drawerShiftId: refundMethod === 'CASH' && drawerShiftId ? drawerShiftId : undefined,
         notes: notes.trim() || undefined,
         items,
       };
@@ -284,6 +341,10 @@ export default function SalesReturnCreatePage() {
         payload.originalSaleId = eligibility.sale.id;
       }
       const res = await shopApi.createSalesReturn(payload);
+      // 1.2.14: the return is committed (the server answers only after its transaction) - tell stock, Sales & Returns, Khata views and the
+      // Dashboard NOW instead of leaving them to find out through the server stream. Reached only on success: a failed return throws above
+      // and announces nothing, so no screen shows a state that did not happen.
+      announceShopDataChanged('sales_return_created', { returnId: res.id, saleId: eligibility.sale.id });
       navigate(`/sales-returns/${res.id}`);
     } catch (e: any) {
       setError(e?.error || e?.message || 'Failed to create return');
@@ -454,7 +515,7 @@ export default function SalesReturnCreatePage() {
                           <input
                             type="number"
                             min={0}
-                            step="0.001"
+                            step={isDivisibleUnit(row.unit) || Math.abs(Number(row.soldQty) - Math.round(Number(row.soldQty))) > 1e-9 ? '0.001' : '1'}
                             max={avail}
                             disabled={blocked}
                             className="w-24 rounded-full border border-border bg-background px-3 py-1.5 text-sm tabular-nums focus:ring-2 focus:ring-primary-500/25"
@@ -523,7 +584,7 @@ export default function SalesReturnCreatePage() {
               <button
                 type="button"
                 disabled={blocked}
-                onClick={() => setReturnType('FULL')}
+                onClick={applyFullQuantities}
                 className={`px-4 py-2 rounded-md transition-colors ${
                   returnType === 'FULL'
                     ? 'bg-primary-900 text-white dark:bg-primary-700 shadow-sm'
@@ -534,7 +595,8 @@ export default function SalesReturnCreatePage() {
               </button>
               <button
                 type="button"
-                disabled={blocked}
+                disabled={blocked || wholeReturn}
+                title={wholeReturn ? 'Everything still returnable is selected, so this is a Full return.' : undefined}
                 onClick={() => setReturnType('PARTIAL')}
                 className={`px-4 py-2 rounded-md transition-colors ${
                   returnType === 'PARTIAL'
@@ -545,6 +607,10 @@ export default function SalesReturnCreatePage() {
                 Partial
               </button>
             </div>
+            <p className="mt-2 text-xs text-muted-foreground" data-testid="return-type-hint">
+              {wholeReturn ? 'Everything still returnable is selected: this is a Full return.' : 'Set the quantities above; returning everything makes it a Full return.'}
+            </p>
+            {lineProblem && <p role="alert" className="mt-2 text-xs text-danger" data-testid="return-qty-problem">{lineProblem}</p>}
           </SectionCard>
 
           <SectionCard>
@@ -564,6 +630,22 @@ export default function SalesReturnCreatePage() {
                 <option value="WALLET">Wallet (store credit)</option>
                 <option value="ADJUSTMENT">Adjustment (pending / A/R)</option>
               </Select>
+              {refundMethod === 'CASH' && isOwner && (ownOpenShifts.length !== 1 || drawerShiftId) && (
+                <Select
+                  label="Paid from drawer"
+                  value={drawerShiftId}
+                  onChange={(e) => setDrawerShiftId(e.target.value)}
+                  disabled={blocked}
+                  className="!rounded-full font-medium"
+                >
+                  <option value="">{ownOpenShifts.length === 1 ? 'My open shift' : 'Select the open shift…'}</option>
+                  {openShifts.map((sh) => (
+                    <option key={sh.id} value={sh.id}>
+                      {(sh.cashier_name || 'Cashier') + ' · ' + (sh.terminal_name || 'Terminal') + ' · opened ' + new Date(sh.opening_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    </option>
+                  ))}
+                </Select>
+              )}
               {refundMethod === 'BANK' && (
                 <Select
                   label="Bank account"
@@ -581,6 +663,9 @@ export default function SalesReturnCreatePage() {
                 </Select>
               )}
             </div>
+            {cashDrawerNote && (
+              <p className="mt-3 text-xs text-muted-foreground" data-testid="cash-drawer-note">{cashDrawerNote}</p>
+            )}
             <div className="mt-4">
               <Input label="Internal notes" value={notes} onChange={(e) => setNotes(e.target.value)} disabled={blocked} />
             </div>

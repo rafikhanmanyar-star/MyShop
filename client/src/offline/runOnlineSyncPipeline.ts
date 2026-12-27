@@ -4,6 +4,7 @@
  */
 
 import { processPendingProductQueue, subscribeToOnline } from '../services/productSyncService';
+import { canReachServer } from '../config/connectivity';
 import { processPendingAccountingQueue } from '../services/accountingSyncService';
 import { processPendingProcurementQueue } from '../services/procurementSyncService';
 import { processPendingCategoryQueue } from '../services/categorySyncService';
@@ -15,6 +16,7 @@ import { shopApi } from '../services/shopApi';
 import { setBranchesCache, setTerminalsCache } from '../services/branchesTerminalsCache';
 import { runBackgroundSync } from './syncEngine';
 import { countPendingSyncJobs } from './localDb';
+import { saleQueueAllowed, writeQueueAllowed } from './browserQueue';
 
 let pipelineInFlight: Promise<void> | null = null;
 let lastTenantCacheRefreshAt = 0;
@@ -46,7 +48,9 @@ async function refreshTenantCachesIfDue(force = false): Promise<void> {
  * Runs push/outbox, parallel domain queues, then optional shared caches. Safe to call repeatedly.
  */
 export async function runOnlineSyncPipeline(options: OnlineSyncPipelineOptions = {}): Promise<void> {
-  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+  // Simple / Network (Option A): nothing is queued in the browser, so there is nothing to push or replay.
+  if (!saleQueueAllowed() && !writeQueueAllowed()) return;
+  if (!canReachServer()) return;
   if (pipelineInFlight) return pipelineInFlight;
 
   const { refreshCaches = false } = options;
@@ -80,6 +84,7 @@ export function subscribeToBrowserOnline(callback: () => void): () => void {
  * on another `online` event if `navigator.onLine` was true during an API outage.
  */
 export async function hasUnifiedOutboxWork(): Promise<boolean> {
+  if (!saleQueueAllowed()) return false;
   const n = await countPendingSyncJobs().catch(() => 0);
   return n > 0;
 }

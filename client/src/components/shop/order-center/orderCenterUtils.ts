@@ -21,7 +21,7 @@ export function shopCanAdvanceCartStatus(
 export { formatRelativeTime, formatOrderTime } from '../../../utils/orderTimeFormat';
 
 export function cardAccentClass(item: OrderCenterListItem): string {
-    if (item.status === 'Cancelled') return 'border-l-red-500';
+    if (item.status === 'Cancelled' || item.status === 'DeliveryUnsuccessful') return 'border-l-red-500';
     if (item.kind === 'voice' && !item.created_invoice_id) return 'border-l-violet-500';
     if (item.kind === 'cart' || item.converted_from_voice) return 'border-l-emerald-500';
     if (['Confirmed', 'Preparing', 'Packed'].includes(item.status)) return 'border-l-orange-500';

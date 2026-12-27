@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, type ReactNode } from 'react';
+import { canReachServer } from '../config/connectivity';
 import { accountingApi } from '../services/shopApi';
 import { getAccountingCache, setAccountingCache } from '../services/accountingSyncService';
 import { getTenantId } from '../services/posOfflineDb';
@@ -25,6 +26,8 @@ interface AccountingContextValue {
   customerAdvances: number;
   inventoryValuation: number;
   inventoryEquityAdjustment: number;
+  /** uat.30 N-4: stock on hand at book cost minus 11301; shown, never added to the totals. */
+  inventoryBookDifference: number;
   payablesTotal: number;
   totalAssets: number;
   totalLiabilities: number;
@@ -45,7 +48,7 @@ const defaultValue: AccountingContextValue = {
   accounts: [], journalEntries: [], entries: [], bankAccounts: [], loading: false,
   totalRevenue: 0, grossProfit: 0, netMargin: 0, totalCOGS: 0, totalExpenses: 0,
   netProfit: 0, receivablesTotal: 0, customerAdvances: 0,
-  inventoryValuation: 0, inventoryEquityAdjustment: 0, payablesTotal: 0,
+  inventoryValuation: 0, inventoryEquityAdjustment: 0, inventoryBookDifference: 0, payablesTotal: 0,
   totalAssets: 0, totalLiabilities: 0, totalEquity: 0,
   salesBySource: null,
   refreshAccounts: async () => { },
@@ -70,7 +73,7 @@ export function AccountingProvider({ children }: { children: ReactNode }) {
 
   const refreshAccounts = useCallback(async () => {
     const tenantId = getTenantId();
-    const isOnline = typeof navigator !== 'undefined' && navigator.onLine;
+    const isOnline = canReachServer();
     if (isOnline) {
       try {
         const list = await accountingApi.getAccounts();
@@ -83,7 +86,10 @@ export function AccountingProvider({ children }: { children: ReactNode }) {
           totalDebit: parseFloat(acc.total_debit) || 0,
           totalCredit: parseFloat(acc.total_credit) || 0,
           isActive: acc.is_active,
-          isControlAccount: false
+          isControlAccount: acc.control_protected === true,
+          structuralLocked: acc.structural_editable !== true,
+          expenseEligible: acc.expense_eligible === true, level: acc.level ?? null,
+          description: acc.description ?? ''
         }));
         setAccounts(mapped);
         return;
@@ -105,7 +111,7 @@ export function AccountingProvider({ children }: { children: ReactNode }) {
 
   const refreshJournalEntries = useCallback(async () => {
     const tenantId = getTenantId();
-    const isOnline = typeof navigator !== 'undefined' && navigator.onLine;
+    const isOnline = canReachServer();
     if (isOnline) {
       try {
         const entries = await accountingApi.getJournalEntries();
@@ -127,7 +133,7 @@ export function AccountingProvider({ children }: { children: ReactNode }) {
 
   const refreshSummary = useCallback(async () => {
     const tenantId = getTenantId();
-    const isOnline = typeof navigator !== 'undefined' && navigator.onLine;
+    const isOnline = canReachServer();
     if (isOnline) {
       try {
         const data = await accountingApi.getFinancialSummary();
@@ -148,8 +154,9 @@ export function AccountingProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const refreshBankBalances = useCallback(async () => {
+    setBankAccounts([]);
     const tenantId = getTenantId();
-    const isOnline = typeof navigator !== 'undefined' && navigator.onLine;
+    const isOnline = canReachServer();
     if (isOnline) {
       try {
         const data = await accountingApi.getBankBalances();
@@ -158,20 +165,20 @@ export function AccountingProvider({ children }: { children: ReactNode }) {
       } catch {
         if (tenantId) {
           const cached = await getAccountingCache(tenantId);
-          if (cached?.data?.bankBalances?.length) setBankAccounts(cached.data.bankBalances);
+          setBankAccounts((cached?.data?.bankBalances??[]).map((b:any)=>({...b,cached:true})));
         }
         return;
       }
     }
     if (tenantId) {
       const cached = await getAccountingCache(tenantId);
-      if (cached?.data?.bankBalances?.length) setBankAccounts(cached.data.bankBalances);
+      setBankAccounts((cached?.data?.bankBalances??[]).map((b:any)=>({...b,cached:true})));
     }
   }, []);
 
   const refreshSalesBySource = useCallback(async () => {
     const tenantId = getTenantId();
-    const isOnline = typeof navigator !== 'undefined' && navigator.onLine;
+    const isOnline = canReachServer();
     if (isOnline) {
       try {
         const data = await accountingApi.getSalesBySource();
@@ -192,9 +199,10 @@ export function AccountingProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const refreshAll = useCallback(async () => {
+    setBankAccounts([]);
     setLoading(true);
     const tenantId = getTenantId();
-    const isOnline = typeof navigator !== 'undefined' && navigator.onLine;
+    const isOnline = canReachServer();
     try {
       if (isOnline && tenantId) {
         try {
@@ -202,7 +210,7 @@ export function AccountingProvider({ children }: { children: ReactNode }) {
             accountingApi.getAccounts().catch(() => []),
             accountingApi.getJournalEntries().catch(() => []),
             accountingApi.getFinancialSummary().catch(() => ({})),
-            accountingApi.getBankBalances().catch(() => []),
+            accountingApi.getBankBalances(),
             accountingApi.getSalesBySource().catch(() => null),
           ]);
           const data = {
@@ -222,7 +230,10 @@ export function AccountingProvider({ children }: { children: ReactNode }) {
             totalDebit: parseFloat(acc.total_debit) || 0,
             totalCredit: parseFloat(acc.total_credit) || 0,
             isActive: acc.is_active,
-            isControlAccount: false
+            isControlAccount: acc.control_protected === true,
+          structuralLocked: acc.structural_editable !== true,
+          expenseEligible: acc.expense_eligible === true, level: acc.level ?? null,
+          description: acc.description ?? ''
           })));
           setJournalEntries(data.journalEntries || []);
           setSummary(data.summary || {});
@@ -246,11 +257,14 @@ export function AccountingProvider({ children }: { children: ReactNode }) {
             totalDebit: parseFloat(acc.total_debit) || 0,
             totalCredit: parseFloat(acc.total_credit) || 0,
             isActive: acc.is_active,
-            isControlAccount: false
+            isControlAccount: acc.control_protected === true,
+          structuralLocked: acc.structural_editable !== true,
+          expenseEligible: acc.expense_eligible === true, level: acc.level ?? null,
+          description: acc.description ?? ''
           })));
           setJournalEntries(d.journalEntries || []);
           setSummary(d.summary || {});
-          setBankAccounts(d.bankBalances || []);
+          setBankAccounts((d.bankBalances||[]).map((b:any)=>({...b,cached:true})));
           setSalesBySource(d.salesBySource ?? null);
         }
       }
@@ -329,6 +343,7 @@ export function AccountingProvider({ children }: { children: ReactNode }) {
     customerAdvances: parseFloat(summary.customerAdvances) || 0,
     inventoryValuation: parseFloat(summary.inventoryValuation) || 0,
     inventoryEquityAdjustment: parseFloat(summary.inventoryEquityAdjustment) || 0,
+    inventoryBookDifference: parseFloat(summary.inventoryBookDifference) || 0,
     payablesTotal: 0,
     totalAssets: parseFloat(summary.totalAssets) || 0,
     totalLiabilities: parseFloat(summary.totalLiabilities) || 0,

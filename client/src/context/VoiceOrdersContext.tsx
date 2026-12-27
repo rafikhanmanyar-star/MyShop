@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useRef, useSt
 import { voiceOrdersApi, VoiceOrder } from '../services/voiceOrdersApi';
 import { getApiBaseUrl } from '../config/apiUrl';
 import { useAuth } from './AuthContext';
+import { CLIENT_HEADER } from '../services/apiClient';
 
 export interface VoiceOrderBellAlert {
     voiceOrderId: string;
@@ -81,7 +82,7 @@ export function VoiceOrdersProvider({ children }: { children: React.ReactNode })
         const controller = new AbortController();
 
         fetch(url, {
-            headers: { Authorization: `Bearer ${token}`, Accept: 'text/event-stream' },
+            headers: { Authorization: `Bearer ${token}`, Accept: 'text/event-stream', ...CLIENT_HEADER },
             signal: controller.signal,
         })
             .then((response) => {

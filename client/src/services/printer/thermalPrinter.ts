@@ -1,6 +1,7 @@
 import { generateReceiptHTML } from '../receipt/receiptBuilder';
 import type { ReceiptSettings, ReceiptSaleData } from '../receipt/receiptBuilder';
 import QRCode from 'qrcode';
+import { canPrintSilently, getPrintMethod, printDocument, type PrintOutcome } from './printDocument';
 
 export interface ReceiptData {
   storeName?: string;
@@ -25,6 +26,9 @@ export interface ReceiptData {
   subtotal: number;
   discount: number;
   tax: number;
+  /** WP-08-Q6: the prices include the tax (printed as "included"). */
+  taxInclusive?: boolean;
+  salesTaxRegistered?: boolean;
   total: number;
   payments: Array<{ method: string; amount: number; reference?: string }>;
   change?: number;
@@ -46,8 +50,12 @@ declare global {
   interface Window {
     electronAPI?: {
       printReceiptSilent?: (html: string, printerName?: string) => Promise<boolean>;
+      printDocumentGuarded?: (html: string, printerName?: string, timeoutMs?: number) => Promise<PrintOutcome>;
       getAppVersion?: () => Promise<string>;
+      openLogsFolder?: () => Promise<void>;
       checkForUpdates?: () => Promise<void>;
+      getUpdateChannel?: () => Promise<'cloud' | 'manual'>;
+      getDeviceInfo?: () => Promise<{ deviceId: string | null; deviceName: string; mode: string | null } | null>;
       onUpdateStatus?: (cb: (payload: { status: string; message?: string; version?: string; percent?: number }) => void) => () => void;
       startUpdateDownload?: () => Promise<void>;
       quitAndInstall?: () => Promise<void>;
@@ -79,6 +87,8 @@ function buildReceiptSaleData(data: ReceiptData): ReceiptSaleData {
     subtotal: data.subtotal,
     discount: data.discount,
     tax: data.tax,
+    taxInclusive: data.taxInclusive,
+    salesTaxRegistered: data.salesTaxRegistered,
     total: data.total,
     payments: data.payments.map((p: any) => ({ method: p.method, amount: p.amount, reference: p.reference })),
     change: data.change,
@@ -90,6 +100,7 @@ function buildReceiptSaleData(data: ReceiptData): ReceiptSaleData {
 
 export function createThermalPrinter(config?: { receiptSettings?: ReceiptSettings | null; printSettings?: any }): ThermalPrinter {
   const receiptSettings: ReceiptSettings | null = config?.receiptSettings ?? null;
+  let lastOutcome: PrintOutcome | null = null;
 
   const printReceipt = async (data: ReceiptData): Promise<boolean> => {
     try {
@@ -105,71 +116,15 @@ export function createThermalPrinter(config?: { receiptSettings?: ReceiptSetting
           settings.mobile_qr_data_url = null;
         }
       }
-      const html = generateReceiptHTML(saleData, settings);
+      // 1.2.14: the document is built for HOW it will be printed. Silent (desktop default): it declares its paper width and is only as tall as
+      // its content, and the app sends the page size. Dialog (this PC chose it, or a browser): exactly the v1.1.33 document and path.
+      const silent = canPrintSilently() && (await getPrintMethod()) === 'silent';
+      const html = generateReceiptHTML(saleData, settings, { target: silent ? 'silent' : 'dialog' });
 
-      // We removed silent print. Always use iframe fallback to show the browser native print preview.
-      const iframe = document.createElement('iframe');
-      iframe.style.position = 'fixed';
-      iframe.style.right = '0';
-      iframe.style.bottom = '0';
-      iframe.style.width = '100%';
-      iframe.style.height = '100%';
-      iframe.style.opacity = '0';
-      iframe.style.pointerEvents = 'none';
-      iframe.style.border = '0';
-      document.body.appendChild(iframe);
-
-      const doc = iframe.contentWindow?.document;
-      if (!doc) return false;
-
-      doc.open();
-      doc.write(html);
-      doc.close();
-
-      return new Promise<boolean>((resolve) => {
-        const win = iframe.contentWindow;
-        if (!win) {
-          try {
-            if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
-          } catch (_) {
-            /* ignore */
-          }
-          resolve(false);
-          return;
-        }
-
-        const cleanup = () => {
-          setTimeout(() => {
-            try {
-              if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
-            } catch (_) {
-              /* ignore */
-            }
-            resolve(true);
-          }, 1000);
-        };
-
-        const runPrint = () => {
-          try {
-            win.focus();
-            win.print();
-          } catch (e) {
-            console.error('Iframe print failed:', e);
-          }
-          cleanup();
-        };
-
-        const schedulePrint = () => {
-          setTimeout(runPrint, 280);
-        };
-
-        const fonts = win.document.fonts;
-        if (fonts && typeof fonts.ready?.then === 'function') {
-          Promise.race([fonts.ready, new Promise<void>((r) => setTimeout(r, 2000))]).then(schedulePrint);
-        } else {
-          schedulePrint();
-        }
-      });
+      // WP-11: desktop app → guarded silent print (never a hidden dialog); browser or "Windows dialog" → print dialog.
+      const outcome = await printDocument(html, (data as any).printerName ?? null, undefined, silent ? 'silent' : 'dialog');
+      lastOutcome = outcome;
+      return outcome.ok || !!outcome.needsConfirm;
     } catch (err) {
       console.error('Failed to print receipt:', err);
       return false;
@@ -198,5 +153,7 @@ export function createThermalPrinter(config?: { receiptSettings?: ReceiptSetting
     });
   };
 
-  return { print: printReceipt, printReceipt, testPrint };
+  /** The outcome of the last print from this printer (why it failed), for the POS message. */
+  const lastPrintOutcome = () => lastOutcome;
+  return { print: printReceipt, printReceipt, testPrint, lastPrintOutcome };
 }

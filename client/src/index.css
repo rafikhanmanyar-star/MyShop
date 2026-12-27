@@ -1,83 +1,223 @@
 @import "tailwindcss";
-@config "../tailwind.config.js";
 @plugin "@tailwindcss/forms";
 
 /* Class-based dark mode: `dark` on <html> (see ThemeProvider) */
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* Semantic tokens — ERP design system (light + dark) */
+/*
+ * Design tokens — "Modern" style (implementation brief §5.0 / D18, WCAG AA adjustments in §11a).
+ * New code uses the Modern names (--bg, --surface-1, --fg, --brand, …) through Tailwind
+ * (`bg-surface-1`, `text-fg-muted`, `border-border`, `bg-brand`, …). The older names below them
+ * (--background, --card, --primary, …) are aliases kept so existing pages keep working.
+ */
 :root {
-  --background: #ffffff;
-  --foreground: #111827;
-  --card: #ffffff;
-  --card-foreground: #111827;
-  --border: #e5e7eb;
-  --input: #e5e7eb;
-  --ring: #3b82f6;
-  --muted: #f9fafb;
-  --muted-foreground: #6b7280;
-  --primary: #2563eb;
-  --primary-hover: #1d4ed8;
-  --primary-foreground: #ffffff;
-  --destructive: #ef4444;
-  --success: #22c55e;
-  --warning: #eab308;
-  --accent: rgba(37, 99, 235, 0.08);
-  --table-zebra: rgba(17, 24, 39, 0.03);
-  --table-row-hover: rgba(37, 99, 235, 0.06);
-  --shadow-card-val: 0 1px 3px rgba(0, 0, 0, 0.08);
-  --shadow-soft-val: 0 4px 12px rgba(0, 0, 0, 0.08);
-  --shadow-erp-val: var(--shadow-card-val);
-  --shadow-erp-md-val: var(--shadow-soft-val);
+  color-scheme: light;
+
+  --bg: #f5f6fa;
+  --surface-1: #ffffff;
+  --surface-2: #f8f9fc;
+  --surface-3: #eef0f5;
+  --fg: #0f172a;
+  --fg-muted: #5f6b7a;
+  --fg-subtle: #687384;
+  --fg-decor: #94a0b0;
+  --border: #e6e9f0;
+  --border-strong: #d5dae4;
+  --border-input: #8a94a6;
+
+  --brand: #4f46e5;
+  --brand-hover: #4338ca;
+  --brand-fg: #ffffff;
+  --brand-soft: #eef0ff;
+  --brand-soft-fg: #4338ca;
+
+  --success: #15803d;
+  --success-soft: #e6f7ec;
+  --warning: #b45309;
+  --warning-soft: #fff4e0;
+  --danger: #b91c1c;
+  --danger-soft: #fdeaea;
+  --info: #0369a1;
+  --info-soft: #e6f3fb;
+
+  --side: #ffffff;
+  --side-fg: #3f4a5a;
+  --side-active: #eef0ff;
+
+  --shadow-val: 0 1px 2px rgba(16, 24, 40, 0.05), 0 1px 3px rgba(16, 24, 40, 0.04);
+  --shadow-lg-val: 0 12px 32px rgba(16, 24, 40, 0.12);
+  --scrim: rgba(15, 23, 42, 0.45);
+
+  /* Chart series (WP-18 dashboards) */
+  --s1: #4f46e5;
+  --s1-soft: rgba(79, 70, 229, 0.1);
+  --s2: #eb6834;
+  --s3: #1baf7a;
+  --s4: #eda100;
+  --s5: #e87ba4;
+  --dim: #c9cfda;
+  --grid: #e9ecf2;
+  --axis: #c9cfda;
+
+  --row-h: 40px;
+  --row-h-compact: 36px;
+  --sidebar-w: 224px;
+  --sidebar-w-collapsed: 64px;
+  --statusbar-h: 30px;
+
+  /* Legacy aliases (pre-WP-07 names) */
+  --background: var(--bg);
+  --foreground: var(--fg);
+  --card: var(--surface-1);
+  --card-foreground: var(--fg);
+  --input: var(--border-input);
+  --ring: var(--brand);
+  --muted: var(--surface-2);
+  --muted-foreground: var(--fg-muted);
+  --primary: var(--brand);
+  --primary-hover: var(--brand-hover);
+  --primary-foreground: var(--brand-fg);
+  --destructive: var(--danger);
+  --accent: var(--brand-soft);
+  --table-zebra: var(--surface-2);
+  --table-row-hover: color-mix(in oklab, var(--brand) 6%, transparent);
+  --shadow-card-val: var(--shadow-val);
+  --shadow-soft-val: var(--shadow-lg-val);
+  --shadow-erp-val: var(--shadow-val);
+  --shadow-erp-md-val: var(--shadow-lg-val);
 }
 
 .dark {
-  --background: #111827;
-  --foreground: #f9fafb;
-  --card: #1f2937;
-  --card-foreground: #f9fafb;
-  --border: #374151;
-  --input: #374151;
-  --ring: #3b82f6;
-  --muted: #1f2937;
-  --muted-foreground: #9ca3af;
-  --primary: #2563eb;
-  --primary-hover: #3b82f6;
-  --primary-foreground: #ffffff;
-  --destructive: #ef4444;
-  --success: #22c55e;
-  --warning: #eab308;
-  --accent: rgba(59, 130, 246, 0.12);
-  --table-zebra: rgba(249, 250, 251, 0.04);
-  --table-row-hover: rgba(59, 130, 246, 0.1);
-  --shadow-card-val: 0 1px 3px rgba(0, 0, 0, 0.35);
-  --shadow-soft-val: 0 4px 12px rgba(0, 0, 0, 0.25);
-  --shadow-erp-val: var(--shadow-card-val);
-  --shadow-erp-md-val: var(--shadow-soft-val);
+  color-scheme: dark;
+
+  --bg: #0b0e14;
+  --surface-1: #12161e;
+  --surface-2: #171c26;
+  --surface-3: #1e2430;
+  --fg: #e8ecf3;
+  --fg-muted: #9aa5b5;
+  --fg-subtle: #8390a2;
+  --fg-decor: #6b7686;
+  --border: #232a37;
+  --border-strong: #2f3847;
+  --border-input: #616d7f;
+
+  --brand: #7c7cf5;
+  --brand-hover: #9a9af8;
+  --brand-fg: #0b0e14;
+  --brand-soft: #1f2247;
+  --brand-soft-fg: #b4b6ff;
+
+  --success: #4ade80;
+  --success-soft: #12321f;
+  --warning: #fbbf24;
+  --warning-soft: #3a2a0a;
+  --danger: #f87171;
+  --danger-soft: #3a1717;
+  --info: #38bdf8;
+  --info-soft: #0c2c40;
+
+  --side: #0f131b;
+  --side-fg: #b4bdcb;
+  --side-active: #1f2247;
+
+  --shadow-val: 0 1px 2px rgba(0, 0, 0, 0.4), 0 1px 3px rgba(0, 0, 0, 0.3);
+  --shadow-lg-val: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --scrim: rgba(0, 0, 0, 0.6);
+
+  --s1: #7c7cf5;
+  --s1-soft: rgba(124, 124, 245, 0.16);
+  --s2: #d95926;
+  --s3: #199e70;
+  --s4: #c98500;
+  --s5: #d55181;
+  --dim: #3a4352;
+  --grid: #232a37;
+  --axis: #2f3847;
 }
 
 @theme {
-  --font-sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-sans: "Plus Jakarta Sans Variable", "Plus Jakarta Sans", system-ui, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", Consolas, "Courier New", monospace;
 
-  /* Brand scale */
-  --color-primary-50: #eff6ff;
-  --color-primary-100: #dbeafe;
-  --color-primary-300: #93c5fd;
-  --color-primary-400: #60a5fa;
-  --color-primary-500: #3b82f6;
-  --color-primary-600: #2563eb;
-  --color-primary-700: #1d4ed8;
-  --color-primary-900: #1e3a8a;
-  --color-primary-950: #172554;
+  /* Type scale (was tailwind.config.js) */
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 13px;
+  --text-sm--line-height: 18px;
+  --text-base: 14px;
+  --text-base--line-height: 20px;
+  --text-md: 15px;
+  --text-md--line-height: 22px;
+  --text-lg: 16px;
+  --text-lg--line-height: 24px;
+  --text-xl: 18px;
+  --text-xl--line-height: 26px;
+  --text-2xl: 20px;
+  --text-2xl--line-height: 28px;
+  --text-3xl: 24px;
+  --text-3xl--line-height: 32px;
+  /* Prototype v11 "Modern" steps (sidebar labels, badges, status bar, crumb, nav, KPI figures) */
+  --text-micro: 10.5px;
+  --text-micro--line-height: 14px;
+  --text-tiny: 11px;
+  --text-tiny--line-height: 16px;
+  --text-caption: 11.5px;
+  --text-caption--line-height: 16px;
+  --text-meta: 12.5px;
+  --text-meta--line-height: 18px;
+  --text-ui: 13.5px;
+  --text-ui--line-height: 20px;
+  --text-title: 17px;
+  --text-title--line-height: 24px;
+  --text-figure: 22px;
+  --text-figure--line-height: 28px;
 
-  --color-success: #22c55e;
-  --color-warning: #eab308;
-  --color-danger: #ef4444;
+  /* Brand scale — indigo, derived from --brand (legacy `primary-*` utilities) */
+  --color-primary-50: #eef0ff;
+  --color-primary-100: #e0e3ff;
+  --color-primary-200: #c7cbfe;
+  --color-primary-300: #a5abfc;
+  --color-primary-400: #818cf8;
+  --color-primary-500: #6366f1;
+  --color-primary-600: #4f46e5;
+  --color-primary-700: #4338ca;
+  --color-primary-800: #3730a3;
+  --color-primary-900: #312e81;
+  --color-primary-950: #1e1b4b;
 
-  --color-text-primary: var(--foreground);
-  --color-text-secondary: var(--muted-foreground);
-  --color-text-muted: var(--muted-foreground);
+  /* Modern tokens as Tailwind colours */
+  --color-bg: var(--bg);
+  --color-surface-1: var(--surface-1);
+  --color-surface-2: var(--surface-2);
+  --color-surface-3: var(--surface-3);
+  --color-fg: var(--fg);
+  --color-fg-muted: var(--fg-muted);
+  --color-fg-subtle: var(--fg-subtle);
+  --color-fg-decor: var(--fg-decor);
+  --color-border-strong: var(--border-strong);
+  --color-border-input: var(--border-input);
+  --color-brand: var(--brand);
+  --color-brand-hover: var(--brand-hover);
+  --color-brand-fg: var(--brand-fg);
+  --color-brand-soft: var(--brand-soft);
+  --color-brand-soft-fg: var(--brand-soft-fg);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --color-info: var(--info);
+  --color-info-soft: var(--info-soft);
+  --color-side: var(--side);
+  --color-side-fg: var(--side-fg);
+  --color-side-active: var(--side-active);
 
+  /* Legacy colour names */
+  --color-text-primary: var(--fg);
+  --color-text-secondary: var(--fg-muted);
+  --color-text-muted: var(--fg-muted);
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
@@ -95,17 +235,60 @@
   --color-table-zebra: var(--table-zebra);
   --color-table-row-hover: var(--table-row-hover);
 
-  /* Layout radii (design system) */
-  --radius-sm: 6px;
+  /* Radii: 8 small buttons · 10 buttons/inputs · 14 cards · 18 dialogs */
+  --radius-sm: 8px;
   --radius-md: 10px;
   --radius-lg: 14px;
   --radius-xl: 18px;
   --radius-2xl: 1rem;
 
-  --shadow-card: var(--shadow-card-val);
-  --shadow-soft: var(--shadow-soft-val);
+  --shadow-brand: 0 2px 6px rgba(79, 70, 229, 0.25);
+  --shadow-ok: 0 2px 6px rgba(21, 128, 61, 0.22);
+  --shadow-btn: 0 1px 1px rgba(16, 24, 40, 0.04);
+  --shadow-mark: 0 4px 10px rgba(79, 70, 229, 0.25);
+  --shadow-card: var(--shadow-val);
+  --shadow-soft: var(--shadow-lg-val);
   --shadow-erp: var(--shadow-erp-val);
   --shadow-erp-md: var(--shadow-erp-md-val);
+}
+
+/* Figures: money and quantities line up in columns */
+@utility num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Key hints (prototype: mono 11px, 6px radius, surface-3, no border) */
+@layer base {
+  kbd {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.5;
+    padding: 0 5px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: var(--surface-3);
+    color: var(--fg-muted);
+  }
+}
+
+/* One focus ring for every interactive element (WCAG 2.4.7) */
+@layer base {
+  :where(a, button, [role="button"], [role="tab"], [role="option"], [role="menuitem"], summary, [tabindex]):focus-visible {
+    outline: 2px solid var(--brand);
+    outline-offset: 2px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 html {
@@ -117,8 +300,11 @@ html {
 body {
   margin: 0;
   font-family: var(--font-sans);
-  background-color: var(--background);
-  @apply text-sm leading-normal text-gray-800 dark:text-gray-200;
+  background-color: var(--bg);
+  color: var(--fg);
+  font-size: 13.5px;
+  line-height: 1.45;
+  letter-spacing: -0.005em;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   transition-property: color, background-color;
@@ -130,14 +316,17 @@ body {
   box-sizing: border-box;
 }
 
-h1,
-h2,
-h3,
-h4,
-h5,
-h6 {
-  font-weight: 600;
-  letter-spacing: -0.02em;
+/* In the base layer so Tailwind utilities (font-bold, tracking-*) on headings win. */
+@layer base {
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6 {
+    font-weight: 600;
+    letter-spacing: -0.02em;
+  }
 }
 
 .text-shadow-sm {
@@ -231,7 +420,7 @@ h6 {
 
   /** Surfaces */
   .card {
-    @apply rounded-lg border border-gray-200 bg-white text-gray-900 shadow-card dark:border-gray-700 dark:bg-gray-800 dark:text-gray-100;
+    @apply rounded-lg border border-border bg-surface-1 text-fg shadow-card;
   }
 
   /** Full-width main column: uses horizontal padding only (no max-width) to avoid side gutters on large displays */
@@ -248,31 +437,30 @@ h6 {
   }
 
   .input {
-    @apply w-full rounded-md border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 placeholder:text-gray-500;
-    @apply transition-all duration-200;
-    @apply focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/30;
+    @apply w-full rounded-md border border-border-input bg-surface-1 px-3 py-[9px] text-ui text-fg placeholder:text-fg-subtle;
+    @apply transition-colors duration-150;
+    @apply focus:border-brand focus:outline-none focus:ring-3 focus:ring-brand-soft;
     @apply disabled:cursor-not-allowed disabled:opacity-60;
-    @apply dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100 dark:placeholder:text-gray-500;
   }
 
   .btn-primary {
-    @apply inline-flex items-center justify-center gap-2 rounded-md bg-primary-600 px-4 py-2 text-sm font-medium text-white shadow-sm;
+    @apply inline-flex items-center justify-center gap-2 rounded-md bg-brand px-4 py-2 text-sm font-semibold text-brand-fg shadow-sm;
     @apply transition-all duration-200;
-    @apply hover:bg-primary-700 focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2 focus:ring-offset-background dark:focus:ring-offset-gray-900;
+    @apply hover:bg-brand-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand;
     @apply active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50;
   }
 
   .btn-secondary {
-    @apply inline-flex items-center justify-center gap-2 rounded-md bg-gray-100 px-4 py-2 text-sm font-medium text-gray-700;
+    @apply inline-flex items-center justify-center gap-2 rounded-md border border-border-strong bg-surface-1 px-4 py-2 text-sm font-medium text-fg;
     @apply transition-all duration-200;
-    @apply hover:bg-gray-200 focus:outline-none focus:ring-2 focus:ring-gray-400/40 focus:ring-offset-2 focus:ring-offset-background dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700 dark:focus:ring-offset-gray-900;
+    @apply hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand;
     @apply active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50;
   }
 
   .btn-danger {
-    @apply inline-flex items-center justify-center gap-2 rounded-md bg-red-500 px-4 py-2 text-sm font-medium text-white shadow-sm;
+    @apply inline-flex items-center justify-center gap-2 rounded-md bg-danger px-4 py-2 text-sm font-semibold text-white shadow-sm dark:text-bg;
     @apply transition-all duration-200;
-    @apply hover:bg-red-600 focus:outline-none focus:ring-2 focus:ring-red-500/40 focus:ring-offset-2 focus:ring-offset-background dark:focus:ring-offset-gray-900;
+    @apply hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-danger;
     @apply active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50;
   }
 
@@ -285,24 +473,24 @@ h6 {
   }
 
   .table-modern thead tr {
-    @apply border-b border-gray-200 bg-gray-50 text-left dark:border-gray-700 dark:bg-gray-800/80;
+    @apply border-b border-border bg-surface-2 text-left;
   }
 
   .table-modern thead th {
-    @apply sticky top-0 z-10 px-4 py-2 text-xs font-semibold uppercase tracking-wide text-gray-500 backdrop-blur-sm dark:text-gray-400;
+    @apply sticky top-0 z-10 bg-surface-2 px-4 py-2 text-xs font-semibold text-fg-muted;
   }
 
   .table-modern tbody tr {
-    @apply border-b border-gray-200 transition-colors duration-200 dark:border-gray-700;
-    @apply hover:bg-gray-50 dark:hover:bg-gray-800/50;
+    @apply border-b border-border transition-colors duration-150;
+    @apply hover:bg-surface-2;
   }
 
   .table-modern tbody td {
-    @apply px-4 py-2 text-sm text-gray-800 dark:text-gray-200;
+    @apply px-4 py-2 text-sm text-fg;
   }
 
   .panel-surface {
-    @apply rounded-lg border border-gray-200 bg-white text-gray-900 shadow-card dark:border-gray-700 dark:bg-gray-800 dark:text-gray-100;
+    @apply rounded-lg border border-border bg-surface-1 text-fg shadow-card;
   }
 }
 
@@ -318,3 +506,19 @@ h6 {
     color: var(--foreground);
   }
 }
+
+/* Keep the two frozen headings above sliding headers and match body offsets. */
+@media screen {
+ .table-modern.drawer-grid {border-collapse:separate;border-spacing:0;isolation:isolate}
+ .drawer-grid :is(th,td) {padding:6px 9px!important;white-space:nowrap;font-size:12px!important}
+ .drawer-grid thead {position:static}
+ .drawer-grid thead th {z-index:3;background-color:var(--surface-2)}
+ .drawer-grid :is(td,th):nth-child(-n+2) {position:sticky;left:0;z-index:2}
+ .drawer-grid :is(td,th):first-child {width:7rem;min-width:7rem;max-width:7rem}
+ .drawer-grid :is(td,th):nth-child(2) {left:7rem;box-shadow:1px 0 currentColor}
+ .drawer-grid thead th:nth-child(-n+2) {z-index:5}
+ .drawer-grid th button {white-space:normal;line-height:1.15;min-width:5rem}
+ .drawer-grid th:first-child button {max-width:5rem}
+}
+
+.trace-table tr > :nth-child(n+3),.trace-table td[colspan] ~ td {text-align:right;font-variant-numeric:tabular-nums}

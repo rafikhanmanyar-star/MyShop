@@ -26,7 +26,7 @@ export async function checkRiderLocationPermission(): Promise<RiderLocationPermi
 export function mapGeolocationError(err: GeolocationPositionError): { message: string; gpsDisabled: boolean } {
     if (err.code === 1) {
         return {
-            message: 'Location permission denied. Enable it in browser settings to go online.',
+            message: 'Location permission denied. Enable it in browser settings to share your location.',
             gpsDisabled: false,
         };
     }

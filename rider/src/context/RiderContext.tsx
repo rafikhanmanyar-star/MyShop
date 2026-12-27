@@ -1,6 +1,8 @@
 import React, { createContext, useCallback, useContext, useMemo, useState } from 'react';
 
 type RiderState = {
+  fulfillment?: 'cloud'|'hybrid';
+  tenantId?: string;
   shopSlug: string;
   token: string | null;
   riderName: string | null;
@@ -14,14 +16,16 @@ type Ctx = RiderState & {
 
 const RiderContext = createContext<Ctx | null>(null);
 
-const STORAGE = 'rider_session_v1';
+import { queryClient } from '../lib/queryClient';
+const STORAGE = 'rider_session_v2';
 
 function loadSession(): RiderState {
   try {
-    const raw = localStorage.getItem(STORAGE);
+    const raw = sessionStorage.getItem(STORAGE);
     if (!raw) return { shopSlug: '', token: null, riderName: null, riderId: null };
     const s = JSON.parse(raw) as RiderState;
-    if (s.token) localStorage.setItem('rider_token', s.token);
+    if (!s.tenantId || !s.riderId || !s.fulfillment) throw Error('Session upgrade');
+    if (s.token) sessionStorage.setItem('rider_token', s.token);
     return s;
   } catch {
     return { shopSlug: '', token: null, riderName: null, riderId: null };
@@ -35,9 +39,9 @@ export function RiderProvider({ children }: { children: React.ReactNode }) {
     setState((prev) => {
       const next = { ...prev, ...s };
       try {
-        localStorage.setItem(STORAGE, JSON.stringify(next));
-        if (next.token) localStorage.setItem('rider_token', next.token);
-        else localStorage.removeItem('rider_token');
+        sessionStorage.setItem(STORAGE, JSON.stringify(next));
+        if (next.token) sessionStorage.setItem('rider_token', next.token);
+        else sessionStorage.removeItem('rider_token');
       } catch {
         /* ignore */
       }
@@ -46,9 +50,10 @@ export function RiderProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const logout = useCallback(() => {
+    queryClient.clear();
     setState({ shopSlug: state.shopSlug, token: null, riderName: null, riderId: null });
-    localStorage.removeItem(STORAGE);
-    localStorage.removeItem('rider_token');
+    sessionStorage.removeItem(STORAGE);
+    sessionStorage.removeItem('rider_token');
   }, [state.shopSlug]);
 
   const value = useMemo(

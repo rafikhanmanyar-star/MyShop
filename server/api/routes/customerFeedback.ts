@@ -1,3 +1,4 @@
+import { editionRouter } from '../editionRouter.js';
 import express from 'express';
 import * as fs from 'fs';
 import multer from 'multer';
@@ -28,7 +29,7 @@ const upload = multer({
     },
 });
 
-const router = express.Router();
+const router = editionRouter('shop/customer-feedback');
 const canView = ['admin', 'accountant', 'pos_cashier'];
 const canManage = ['admin', 'pos_cashier'];
 

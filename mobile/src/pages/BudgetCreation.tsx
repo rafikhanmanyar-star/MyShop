@@ -1,4 +1,8 @@
-import { useEffect, useState, useCallback, useMemo } from 'react';
+import { useFormExit } from '../components/UnsavedGuard';
+import { difference } from '../services/budgetDifference'
+import { workOwner } from '../services/mobileSession';
+import { planKey } from '../services/budgetHistory';
+import { useRef, useEffect, useState, useCallback, useMemo } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { publicApi, customerApi, getProductImagePath } from '../api';
 import { filterCategoriesWithListedProducts } from '../utils/catalogCategories';
@@ -17,12 +21,29 @@ interface BudgetItem {
     total: number;
     image_url?: string;
     sku?: string;
+    unit?: string;
     isFrequent?: boolean;
     lastMonthQty?: number;
     isSuggested?: boolean;
 }
 
+type Draft = {revision?:string; items:BudgetItem[]; type:'Fixed'|'Flexible'}
+function recover(key?:string):Draft|undefined {
+    try {
+        const plan = key && JSON.parse(localStorage.getItem(key) || 'null')
+        if (plan && ['Fixed','Flexible'].includes(plan.type) && Array.isArray(plan.items)
+            && plan.items.every((i:BudgetItem)=>typeof i.productId==='string' && typeof i.name==='string'
+                && Number.isFinite(i.price) && Number.isFinite(i.quantity) && i.quantity>0 && i.total===i.price*i.quantity)) return plan
+    } catch { /* storage disabled */ }
+}
 export default function BudgetCreation() {
+    const { shopSlug } = useParams()
+    const [params] = useSearchParams()
+    const {state} = useApp()
+    const owner = state.isLoggedIn && shopSlug ? workOwner(shopSlug) : undefined
+    return <Plan key={JSON.stringify([owner,shopSlug,params.toString()])} owner={owner}/>
+}
+function Plan({owner}:{owner?:string}) {
     const { shopSlug } = useParams();
     const navigate = useNavigate();
     const { state, showToast } = useApp();
@@ -50,9 +71,38 @@ export default function BudgetCreation() {
     const [loadingMore, setLoadingMore] = useState(false);
 
     // Budget items state
-    const [selectedItems, setSelectedItems] = useState<BudgetItem[]>([]);
+    const key = planKey(owner,month,year)
+    const [previous] = useState(()=>recover(key))
+    const touched = useRef(!!previous)
+    const fetched = useRef(false)
+    const [dirty,setDirty] = useState(!!previous)
+    const [persisted,setPersisted] = useState(!!previous)
+    const [failed,setFailed] = useState(false)
+    const change = () => { touched.current=true; setDirty(true) }
+    const [selectedItems, setSelectedItems] = useState<BudgetItem[]>(previous?.items || []);
+    const [saved,setSaved] = useState<any>(null)
+    const [revisionAmount,setRevisionAmount] = useState<string | null>(null)
     const [saving, setSaving] = useState(false);
-    const [budgetType, setBudgetType] = useState<'Fixed' | 'Flexible'>('Flexible');
+    const leaveAfterClear = useFormExit(state.isLoggedIn && dirty, saving,
+        persisted ? 'Leave and keep your draft here?' : 'Draft unavailable. Leave and lose these changes?');
+    const [budgetType, setBudgetType] = useState<'Fixed' | 'Flexible'>(previous?.type || 'Flexible');
+    useEffect(()=>{
+        if (!dirty) return
+        try {
+            if (key && shopSlug && owner===workOwner(shopSlug)) {
+                const items = selectedItems.map(({productId,name,price,quantity,unit})=>({productId,name,price,quantity,total:price*quantity,unit}))
+                localStorage.setItem(key,JSON.stringify({items,type:budgetType,revision:previous ? previous.revision : saved?.revision}))
+                setPersisted(true)
+            } else setPersisted(false)
+        } catch { setPersisted(false) }
+    },[dirty,key,selectedItems,budgetType,shopSlug,owner])
+    const clearPlan = ()=>{
+        if(key) { try { localStorage.removeItem(key) } catch { showToast('Could not remove this device draft.');return false } }
+        leaveAfterClear()
+        touched.current=false
+        setDirty(false)
+        return true
+    }
 
     // Suggestions state
     const [suggestions, setSuggestions] = useState<any[]>([]);
@@ -89,33 +139,42 @@ export default function BudgetCreation() {
         }
     }, [mode]);
 
+    const [readState,setReadState] = useState<'reading'|'ready'|'failed'>('reading');
     const loadExistingBudget = async () => {
+        setReadState('reading');
         try {
             const summary = await customerApi.getBudgetSummary(month, year);
             if (summary?.budgetId) {
                 const detail = await customerApi.getBudget(summary.budgetId);
-                const withQty = (detail?.items || []).filter(
+                if (!Array.isArray(detail?.items)) throw new Error('Missing budget detail');
+                setIsEditing(true);
+                setSaved(detail);
+                const withQty = detail.items.filter(
                     (i: any) => parseFloat(i.planned_quantity) > 0,
                 );
-                if (withQty.length) {
+                if (withQty.length && !touched.current) {
+                    fetched.current=true;
                     setSelectedItems(withQty.map((i: any) => ({
                         productId: i.product_id,
                         name: i.product_name,
-                        price: parseFloat(i.planned_price),
+                        price: parseFloat(i.planned_price), unit:i.unit,
                         quantity: parseFloat(i.planned_quantity),
                         total: parseFloat(i.planned_total),
                         image_url: i.image_url,
                         sku: i.product_sku,
                     })));
                     setBudgetType(detail.budget_type);
-                    setIsEditing(true);
                     setView('review');
                 }
             }
-        } catch {}
+            setReadState('ready');
+        } catch {
+            setReadState('failed');
+        }
     };
 
     const loadSuggestions = async () => {
+        setFailed(false);
         setSuggestionsLoading(true);
         try {
             const data = await customerApi.getBudgetSuggestions(month, year);
@@ -124,11 +183,11 @@ export default function BudgetCreation() {
             );
             setSuggestions(sugg);
             setSuggestionsLoaded(true);
-            if (sugg.length && selectedItems.length === 0) {
+            if (sugg.length && !touched.current && !fetched.current && selectedItems.length === 0) {
                 setSelectedItems(sugg.map((s: any) => ({
                     productId: s.product_id,
                     name: s.product_name,
-                    price: s.retail_price,
+                    price: s.retail_price, unit:s.unit,
                     quantity: s.suggested_qty,
                     total: s.suggested_amount,
                     image_url: s.image_url,
@@ -139,6 +198,7 @@ export default function BudgetCreation() {
                 })));
             }
         } catch {
+            setFailed(true);
             showToast('Could not load suggestions');
         } finally {
             setSuggestionsLoading(false);
@@ -173,10 +233,12 @@ export default function BudgetCreation() {
                 (i: any) => parseFloat(i.planned_quantity) > 0,
             );
             if (withQty.length) {
+                if (touched.current && !confirm('Replace your current plan with this copy?')) return
+                change()
                 setSelectedItems(withQty.map((i: any) => ({
                     productId: i.product_id,
                     name: i.product_name,
-                    price: parseFloat(i.planned_price),
+                    price: parseFloat(i.planned_price), unit:i.unit,
                     quantity: parseFloat(i.planned_quantity),
                     total: parseFloat(i.planned_total),
                     image_url: i.image_url,
@@ -225,6 +287,7 @@ export default function BudgetCreation() {
     }, [activeCategory, search, view]);
 
     const addItem = (p: any) => {
+        change()
         const existing = selectedItems.find(item => item.productId === p.id);
         if (existing) {
             updateQuantity(p.id, existing.quantity + 1);
@@ -234,7 +297,7 @@ export default function BudgetCreation() {
         setSelectedItems([...selectedItems, {
             productId: p.id,
             name: p.name,
-            price: p.price,
+            price: Number(p.price), unit:p.unit,
             quantity: 1,
             total: p.price,
             image_url: getProductImagePath(p),
@@ -244,6 +307,8 @@ export default function BudgetCreation() {
     };
 
     const updateQuantity = (productId: string, q: number) => {
+        if (!Number.isFinite(q)) return
+        change()
         const newQ = Math.max(0, isNaN(q) ? 0 : q);
         if (newQ === 0) {
             setSelectedItems((prev) => prev.filter((i) => i.productId !== productId));
@@ -259,10 +324,18 @@ export default function BudgetCreation() {
     };
 
     const removeItem = (productId: string) => {
+        change()
         setSelectedItems(selectedItems.filter(i => i.productId !== productId));
     };
 
-    const totalBudget = selectedItems.reduce((acc, i) => acc + i.total, 0);
+    const totalBudget = selectedItems.reduce((acc,i)=>acc+Math.round(Math.round(i.price*100)*Math.round(i.quantity*100)/100),0)/100;
+    const switching = !!saved && saved.budget_type!==budgetType
+    const prior = Number(saved?.total_budget_amount)
+    const revising = revisionAmount!==null && !switching && budgetType==='Fixed'
+    const target = !saved || switching || budgetType==='Flexible' ? totalBudget : revising ? Number(revisionAmount) : prior
+    const recorded = saved?.actualAvailable===true ? saved.items.reduce((sum:number,item:any)=>sum+Math.round(Number(item.actual_amount)*100),0)/100 : null
+    const stale = !!previous && previous.revision!==saved?.revision
+    const over = totalBudget > target
 
     const handleSave = async () => {
         const lineItems = selectedItems.filter((i) => i.quantity > 0);
@@ -270,18 +343,25 @@ export default function BudgetCreation() {
             showToast('Please add at least one product');
             return;
         }
+        if (saving || readState!=='ready' || !owner || !shopSlug || workOwner(shopSlug)!==owner) return
+        if (stale) return showToast('Saved plan changed. Review and discard the older draft before editing.')
+        if (revising && (!revisionAmount || !/^\d+(\.\d{1,2})?$/.test(revisionAmount))) return showToast('Enter a valid target.')
+        if ((switching || revising) && !confirm('Change target from PKR '+prior.toFixed(2)+' to PKR '+target.toFixed(2)+' and save as '+budgetType+'?')) return
+        change()
         setSaving(true);
         try {
             await customerApi.createBudget({
-                month, year, type: budgetType,
+                month, year, type: budgetType, revision:saved?.revision, saveOverTarget:over,
+                confirmation:switching || revising ? {previous:prior,next:target,action:switching?'switch':'revise'} : undefined,
                 items: lineItems.map((i) => ({
                     productId: i.productId,
                     plannedQuantity: i.quantity,
                     plannedPrice: i.price,
                 })),
             });
+            if(!clearPlan()) return
             showToast('Budget saved successfully!');
-            navigate(`/${shopSlug}/budget`);
+            navigate(`/${shopSlug}/budget?month=${month}&year=${year}`);
         } catch (err: any) {
             showToast(err.message);
         } finally {
@@ -328,9 +408,9 @@ export default function BudgetCreation() {
             ) : suggestions.length === 0 ? (
                 <div style={{ textAlign: 'center', padding: '40px 20px' }}>
                     <div style={{ fontSize: 48, marginBottom: 16 }}>📊</div>
-                    <h3 style={{ fontSize: 16, fontWeight: 700, marginBottom: 8 }}>No purchase history found</h3>
+                    <h3 style={{ fontSize: 16, fontWeight: 700, marginBottom: 8 }}>{failed?'History unavailable':'No eligible items from the previous month'}</h3>
                     <p style={{ color: 'var(--text-muted)', fontSize: 14, marginBottom: 20 }}>
-                        We need purchase data to auto-generate your budget. Try creating one manually instead.
+                        {failed?<button onClick={loadSuggestions}>Retry</button>:'Quick uses previous-month purchases still listed by this shop. You can plan manually.'}
                     </p>
                     <button className="btn btn-primary" onClick={() => { setMode('manual'); setView('browse'); }}>
                         Create Manually
@@ -367,7 +447,7 @@ export default function BudgetCreation() {
                                             <div>
                                                 <div style={{ fontWeight: 700, fontSize: 14 }}>{item.name}</div>
                                                 <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
-                                                    {formatPrice(item.price)} / unit
+                                                    {formatPrice(item.price)} / {item.unit || 'unit'}
                                                     {item.lastMonthQty ? ` · Last: ${item.lastMonthQty}` : ''}
                                                 </div>
                                             </div>
@@ -518,19 +598,15 @@ export default function BudgetCreation() {
                                         <div className="name" style={{ marginBottom: 2 }}>{p.name}</div>
                                         <div className="price" style={{ fontSize: 14 }}>{formatPrice(p.price)}</div>
                                     </div>
-                                    <button className="add-btn" onClick={() => addItem(p)}
-                                        style={{
-                                            background: inBudget ? 'var(--accent)' : 'var(--primary)',
-                                            display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6,
-                                        }}
-                                    >
-                                        {inBudget ? (
-                                            <>
-                                                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12" /></svg>
-                                                Added ({inBudget.quantity})
-                                            </>
-                                        ) : '+ Add'}
-                                    </button>
+                                    <small>{p.unit}</small>
+                                    {inBudget ? <>
+                                        <div style={{display:'flex',gap:4,justifyContent:'center'}}>
+                                            <button aria-label="Decrease" onClick={()=>updateQuantity(p.id,inBudget.quantity-1)}>−</button>
+                                            <input type="number" min="0" step="any" style={{width:58}} aria-label={p.name+' planned quantity'} value={inBudget.quantity} onChange={e=>updateQuantity(p.id,e.currentTarget.valueAsNumber)}/>
+                                            <button aria-label="Increase" onClick={()=>updateQuantity(p.id,inBudget.quantity+1)}>+</button>
+                                        </div>
+                                        <strong>{formatPrice(inBudget.total)}</strong> <button onClick={()=>removeItem(p.id)}>Remove</button>
+                                    </> : <button className="add-btn" onClick={()=>addItem(p)}>+ Add</button>}
                                 </div>
                             );
                         })}
@@ -559,7 +635,7 @@ export default function BudgetCreation() {
                 </label>
                 <div style={{ display: 'flex', gap: 8 }}>
                     {(['Flexible', 'Fixed'] as const).map(type => (
-                        <button key={type} onClick={() => setBudgetType(type)}
+                        <button key={type} onClick={() => { change();setRevisionAmount(null);setBudgetType(type) }}
                             style={{
                                 flex: 1, padding: '10px', borderRadius: 'var(--radius-md)', fontSize: 13, fontWeight: 600,
                                 background: budgetType === type ? 'var(--primary)' : 'transparent',
@@ -598,7 +674,7 @@ export default function BudgetCreation() {
                             </div>
                             <div style={{ flex: 1 }}>
                                 <div style={{ fontWeight: 700, fontSize: 14 }}>{item.name}</div>
-                                <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>{formatPrice(item.price)} / unit</div>
+                                <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>{formatPrice(item.price)} / {item.unit || 'unit'}</div>
                             </div>
                             <div style={{ fontWeight: 800, color: 'var(--primary)', fontSize: 14 }}>{formatPrice(item.total)}</div>
                         </div>
@@ -650,7 +726,7 @@ export default function BudgetCreation() {
                     <button title="Go back" onClick={() => {
                         if (view === 'browse' && (mode === 'quick' || mode === 'clone')) { setView('setup'); return; }
                         if (view === 'browse' && mode === 'manual' && selectedItems.length > 0) { setView('review'); return; }
-                        navigate(-1);
+                        if (!saving) navigate(-1);
                     }} style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer' }}>
                         <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m15 18-6-6 6-6" /></svg>
                     </button>
@@ -665,6 +741,15 @@ export default function BudgetCreation() {
                 </div>
             </div>
 
+            <small>Fixed keeps the saved target until you revise it. Flexible uses the new plan total each time you save. Neither mode reserves stock or blocks checkout.</small>
+            {saved && !switching && budgetType==='Fixed' && <div>
+                <button onClick={()=>setRevisionAmount(revising ? null : String(prior))}>{revising?'Keep target':'Revise target'}</button>
+                {revising && <label> Current PKR {prior.toFixed(2)} · New target <input inputMode="decimal" value={revisionAmount || ''} onChange={e=>setRevisionAmount(e.target.value)} /></label>}
+            </div>}
+            {stale && <div role="alert">Saved plan changed. Review this draft before discarding it.</div>}
+            <div aria-live="polite">Target PKR {target.toFixed(2)} · Plan {difference(totalBudget,target)} · Actual {difference(recorded,target)}</div>
+            {readState==='failed' && <div role="alert">Could not check your saved plan. Your edits are still here. <button onClick={loadExistingBudget}>Retry</button></div>}
+            {dirty && <div role="status">{persisted?'Unsaved draft on this device':'Unsaved changes · keep this page open'} <button disabled={saving} onClick={()=>{if(confirm('Discard your draft?') && clearPlan()) navigate('/'+shopSlug+'/budget',{replace:true})}}>Discard draft</button></div>}
             {/* Mode Selector (only on setup/browse views, not edit) */}
             {!isEditing && view !== 'review' && renderModeSelector()}
 
@@ -731,10 +816,11 @@ export default function BudgetCreation() {
                                 Review ({selectedItems.length})
                             </button>
                         ) : (
-                            <button className="btn btn-primary" disabled={selectedItems.length === 0 || saving}
-                                onClick={handleSave} style={{ padding: '12px 28px', minWidth: 130 }}
+                            <button className="btn btn-primary" disabled={selectedItems.length === 0 || saving || readState!=='ready'}
+                                title={over?difference(totalBudget,target):undefined} onClick={handleSave} style={{ padding: '12px 28px', minWidth: 130 }}
                             >
-                                {saving ? 'Saving...' : isEditing ? 'Update Budget' : 'Save Budget'}
+                                {over && <small style={{display:'block'}}>{difference(totalBudget,target)}</small>}
+                                {saving ? 'Saving...' : over ? 'Save anyway' : isEditing ? 'Update Budget' : 'Save Budget'}
                             </button>
                         )}
                     </div>

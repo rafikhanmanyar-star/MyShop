@@ -1,11 +1,13 @@
+import {bridge,session} from './lib/hybrid';
+
 function getApiBaseUrl(): string {
   const env = import.meta.env.VITE_API_URL as string | undefined;
   if (typeof window !== 'undefined') {
-    const { protocol, hostname } = window.location;
+    const { protocol } = window.location;
     const isDevServer = import.meta.env.DEV && protocol !== 'file:';
     if (isDevServer) return '/api';
     if (env) return env.endsWith('/api') ? env : `${env.replace(/\/?$/, '')}/api`;
-    return `${protocol}//${hostname}${hostname === 'localhost' ? ':3001' : ''}/api`;
+    return `${window.location.origin}/api`;
   }
   return env ? (env.endsWith('/api') ? env : `${env.replace(/\/?$/, '')}/api`) : 'http://localhost:3001/api';
 }
@@ -13,20 +15,24 @@ function getApiBaseUrl(): string {
 const API_BASE = `${getApiBaseUrl()}/rider`;
 
 export function getRiderStreamUrl(): string {
-  const token = typeof localStorage !== 'undefined' ? localStorage.getItem('rider_token') : null;
+  const token = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('rider_token') : null;
   const qs = new URLSearchParams();
   if (token) qs.set('access_token', token);
   return `${API_BASE}/stream?${qs.toString()}`;
 }
 
 function authHeaders(): HeadersInit {
-  const t = localStorage.getItem('rider_token');
+  const t = sessionStorage.getItem('rider_token');
   const h: Record<string, string> = { 'Content-Type': 'application/json' };
   if (t) h['Authorization'] = `Bearer ${t}`;
   return h;
 }
 
 async function request(path: string, opts: RequestInit = {}) {
+  const s=session();
+  if(path!=='/auth/login'&&!s)throw Error('Sign in again to verify your shop');
+  if(s?.fulfillment==='hybrid'&&/^\/(orders|cash-summary|summary|analytics|chat|route|position)\b/.test(path))
+    return bridge(getApiBaseUrl(),s,path,opts);
   const res = await fetch(`${API_BASE}${path}`, {
     ...opts,
     headers: { ...authHeaders(), ...(opts.headers as Record<string, string>) },
@@ -65,6 +71,7 @@ export type RiderOrderRow = {
   payment_method?: string | null;
   delivery_notes?: string | null;
   item_count?: number;
+  unit_count?: number;
   cod_expected?: number | null;
   cod_collected?: number | null;
   arrived_at?: string | null;
@@ -94,6 +101,9 @@ export type RiderCashSummary = {
     status: string;
     expected: number;
     collected: number | null;
+    handed?: number;
+    outstanding?: number;
+    difference?: number|null;
   }>;
 };
 
@@ -104,6 +114,7 @@ export type DeliveryProofPayload = {
 };
 
 export type FailedDeliveryPayload = {
+  codCollected?:number;
   reason: string;
   notes?: string;
   proofData?: string;
@@ -115,6 +126,7 @@ export const riderApi = {
   getMe: () => request('/me') as Promise<RiderProfile>,
   getSummary: () => request('/summary') as Promise<RiderSummary>,
   getCashSummary: () => request('/cash-summary') as Promise<RiderCashSummary>,
+  liveFix:(body:{lat:number;lng:number;at:number})=>request('/position',{method:'POST',body:JSON.stringify(body)}),
   postLocation: (body: { latitude: number; longitude: number }) =>
     request('/location', { method: 'POST', body: JSON.stringify(body) }),
   postStatus: (body: { status: 'AVAILABLE' | 'OFFLINE' }) =>

@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { useMatch } from 'react-router-dom';
 import {
     isInstalledPWA,
     isAppleTouchDevice,
@@ -12,6 +13,7 @@ interface BeforeInstallPromptEvent extends Event {
 }
 
 const PWAInstallPrompt: React.FC = () => {
+    const checkout = useMatch('/:shopSlug/checkout');
     const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
     const [showPrompt, setShowPrompt] = useState(false);
     const [isIOS, setIsIOS] = useState(false);
@@ -226,9 +228,12 @@ const PWAInstallPrompt: React.FC = () => {
         );
     }
 
+    // Keep the install event available after checkout, even if the delay elapsed here.
+    if (checkout) return null;
+
     // Android / Chrome install prompt
     return (
-        <div style={{
+        <div className="pwa-install-banner" style={{
             position: 'fixed', bottom: 'calc(72px + env(safe-area-inset-bottom))',
             left: 12, right: 12, background: 'white',
             borderRadius: 16, padding: '14px 16px',

@@ -228,7 +228,9 @@ export default function ProductDetail() {
     }, [product]);
 
     const isPreOrder = Boolean(product?.is_pre_order);
-    const canPurchase = isPreOrder || stock > 0;
+    const step=Number(product?.hybridQuote?.increment)||1;
+    useEffect(()=>{setQty(step)},[product?.id,step]);
+    const canPurchase = isPreOrder || stock >= step || (!product?.hybridQuote&&stock>0);
     const maxQty = isPreOrder ? 99 : stock;
 
     const inCart = state.cart.find((i) => i.productId === id);
@@ -243,7 +245,8 @@ export default function ProductDetail() {
         (p: ProductListProduct, qtyDelta = 1) => {
             const s = Number(p.stock ?? p.available_stock ?? 0);
             const existing = state.cart.find((i) => i.productId === p.id);
-            const nextQty = (existing?.quantity ?? 0) + qtyDelta;
+            const step=Number(p.hybridQuote?.increment)||1;
+            const nextQty = p.hybridQuote?Number(((existing?.quantity??0)+qtyDelta*step).toFixed(2)):(existing?.quantity??0)+qtyDelta;
             if (!p.is_pre_order && s > 0 && nextQty > s) {
                 showToast(`Only ${s} available`);
                 return;
@@ -264,10 +267,11 @@ export default function ProductDetail() {
                         type: 'ADD_TO_CART',
                         item: {
                             productId: p.id,
+                            hybridQuote: p.hybridQuote,
                             name: p.name,
                             sku: p.sku || '',
                             price: p.price,
-                            quantity: 1,
+                            quantity: step,
                             image_url: getProductImagePath(p),
                             available_stock: s,
                             tax_rate: parseFloat(String(p.tax_rate)) || 0,
@@ -298,6 +302,7 @@ export default function ProductDetail() {
             type: 'ADD_TO_CART',
             item: {
                 productId: product.id,
+                hybridQuote: product.hybridQuote,
                 name: product.name,
                 sku: product.sku,
                 price: product.price,
@@ -508,7 +513,7 @@ export default function ProductDetail() {
                             <span className="pdp-stock__dot" aria-hidden />
                             {stockStatusLabel}
                             {canPurchase && stock > 0 ? (
-                                <span className="pdp-stock__qty"> · {Math.floor(stock)} available</span>
+                                <span className="pdp-stock__qty"> · {product.hybridQuote?stock:Math.floor(stock)} available</span>
                             ) : null}
                         </div>
                     </div>
@@ -603,11 +608,11 @@ export default function ProductDetail() {
             {canPurchase ? (
                 <div className="pdp-sticky-bar" role="region" aria-label="Add to cart">
                     <div className="pdp-sticky-bar__qty">
-                        <button type="button" aria-label="Decrease quantity" onClick={() => setQty(Math.max(1, qty - 1))}>
+                        <button type="button" aria-label="Decrease quantity" onClick={() => setQty(Math.max(step, Number((qty-step).toFixed(2))))}>
                             −
                         </button>
                         <span>{qty}</span>
-                        <button type="button" aria-label="Increase quantity" onClick={() => setQty(Math.min(maxQty, qty + 1))}>
+                        <button type="button" aria-label="Increase quantity" onClick={() => setQty(product.hybridQuote ? (Number((qty+step).toFixed(2))<=maxQty?Number((qty+step).toFixed(2)):qty) : Math.min(maxQty, qty + 1))}>
                             +
                         </button>
                     </div>

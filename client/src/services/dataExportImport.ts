@@ -6,8 +6,8 @@ import * as XLSX from 'xlsx';
 
 export type DataType = 'skus' | 'inventory' | 'bills' | 'payments';
 
-const SKU_HEADERS = ['Name', 'SKU', 'Barcode', 'Category', 'Unit', 'Cost Price', 'Retail Price', 'Tax Rate (%)', 'Reorder Point'];
-const SKU_SAMPLE = ['Sample Product', 'SKU-001', '', 'General', 'pcs', 10, 25, 0, 10];
+const SKU_HEADERS = ['Name', 'SKU', 'Barcode', 'Category', 'Subcategory', 'Unit', 'Cost Price', 'Retail Price', 'Tax Rate (%)', 'Reorder Point'];
+const SKU_SAMPLE = ['Sample Product', 'SKU-001', '', 'Grocery', 'Tea & coffee', 'pcs', 10, 25, 0, 10];
 
 const INVENTORY_HEADERS = ['SKU', 'Warehouse Code', 'Quantity'];
 const INVENTORY_SAMPLE = ['SKU-001', 'MAIN', 100];

@@ -51,6 +51,7 @@ export interface InventoryItem {
     sellableOnHand?: number;
     /** Earliest future expiry across batches (YYYY-MM-DD), when tracked */
     nearestExpiry?: string | null;
+    warehouseExpiry?: Record<string,string|null>;
     /** When true, hidden from mobile catalog and POS; still in inventory for management. */
     salesDeactivated?: boolean;
 }
@@ -64,6 +65,8 @@ export type MovementType =
     | 'Damage'
     | 'Shrinkage'
     | 'MobileSale'
+    | 'Hybrid pickup'
+    | 'Hybrid return'
     | 'Reserve'
     | 'ReleaseReserve';
 
@@ -75,9 +78,12 @@ export interface StockMovement {
     sku?: string;
     type: MovementType;
     quantity: number; // Positive for increase, negative for decrease
+    /** Physical balance in the register response. Null means no matching inventory row. */
+    warehouseOnHand?: number | null;
     beforeQty: number;
     afterQty: number;
     warehouseId: string;
+    businessRef?:string;
     referenceId: string; // Sale ID, Transfer ID, etc.
     timestamp: string;
     userId: string;

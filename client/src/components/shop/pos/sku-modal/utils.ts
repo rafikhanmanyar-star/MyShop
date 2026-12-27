@@ -188,41 +188,33 @@ export function stockHealth(
     return 'healthy';
 }
 
-const DRAFT_KEY = 'myshop-sku-draft';
-
-export function loadSkuDraft(): Partial<SkuFormValues> | null {
-    try {
-        const raw = localStorage.getItem(DRAFT_KEY);
-        if (!raw) return null;
-        return JSON.parse(raw) as Partial<SkuFormValues>;
-    } catch {
-        return null;
-    }
+export function skuDraftKey(shop?:string, user?:string, sku?:string) {
+    return shop && user ? 'myshop-sku-draft:v2:'+JSON.stringify([shop,user,sku || null]) : null
 }
-
-export function saveSkuDraft(values: SkuFormValues): void {
+export function loadSkuDraft(key:string|null): Partial<SkuFormValues> | null {
     try {
-        localStorage.setItem(DRAFT_KEY, JSON.stringify({ ...values, savedAt: Date.now() }));
-    } catch {
-        /* ignore quota */
-    }
+        if(!key) return null
+        const raw=localStorage.getItem(key)
+        if(!raw)return null
+        const parsed=JSON.parse(raw)
+        return parsed && typeof parsed.sku==='string' && typeof parsed.name==='string' ? parsed : null
+    } catch {return null}
 }
-
-export function clearSkuDraft(): void {
+export function saveSkuDraft(key:string|null,values:SkuFormValues):boolean {
     try {
-        localStorage.removeItem(DRAFT_KEY);
-    } catch {
-        /* ignore */
-    }
+        if(!key)return false
+        // Never store image content, signed URLs, arbitrary form metadata or credentials.
+        const {sku,barcode,name,description,mobileDescription,category,subcategoryId,retailPrice,
+            costPrice,wholesalePrice,taxRate,retailPriceMode,retailMarkupPercent,reorderPoint,unit,
+            salesDeactivated,trackInventory,brand,brandId,weight,weightUnit,size,color,material,originCountry,
+            tags,collection}=values
+        const raw=JSON.stringify({sku,barcode,name,description,mobileDescription,category,subcategoryId,retailPrice,
+            costPrice,wholesalePrice,taxRate,retailPriceMode,retailMarkupPercent,reorderPoint,unit,
+            salesDeactivated,trackInventory,brand,brandId,weight,weightUnit,size,color,material,originCountry,tags,collection})
+        localStorage.setItem(key,raw)
+        return localStorage.getItem(key)===raw
+    }catch{return false}
 }
-
-export function getLastDraftSaveTime(): Date | null {
-    try {
-        const raw = localStorage.getItem(DRAFT_KEY);
-        if (!raw) return null;
-        const parsed = JSON.parse(raw) as { savedAt?: number };
-        return parsed.savedAt ? new Date(parsed.savedAt) : null;
-    } catch {
-        return null;
-    }
+export function clearSkuDraft(key:string|null):boolean {
+    try {if(key)localStorage.removeItem(key);return true}catch{return false}
 }

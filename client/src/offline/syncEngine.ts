@@ -2,6 +2,9 @@
  * Pull bootstrap/delta from server into IndexedDB; push unified sync_queue (sales).
  */
 
+import { saleQueueAllowed, syncMirrorAllowed } from './browserQueue';
+import { canReachServer } from '../config/connectivity';
+import { notifySyncIssuesChanged } from './syncIssues';
 import { shopApi } from '../services/shopApi';
 import { apiClient } from '../services/apiClient';
 import {
@@ -21,6 +24,7 @@ import { fetchAndCacheImage } from '../services/imageCache';
 import { getFullImageUrl } from '../config/apiUrl';
 import { isPosDesktopClient } from '../utils/isPosDesktopClient';
 import { perfMark, perfMeasure, debugTrace } from '../utils/perfTrace';
+import { withOutboxLock } from './outboxLock';
 
 export type CatalogSyncMode = 'bootstrap' | 'delta' | 'skipped';
 
@@ -40,7 +44,7 @@ export function consumeLastCatalogSyncResult(): CatalogSyncResult | null {
 }
 
 export function isBrowserOnline(): boolean {
-  return typeof navigator !== 'undefined' && navigator.onLine;
+  return canReachServer();
 }
 
 async function getAuthTenantHeadersOk(): Promise<boolean> {
@@ -147,7 +151,17 @@ function jobDependsMet(job: { dependsOnLocalId?: string }, completed: Set<string
   return completed.has(job.dependsOnLocalId);
 }
 
-export async function processUnifiedOutbox(): Promise<{
+/**
+ * One run at a time across tabs (CB-2). A sale left SYNCING by a closed page is sent again: the server answers a
+ * repeated sale number with the existing sale (duplicate: true), so it is recorded once.
+ */
+export function processUnifiedOutbox(): Promise<{ processed: number; succeeded: number; failed: number }> {
+  // Simple / Network (Option A): queued sales are never replayed automatically; older ones are recovered by the owner.
+  if (!saleQueueAllowed()) return Promise.resolve({ processed: 0, succeeded: 0, failed: 0 });
+  return withOutboxLock('sales', processUnifiedOutboxLocked);
+}
+
+async function processUnifiedOutboxLocked(): Promise<{
   processed: number;
   succeeded: number;
   failed: number;
@@ -157,6 +171,9 @@ export async function processUnifiedOutbox(): Promise<{
   let succeeded = 0;
   let failed = 0;
   const completed = new Set<string>();
+  // Each job is sent at most once per run: a refusal is not re-sent in the same run (a closed-shift sale was sent 64
+  // times in a row). It is tried again on the next run, or not at all once the server holds or declines it.
+  const attempted = new Set<string>();
 
   for (let safety = 0; safety < 64; safety++) {
     if (!isBrowserOnline()) break;
@@ -167,8 +184,12 @@ export async function processUnifiedOutbox(): Promise<{
     for (const job of wave) {
       if (!isBrowserOnline()) break;
       if (!jobDependsMet(job, completed)) continue;
+      if (attempted.has(job.localId)) continue;
+      attempted.add(job.localId);
 
       await updateSyncJob(job.localId, { syncStatus: 'SYNCING' });
+      // The account may have changed while IndexedDB was committing the claim.
+      if (!job.tenantId || job.tenantId !== apiClient.getTenantId()) return { processed: initial.length, succeeded, failed };
       try {
         if (job.entityType === 'sale') {
           const body = JSON.parse(job.payloadJson) as Record<string, unknown>;
@@ -197,11 +218,17 @@ export async function processUnifiedOutbox(): Promise<{
         progressed = true;
       } catch (err: any) {
         const message = err?.error ?? err?.message ?? 'Sync failed';
+        // The server keeps a queued sale no drawer can take (its shift closed) for the owner: HELD, re-checked each run;
+        // the owner declined it: DECLINED, never sent again. Both stay listed under "Changes not saved".
+        const code = String(err?.code ?? err?.data?.code ?? '');
+        const status = ['DRAWER_CLOSED','DRAWER_MISMATCH','DRAWER_NOT_FOUND'].includes(code) ? 'BLOCKED'
+          : code === 'SALE_HELD_FOR_REVIEW' ? 'HELD' : code === 'SALE_DECLINED' ? 'DECLINED' : 'FAILED';
         await updateSyncJob(job.localId, {
-          syncStatus: 'FAILED',
+          syncStatus: status,
           lastError: String(message),
           retryCount: job.retryCount + 1,
         });
+        if (status !== 'FAILED') notifySyncIssuesChanged();
         failed++;
         progressed = true;
       }
@@ -218,6 +245,7 @@ export async function processUnifiedOutbox(): Promise<{
  * then pull catalog delta (can be slow; callers may run this in the background).
  */
 export async function runFullOfflineSyncRound(): Promise<void> {
+  if (!syncMirrorAllowed()) return;
   if (!isBrowserOnline()) return;
   await processUnifiedOutbox().catch(() => {});
   await runPullRestoreOrDelta().catch(() => ({ mode: 'skipped' as const, skuDeltaCount: 0, skuRows: [] }));
@@ -257,6 +285,7 @@ let backgroundSyncInFlight: Promise<void> | null = null;
  * Concurrent callers await the same run so intervals and focus handlers do not double-sync.
  */
 export async function runBackgroundSync(): Promise<void> {
+  if (!syncMirrorAllowed()) return; // offline editions read from the API; no browser mirror, no replay
   if (!isBrowserOnline()) return;
   if (backgroundSyncInFlight) return backgroundSyncInFlight;
 

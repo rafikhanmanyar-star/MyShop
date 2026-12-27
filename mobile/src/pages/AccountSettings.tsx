@@ -1,3 +1,5 @@
+import UnsavedGuard from '../components/UnsavedGuard';
+import {getMobileSession} from '../services/mobileSession';
 import { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
@@ -17,6 +19,12 @@ interface Profile {
 }
 
 export default function AccountSettings() {
+    const {shopSlug}=useParams();
+    const {state}=useApp();
+    return <AccountForm key={JSON.stringify([shopSlug,state.customerId])}/>;
+}
+
+function AccountForm() {
     const { shopSlug } = useParams();
     const navigate = useNavigate();
     const { state, dispatch, showToast, refreshLoyalty } = useApp();
@@ -29,19 +37,27 @@ export default function AccountSettings() {
     const [addressLine2, setAddressLine2] = useState('');
     const [city, setCity] = useState('');
     const [postalCode, setPostalCode] = useState('');
+    const [visible,setVisible] = useState(false);
     const [oldPassword, setOldPassword] = useState('');
     const [newPassword, setNewPassword] = useState('');
     const [confirmNewPassword, setConfirmNewPassword] = useState('');
     const [pwSaving, setPwSaving] = useState(false);
+    const [original,setOriginal]=useState<string|null>(null);
+    const current=JSON.stringify([name,email,addressLine1,addressLine2,city,postalCode]);
+    const sameBuyer=()=>!!shopSlug&&!!state.customerId&&getMobileSession(shopSlug)?.customerId===state.customerId;
+    const dirty=(original!==null&&current!==original)||!!(oldPassword||newPassword||confirmNewPassword);
 
     useEffect(() => {
         if (!state.isLoggedIn || !state.customerId) {
             navigate(`/${shopSlug}/login?redirect=account`, { replace: true });
             return;
         }
+        let active=true;
         void refreshLoyalty();
         customerApi.getProfile()
             .then((profile: Profile) => {
+                if(!active||!sameBuyer())return;
+                setOriginal(JSON.stringify([profile.name,profile.email,profile.address_line1,profile.address_line2,profile.city,profile.postal_code].map(v=>v??'')));
                 setName(profile.name ?? '');
                 setEmail(profile.email ?? '');
                 setAddressLine1(profile.address_line1 ?? '');
@@ -49,13 +65,15 @@ export default function AccountSettings() {
                 setCity(profile.city ?? '');
                 setPostalCode(profile.postal_code ?? '');
             })
-            .catch(() => showToast('Could not load profile'))
-            .finally(() => setLoading(false));
-    }, [state.isLoggedIn, state.customerId, shopSlug, navigate, showToast, refreshLoyalty]);
+            .catch(() => {if(active)showToast('Could not load profile')})
+            .finally(() => {if(active)setLoading(false)});
+        return ()=>{active=false};
+    }, [state.isLoggedIn, state.customerId, shopSlug]);
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!state.customerId) return;
+        if(saving)return;
+        if(!sameBuyer()){showToast('Account changed. Reopen your profile.');return;}
         setSaving(true);
         try {
             const updated = await customerApi.updateProfile({
@@ -66,6 +84,8 @@ export default function AccountSettings() {
                 city: city.trim() || undefined,
                 postal_code: postalCode.trim() || undefined,
             });
+            if(!sameBuyer())return;
+            setOriginal(current);
             if (updated?.name !== undefined) {
                 dispatch({ type: 'UPDATE_CUSTOMER_PROFILE', name: updated.name || null });
             }
@@ -79,6 +99,8 @@ export default function AccountSettings() {
 
     const handleChangePassword = async (e: React.FormEvent) => {
         e.preventDefault();
+        if(pwSaving)return;
+        if(!sameBuyer()){showToast('Account changed. Reopen your profile.');return;}
         if (!oldPassword.trim()) {
             showToast('Please enter your current password.');
             return;
@@ -106,6 +128,7 @@ export default function AccountSettings() {
     };
 
     if (!state.isLoggedIn) return null;
+    if (!loading&&original===null)return <p role="alert">Profile unavailable. Reopen your account to retry.</p>;
     if (loading) {
         return (
             <div className="page slide-up">
@@ -179,6 +202,7 @@ export default function AccountSettings() {
                     )}
                 </div>
 
+                <UnsavedGuard busy={saving||pwSaving} dirty={dirty}/>
                 <form onSubmit={handleSubmit}>
                     <div className="input-group" style={{ textAlign: 'left' }}>
                         <label>Phone</label>
@@ -270,6 +294,7 @@ export default function AccountSettings() {
                 </form>
 
                 <form onSubmit={handleChangePassword} style={{ marginTop: 32, paddingTop: 24, borderTop: '1px solid var(--border-light)' }}>
+                    <button className="btn btn-outline btn-sm" type="button" aria-pressed={visible} onClick={()=>setVisible(!visible)}>{visible?'Hide':'Show'} passwords</button>
                     <h2 style={{ fontSize: 16, fontWeight: 700, marginBottom: 12 }}>Change password</h2>
                     <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 16 }}>
                         Use exactly 4 letters or digits (same as login).
@@ -278,7 +303,7 @@ export default function AccountSettings() {
                         <label>Current password</label>
                         <input
                             className="input"
-                            type="password"
+                            type={visible ? "text" : "password"}
                             autoComplete="current-password"
                             value={oldPassword}
                             onChange={(e) => setOldPassword(e.target.value)}
@@ -288,7 +313,7 @@ export default function AccountSettings() {
                         <label>New password</label>
                         <input
                             className="input"
-                            type="password"
+                            type={visible ? "text" : "password"}
                             autoComplete="new-password"
                             maxLength={4}
                             placeholder="4 characters"
@@ -300,7 +325,7 @@ export default function AccountSettings() {
                         <label>Confirm new password</label>
                         <input
                             className="input"
-                            type="password"
+                            type={visible ? "text" : "password"}
                             autoComplete="new-password"
                             maxLength={4}
                             value={confirmNewPassword}

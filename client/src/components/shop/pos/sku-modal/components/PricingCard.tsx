@@ -124,7 +124,7 @@ export function PricingCard({ watch, setValue }: Props) {
                         </div>
                     </div>
                     <div>
-                        <SkuLabel>Wholesale ({CURRENCY})</SkuLabel>
+                        <SkuLabel>Wholesale ({CURRENCY}) · reference only</SkuLabel>
                         <input
                             type="number"
                             min={0}

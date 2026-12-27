@@ -1,3 +1,6 @@
+import { RegisterOptions,useRowWindow,RegisterSearch,downloadCsv,printRegister } from '../../reports/RegisterControls'
+import { useAuth } from '../../../context/AuthContext'
+import { roleHasReportPermission } from '../../../lib/reportPermissions'
 
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { useAccounting } from '../../../context/AccountingContext';
@@ -6,6 +9,9 @@ import Modal from '../../ui/Modal';
 import Input from '../../ui/Input';
 import Select from '../../ui/Select';
 import Button from '../../ui/Button';
+import { useConfirm } from '../../ui/ConfirmDialog';
+import { useToast } from '../../ui/Toast';
+import { accountingApi } from '../../../services/shopApi';
 
 type AccountRow = {
     id: string;
@@ -14,34 +20,37 @@ type AccountRow = {
     type: string;
     description?: string;
     isControlAccount?: boolean;
+    structuralLocked?: boolean;
+    expenseEligible?: boolean;
+    level?: number | null;
     balance: number;
     isActive?: boolean;
 };
 
-const ITEMS_PER_PAGE = 10;
+const CHUNK = 50;
 
 const categoryColors: Record<string, { bg: string; text: string; border: string }> = {
-    Asset: { bg: 'bg-emerald-50 dark:bg-emerald-950/40', text: 'text-emerald-700 dark:text-emerald-400', border: 'border-emerald-200 dark:border-emerald-800' },
-    Liability: { bg: 'bg-rose-50 dark:bg-rose-950/40', text: 'text-rose-700 dark:text-rose-400', border: 'border-rose-200 dark:border-rose-800' },
-    Equity: { bg: 'bg-amber-50 dark:bg-amber-950/40', text: 'text-amber-700 dark:text-amber-400', border: 'border-amber-200 dark:border-amber-800' },
-    Income: { bg: 'bg-blue-50 dark:bg-blue-950/40', text: 'text-blue-700 dark:text-blue-400', border: 'border-blue-200 dark:border-blue-800' },
-    Expense: { bg: 'bg-purple-50 dark:bg-purple-950/40', text: 'text-purple-700 dark:text-purple-400', border: 'border-purple-200 dark:border-purple-800' },
+    Asset: { bg: 'bg-success-soft', text: 'text-success', border: 'border-success' },
+    Liability: { bg: 'bg-danger-soft', text: 'text-danger', border: 'border-danger' },
+    Equity: { bg: 'bg-warning-soft', text: 'text-warning', border: 'border-warning' },
+    Income: { bg: 'bg-brand-soft', text: 'text-brand', border: 'border-brand' },
+    Expense: { bg: 'bg-info-soft', text: 'text-info', border: 'border-info' },
 };
 
 const chipColors: Record<string, { active: string; dot: string }> = {
-    All: { active: 'bg-gray-900 dark:bg-white text-white dark:text-gray-900', dot: '' },
-    Asset: { active: 'bg-emerald-600 text-white', dot: 'bg-emerald-500' },
-    Liability: { active: 'bg-rose-600 text-white', dot: 'bg-rose-500' },
-    Equity: { active: 'bg-amber-600 text-white', dot: 'bg-amber-500' },
-    Income: { active: 'bg-blue-600 text-white', dot: 'bg-blue-500' },
-    Expense: { active: 'bg-purple-600 text-white', dot: 'bg-purple-500' },
+    All: { active: 'bg-brand text-brand-fg', dot: '' },
+    Asset: { active: 'bg-success text-white', dot: 'bg-success' },
+    Liability: { active: 'bg-danger text-white', dot: 'bg-danger' },
+    Equity: { active: 'bg-warning text-white', dot: 'bg-warning' },
+    Income: { active: 'bg-brand text-brand-fg', dot: 'bg-brand' },
+    Expense: { active: 'bg-info text-white', dot: 'bg-info' },
 };
 
 const summaryCardBorders: Record<string, string> = {
-    total: 'border-t-blue-500',
-    assets: 'border-t-emerald-500',
-    liabilities: 'border-t-rose-500',
-    net: 'border-t-indigo-500',
+    total: 'border-t-brand',
+    assets: 'border-t-success',
+    liabilities: 'border-t-danger',
+    net: 'border-t-brand',
 };
 
 function formatCompact(value: number): string {
@@ -51,10 +60,42 @@ function formatCompact(value: number): string {
     return `${CURRENCY} ${value.toLocaleString()}`;
 }
 
-const ChartOfAccounts: React.FC = () => {
-    const { accounts, createAccount, updateAccount, deleteAccount } = useAccounting();
+const ChartOfAccounts: React.FC<{onLedger?:(id:string)=>void}> = ({onLedger}) => {
+    const { accounts,journalEntries, createAccount, updateAccount, deleteAccount, refreshAccounts } = useAccounting();
+    // UAT25 MD-03: approve an expense head for expense entry, or withdraw it (owner or accountant, note required).
+    const [approval, setApproval] = useState<{ acc: AccountRow; approve: boolean } | null>(null);
+    const [approvalNote, setApprovalNote] = useState('');
+    const [approvalError, setApprovalError] = useState('');
+    const [approving, setApproving] = useState(false);
+    const canApproveHead = (acc: AccountRow) => acc.type === 'Expense' && acc.isActive !== false && (acc.level == null || acc.level === 4) && !String(acc.code).startsWith('5');
+    const submitApproval = async () => {
+        if (!approval || approving) return;
+        if (approvalNote.trim().length < 5) { setApprovalError('Add a note of at least 5 characters.'); return; }
+        setApproving(true);
+        setApprovalError('');
+        try {
+            await accountingApi.setExpenseApproval(approval.acc.id, approval.approve, approvalNote.trim());
+            toast.success(approval.approve ? `${approval.acc.name} can now be used for expenses.` : `${approval.acc.name} is no longer offered for expenses.`);
+            setApproval(null);
+            setApprovalNote('');
+            await refreshAccounts();
+        } catch (e: any) {
+            setApprovalError(e?.error || e?.message || 'Not changed.');
+        } finally {
+            setApproving(false);
+        }
+    };
+    const confirm = useConfirm();
+    const toast = useToast();
     const [filter, setFilter] = useState<string>('All');
-    const [currentPage, setCurrentPage] = useState(1);
+    const [balances,setBalances]=useState('all');
+    const [query, setQuery] = useState('');
+    const [sort, setSort] = useState<{key:'code'|'name'|'type'|'balance';dir:number}>();
+    const header = (key:NonNullable<typeof sort>['key'], label:string) => (
+        <button type="button" onClick={()=>setSort({key,dir:sort?.key===key?-sort.dir:1})}>
+            {label}{sort?.key===key?(sort.dir===1?' ↑':' ↓'):''}
+        </button>
+    );
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
     const [expandedId, setExpandedId] = useState<string | null>(null);
     const [openMenuId, setOpenMenuId] = useState<string | null>(null);
@@ -109,19 +150,22 @@ const ChartOfAccounts: React.FC = () => {
     }, [accounts]);
 
     const filteredAccounts = useMemo(() => {
-        return filter === 'All' ? accounts : accounts.filter(a => a.type === filter);
-    }, [accounts, filter]);
-
-    const totalPages = Math.max(1, Math.ceil(filteredAccounts.length / ITEMS_PER_PAGE));
-    const paginatedAccounts = useMemo(() => {
-        const start = (currentPage - 1) * ITEMS_PER_PAGE;
-        return filteredAccounts.slice(start, start + ITEMS_PER_PAGE);
-    }, [filteredAccounts, currentPage]);
-
+        const q=query.trim().toLowerCase();
+        const rows=accounts.filter(a=>(balances==='all'||(balances==='zero'?a.balance===0:a.balance!==0))&&(filter==='All'||a.type===filter) &&
+            (!q || [a.code,a.name,a.description,a.type].some(v=>v?.toLowerCase().includes(q))));
+        if(sort) rows.sort((a,b)=>sort.dir*(sort.key==='balance'?a.balance-b.balance:
+            String(a[sort.key]).localeCompare(String(b[sort.key]),undefined,{numeric:true})));
+        return rows;
+    }, [accounts,filter,query,sort,balances]);
+    const {user}=useAuth()
+    const accountRows=()=>[['Code','Name','Type','Balance (PKR)'],...filteredAccounts.map(a=>[a.code,a.name,a.type,String(a.balance)])]
+    const view=useRowWindow(filteredAccounts.length,JSON.stringify([filter,query,sort,balances]),CHUNK)
+    const visibleAccounts = filteredAccounts.slice(view.start,view.end);
     useEffect(() => {
-        setCurrentPage(1);
+        setExpandedId(null);
+        setOpenMenuId(null);
         setSelectedIds(new Set());
-    }, [filter]);
+    }, [filter,query,sort,balances]);
 
     const clientSideDuplicateCheck = (excludeId?: string): string | null => {
         const trimmedName = newAccount.name.trim().toLowerCase();
@@ -185,14 +229,15 @@ const ChartOfAccounts: React.FC = () => {
         }
     };
 
+    const locked = (a:any)=> a?.structuralLocked !== false;
     const handleUpdate = async () => {
         if (!editingAccount) return;
         setFormError('');
-        const localErr = clientSideDuplicateCheck(editingAccount.id);
+        const localErr = !locked(editingAccount) && clientSideDuplicateCheck(editingAccount.id);
         if (localErr) { setFormError(localErr); return; }
         setSaving(true);
         try {
-            const ret = await updateAccount(editingAccount.id, {
+            const ret = await updateAccount(editingAccount.id,locked(editingAccount)?{description:newAccount.description}: {
                 name: newAccount.name.trim(),
                 code: newAccount.code.trim(),
                 type: newAccount.type,
@@ -210,7 +255,7 @@ const ChartOfAccounts: React.FC = () => {
 
     const handleDelete = async () => {
         if (!editingAccount) return;
-        if (!window.confirm(`Delete account "${editingAccount.name}"? This cannot be undone.`)) return;
+        if (!(await confirm({ title: `Delete account "${editingAccount.name}"?`, body: 'This cannot be undone.', confirmLabel: 'Delete', tone: 'danger' }))) return;
         setFormError('');
         setDeleting(true);
         try {
@@ -227,7 +272,7 @@ const ChartOfAccounts: React.FC = () => {
     const handleBulkDelete = async () => {
         if (selectedIds.size === 0) return;
         const names = accounts.filter(a => selectedIds.has(a.id)).map(a => a.name).join(', ');
-        if (!window.confirm(`Delete ${selectedIds.size} account(s): ${names}? This cannot be undone.`)) return;
+        if (!(await confirm({ title: `Delete ${selectedIds.size} account(s)?`, body: `${names}. This cannot be undone.`, confirmLabel: 'Delete', tone: 'danger' }))) return;
         for (const id of selectedIds) {
             try { await deleteAccount(id); } catch { /* continue */ }
         }
@@ -243,33 +288,20 @@ const ChartOfAccounts: React.FC = () => {
     };
 
     const toggleSelectAll = () => {
-        if (selectedIds.size === paginatedAccounts.length) {
+        if (visibleAccounts.filter(a=>!locked(a)).every(a=>selectedIds.has(a.id))) {
             setSelectedIds(new Set());
         } else {
-            setSelectedIds(new Set(paginatedAccounts.map(a => a.id)));
+            setSelectedIds(new Set(visibleAccounts.filter(a=>!locked(a)).map(a => a.id)));
         }
-    };
-
-    const pageStart = (currentPage - 1) * ITEMS_PER_PAGE + 1;
-    const pageEnd = Math.min(currentPage * ITEMS_PER_PAGE, filteredAccounts.length);
-
-    const getPageNumbers = () => {
-        const pages: (number | string)[] = [];
-        for (let i = 1; i <= totalPages; i++) {
-            if (i === 1 || i === totalPages || Math.abs(i - currentPage) <= 1) {
-                pages.push(i);
-            } else if (pages[pages.length - 1] !== '...') {
-                pages.push('...');
-            }
-        }
-        return pages;
     };
 
     const handleDeleteDirect = async (acc: AccountRow) => {
-        if (!window.confirm(`Delete account "${acc.name}"? This cannot be undone.`)) return;
+        if (!(await confirm({ title: `Delete account "${acc.name}"?`, body: 'This cannot be undone.', confirmLabel: 'Delete', tone: 'danger' }))) return;
         try {
             await deleteAccount(acc.id);
-        } catch { /* swallow */ }
+        } catch (e: any) {
+            toast.error(e?.error || e?.message || 'Could not delete the account');
+        }
     };
 
     return (
@@ -289,7 +321,7 @@ const ChartOfAccounts: React.FC = () => {
                     </button>
                     <button
                         onClick={openCreateModal}
-                        className="flex items-center gap-2 px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-semibold transition-colors shadow-sm"
+                        className="flex items-center gap-2 px-5 py-2.5 bg-brand hover:bg-brand-hover text-white rounded-lg text-sm font-semibold transition-colors shadow-sm"
                     >
                         <span className="w-4 h-4">{ICONS.plus}</span>
                         New Account
@@ -299,34 +331,43 @@ const ChartOfAccounts: React.FC = () => {
 
             {/* Summary cards */}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-                <div className={`bg-card dark:bg-slate-900/50 border border-border rounded-xl p-4 border-t-4 ${summaryCardBorders.total}`}>
+                <div className={`bg-card border border-border rounded-xl p-4 border-t-4 ${summaryCardBorders.total}`}>
                     <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Total Accounts</p>
                     <p className="text-2xl font-bold text-foreground mt-1">{stats.totalAccounts}</p>
                 </div>
-                <div className={`bg-card dark:bg-slate-900/50 border border-border rounded-xl p-4 border-t-4 ${summaryCardBorders.assets}`}>
+                <div className={`bg-card border border-border rounded-xl p-4 border-t-4 ${summaryCardBorders.assets}`}>
                     <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Total Assets Value</p>
                     <div className="flex items-baseline gap-2 mt-1">
                         <p className="text-2xl font-bold text-foreground">{formatCompact(stats.totalAssets)}</p>
-                        <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400">Active</span>
+                        <span className="text-xs font-medium text-success">Active</span>
                     </div>
                 </div>
-                <div className={`bg-card dark:bg-slate-900/50 border border-border rounded-xl p-4 border-t-4 ${summaryCardBorders.liabilities}`}>
+                <div className={`bg-card border border-border rounded-xl p-4 border-t-4 ${summaryCardBorders.liabilities}`}>
                     <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Total Liabilities</p>
                     <div className="flex items-baseline gap-2 mt-1">
-                        <p className="text-2xl font-bold text-rose-600 dark:text-rose-400">{formatCompact(stats.totalLiabilities)}</p>
+                        <p className="text-2xl font-bold text-danger">{formatCompact(stats.totalLiabilities)}</p>
                     </div>
                 </div>
-                <div className={`bg-card dark:bg-slate-900/50 border border-border rounded-xl p-4 border-t-4 ${summaryCardBorders.net}`}>
+                <div className={`bg-card border border-border rounded-xl p-4 border-t-4 ${summaryCardBorders.net}`}>
                     <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Net Balance</p>
                     <div className="flex items-baseline gap-2 mt-1">
                         <p className="text-2xl font-bold text-foreground">{formatCompact(stats.netBalance)}</p>
-                        <span className="text-xs font-medium text-muted-foreground">Liquid</span>
+                        
                     </div>
                 </div>
             </div>
 
             {/* Category filter chips */}
             <div className="flex flex-wrap gap-2">
+                <RegisterOptions>
+                    <label>Balance filter <select className="input" value={balances} onChange={e=>setBalances(e.target.value)}>
+                        <option value="all">All balances</option><option value="nonzero">Non-zero balances</option><option value="zero">Zero balances</option>
+                    </select></label>
+                </RegisterOptions>
+                <RegisterSearch name="accounts" value={query} change={setQuery}/>
+                <button type="button" onClick={()=>{setFilter('All');setQuery('');setSort(undefined);setBalances('all')}}>Reset filters</button>
+                <button type="button" disabled={!filteredAccounts.length} onClick={()=>printRegister('Chart of accounts · '+filteredAccounts.length+' accounts',accountRows())}>Print accounts</button>
+                {roleHasReportPermission(user?.role,'reports.export')&&<button type="button" disabled={!filteredAccounts.length} onClick={()=>downloadCsv('accounts.csv',accountRows())}>Export accounts</button>}
                 {categories.map(cat => {
                     const isActive = filter === cat;
                     const count = categoryCounts[cat] || 0;
@@ -338,14 +379,14 @@ const ChartOfAccounts: React.FC = () => {
                             className={`flex items-center gap-2 px-4 py-2 rounded-full text-sm font-medium transition-all ${
                                 isActive
                                     ? chip.active
-                                    : 'bg-muted/60 dark:bg-slate-800 text-muted-foreground hover:bg-muted dark:hover:bg-slate-700'
+                                    : 'bg-muted/60 text-muted-foreground hover:bg-muted'
                             }`}
                         >
-                            {cat === 'All' ? cat : `${cat}s`}
+                            {cat === 'All' ? cat : cat === 'Liability' ? 'Liabilities' : cat === 'Equity' ? 'Equity' : `${cat}s`}
                             <span className={`text-xs font-bold px-1.5 py-0.5 rounded-full min-w-[20px] text-center ${
                                 isActive
                                     ? 'bg-white/25'
-                                    : 'bg-muted dark:bg-slate-700'
+                                    : 'bg-muted'
                             }`}>
                                 {count}
                             </span>
@@ -356,7 +397,7 @@ const ChartOfAccounts: React.FC = () => {
 
             {/* Bulk action bar */}
             {selectedIds.size > 0 && (
-                <div className="flex items-center justify-between bg-green-600 text-white rounded-xl px-5 py-3 text-sm font-medium animate-fade-in">
+                <div className="flex items-center justify-between bg-success text-white rounded-xl px-5 py-3 text-sm font-medium animate-fade-in">
                     <div className="flex items-center gap-4">
                         <span>{selectedIds.size} item{selectedIds.size > 1 ? 's' : ''} selected</span>
                         <button className="flex items-center gap-1.5 px-3 py-1.5 bg-white/20 hover:bg-white/30 rounded-lg transition-colors text-xs font-semibold">
@@ -381,49 +422,49 @@ const ChartOfAccounts: React.FC = () => {
             )}
 
             {/* Table */}
-            <div className="bg-card dark:bg-slate-900/40 border border-border dark:border-slate-700/80 rounded-xl overflow-hidden flex-1 flex flex-col shadow-sm">
-                <div className="overflow-x-auto flex-1">
+            <div className="bg-card border border-border rounded-xl overflow-hidden flex-1 min-h-[18rem] flex flex-col shadow-sm">
+                <div className="overflow-auto flex-1 max-h-[60vh]" {...view.scroll} aria-label="Account list">
                     <table className="w-full text-left">
-                        <thead className="bg-muted/60 dark:bg-slate-800/80">
+                        <thead className="sticky top-0 z-10 bg-muted">
                             <tr className="text-xs font-semibold uppercase text-muted-foreground tracking-wider">
                                 <th className="px-5 py-4 w-12">
                                     <input
                                         type="checkbox"
-                                        checked={paginatedAccounts.length > 0 && selectedIds.size === paginatedAccounts.length}
+                                        checked={visibleAccounts.length > 0 && visibleAccounts.every(a=>selectedIds.has(a.id))}
                                         onChange={toggleSelectAll}
-                                        title="Select all"
-                                        className="rounded border-gray-300 dark:border-slate-600 text-blue-600 focus:ring-blue-500 w-4 h-4"
+                                        title="Select displayed accounts"
+                                        className="rounded border-border-strong text-brand focus:ring-brand w-4 h-4"
                                     />
                                 </th>
-                                <th className="px-4 py-4">Account Code</th>
-                                <th className="px-4 py-4">Name & Description</th>
-                                <th className="px-4 py-4">Category</th>
-                                <th className="px-4 py-4 text-right">Balance ({CURRENCY})</th>
+                                <th className="px-4 py-4">{header('code','Account Code')}</th>
+                                <th className="px-4 py-4">{header('name','Name & Description')}</th>
+                                <th className="px-4 py-4">{header('type','Category')}</th>
+                                <th className="px-4 py-4 text-right">{header('balance',`Balance (${CURRENCY})`)}</th>
                                 <th className="px-4 py-4">Status</th>
                                 <th className="px-4 py-4 w-10"></th>
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-border">
-                            {paginatedAccounts.map(acc => {
+                            {visibleAccounts.map(acc => {
                                 const isSelected = selectedIds.has(acc.id);
                                 const isExpanded = expandedId === acc.id;
                                 const colors = categoryColors[acc.type] || categoryColors.Asset;
                                 return (
                                     <React.Fragment key={acc.id}>
-                                        <tr
+                                        <tr data-register-row
                                             className={`group transition-colors cursor-pointer ${
                                                 isSelected
-                                                    ? 'bg-blue-50/50 dark:bg-blue-950/20'
-                                                    : 'hover:bg-muted/40 dark:hover:bg-slate-800/40'
+                                                    ? 'bg-brand-soft'
+                                                    : 'hover:bg-muted/40'
                                             }`}
                                         >
                                             <td className="px-5 py-4">
                                                 <input
                                                     type="checkbox"
-                                                    checked={isSelected}
+                                                    disabled={locked(acc)} checked={isSelected}
                                                     onChange={() => toggleSelect(acc.id)}
                                                     title={`Select ${acc.name}`}
-                                                    className="rounded border-gray-300 dark:border-slate-600 text-blue-600 focus:ring-blue-500 w-4 h-4"
+                                                    className="rounded border-border-strong text-brand focus:ring-brand w-4 h-4"
                                                 />
                                             </td>
                                             <td className="px-4 py-4 whitespace-nowrap">
@@ -431,11 +472,14 @@ const ChartOfAccounts: React.FC = () => {
                                             </td>
                                             <td className="px-4 py-4">
                                                 <div className="font-semibold text-foreground text-sm">{acc.name}</div>
+                                                {acc.type === 'Expense' && acc.expenseEligible && (
+                                                    <div className="text-xs text-success mt-0.5" data-testid="expense-entry-approved">Approved for expense entry</div>
+                                                )}
                                                 {acc.description && (
                                                     <div className="text-xs text-muted-foreground mt-0.5">{acc.description}</div>
                                                 )}
                                                 {acc.isControlAccount && (
-                                                    <div className="text-xs text-indigo-500 dark:text-indigo-400 font-semibold mt-0.5">Control Account</div>
+                                                    <div className="text-xs text-brand font-semibold mt-0.5">Control Account</div>
                                                 )}
                                             </td>
                                             <td className="px-4 py-4">
@@ -450,8 +494,8 @@ const ChartOfAccounts: React.FC = () => {
                                             </td>
                                             <td className="px-4 py-4">
                                                 <div className="flex items-center gap-1.5">
-                                                    <div className="w-2 h-2 rounded-full bg-emerald-500"></div>
-                                                    <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">Active</span>
+                                                    <div className="w-2 h-2 rounded-full bg-success"></div>
+                                                    <span className="text-xs font-semibold text-success">Active</span>
                                                 </div>
                                             </td>
                                             <td className="px-4 py-4 text-right relative">
@@ -471,7 +515,7 @@ const ChartOfAccounts: React.FC = () => {
                                                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="5" r="1"></circle><circle cx="12" cy="12" r="1"></circle><circle cx="12" cy="19" r="1"></circle></svg>
                                                     </button>
                                                     {openMenuId === acc.id && (
-                                                        <div ref={menuRef} className="absolute right-4 top-full z-20 mt-1 w-44 bg-card border border-border rounded-xl shadow-xl py-1.5 animate-fade-in">
+                                                        <div onClick={e=>e.stopPropagation()} ref={menuRef} className="absolute right-4 top-full z-20 mt-1 w-44 bg-card border border-border rounded-xl shadow-xl py-1.5 animate-fade-in">
                                                             <button
                                                                 onClick={() => openEditModal(acc)}
                                                                 className="w-full flex items-center gap-2 px-4 py-2.5 text-sm text-foreground hover:bg-muted transition-colors"
@@ -480,20 +524,28 @@ const ChartOfAccounts: React.FC = () => {
                                                                 Edit Account
                                                             </button>
                                                             <button
-                                                                onClick={() => { setExpandedId(isExpanded ? null : acc.id); setOpenMenuId(null); }}
+                                                                onClick={() => { onLedger?.(acc.id); setOpenMenuId(null); }}
                                                                 className="w-full flex items-center gap-2 px-4 py-2.5 text-sm text-foreground hover:bg-muted transition-colors"
                                                             >
                                                                 <span className="w-4 h-4">{ICONS.list}</span>
                                                                 View Transactions
                                                             </button>
+                                                            {canApproveHead(acc) && (
+                                                                <button
+                                                                    onClick={() => { setOpenMenuId(null); setApprovalNote(''); setApprovalError(''); setApproval({ acc, approve: !acc.expenseEligible }); }}
+                                                                    className="w-full flex items-center gap-2 px-4 py-2.5 text-sm text-foreground hover:bg-muted transition-colors"
+                                                                >
+                                                                    {acc.expenseEligible ? 'Withdraw expense approval' : 'Approve for expenses'}
+                                                                </button>
+                                                            )}
                                                             <div className="border-t border-border my-1" />
-                                                            <button
+                                                            <button disabled={locked(acc)}
                                                                 onClick={() => {
                                                                     setOpenMenuId(null);
                                                                     setEditingAccount(acc);
                                                                     handleDeleteDirect(acc);
                                                                 }}
-                                                                className="w-full flex items-center gap-2 px-4 py-2.5 text-sm text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
+                                                                className="w-full flex items-center gap-2 px-4 py-2.5 text-sm text-danger hover:bg-danger-soft transition-colors"
                                                             >
                                                                 <span className="w-4 h-4">{ICONS.trash}</span>
                                                                 Delete Account
@@ -505,13 +557,15 @@ const ChartOfAccounts: React.FC = () => {
                                         </tr>
                                         {isExpanded && (
                                             <tr>
-                                                <td colSpan={7} className="bg-muted/30 dark:bg-slate-800/30 px-5 py-4 border-b border-border">
+                                                <td colSpan={7} className="bg-muted/30 px-5 py-4 border-b border-border">
                                                     <div className="ml-10">
                                                         <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-3">Last Transactions Preview</p>
                                                         <div className="space-y-2.5">
-                                                            <p className="text-xs text-muted-foreground italic">Transaction history coming soon.</p>
+                                                            {journalEntries.flatMap(e=>(e.lines??[]).filter((l:any)=>l.accountId===acc.id).map((l:any,i:number)=>
+    <p className="text-xs" key={e.id+'-'+i}>{e.date?.slice(0,10)} · {e.reference} · Dr {l.debit} · Cr {l.credit}</p>)).slice(0,4)}
+    <small>Preview from recent journals</small>
                                                         </div>
-                                                        <button className="mt-3 text-xs font-semibold text-blue-600 dark:text-blue-400 hover:underline">
+                                                        <button onClick={e=>{e.stopPropagation();onLedger?.(acc.id)}} className="mt-3 text-xs font-semibold text-brand hover:underline">
                                                             View all transactions for this account
                                                         </button>
                                                     </div>
@@ -521,11 +575,11 @@ const ChartOfAccounts: React.FC = () => {
                                     </React.Fragment>
                                 );
                             })}
-                            {paginatedAccounts.length === 0 && (
+                            {visibleAccounts.length === 0 && (
                                 <tr>
                                     <td colSpan={7} className="px-6 py-12 text-center text-muted-foreground">
                                         <p className="text-sm font-medium">No accounts found</p>
-                                        <p className="text-xs mt-1">Create a new account to get started.</p>
+                                        <p className="text-xs mt-1">{query || filter!=='All' ? 'Clear search or change category.' : 'Create a new account to get started.'}</p>
                                     </td>
                                 </tr>
                             )}
@@ -533,50 +587,30 @@ const ChartOfAccounts: React.FC = () => {
                     </table>
                 </div>
 
-                {/* Pagination */}
-                {filteredAccounts.length > 0 && (
-                    <div className="flex items-center justify-between px-5 py-4 border-t border-border bg-muted/20 dark:bg-slate-800/30">
-                        <p className="text-sm text-muted-foreground">
-                            Showing <span className="font-semibold text-foreground">{pageStart}</span> to <span className="font-semibold text-foreground">{pageEnd}</span> of <span className="font-semibold text-foreground">{filteredAccounts.length}</span> accounts
+                <p className="px-5 py-3 text-sm" role="status">{visibleAccounts.length} of {filteredAccounts.length} accounts</p>
+            </div>
+
+            <Modal isOpen={!!approval} onClose={() => !approving && setApproval(null)} title={approval?.approve ? 'Approve for expense entry' : 'Withdraw expense approval'} size="sm">
+                {approval && (
+                    <div className="grid gap-3 text-sm">
+                        <p>
+                            <b>{approval.acc.code} {approval.acc.name}</b>{' '}
+                            {approval.approve
+                                ? 'will be offered when recording expenses and creating expense categories. Cost of sales, stock and payment accounts can never be approved.'
+                                : 'will no longer be offered for new expenses. Past expenses are not changed.'}
                         </p>
-                        <div className="flex items-center gap-1.5">
-                            <button
-                                onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
-                                disabled={currentPage === 1}
-                                className="p-2 rounded-lg text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
-                                aria-label="Previous page"
-                            >
-                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
-                            </button>
-                            {getPageNumbers().map((p, i) =>
-                                typeof p === 'string' ? (
-                                    <span key={`e-${i}`} className="px-2 text-muted-foreground text-sm">...</span>
-                                ) : (
-                                    <button
-                                        key={p}
-                                        onClick={() => setCurrentPage(p)}
-                                        className={`w-9 h-9 flex items-center justify-center rounded-lg text-sm font-medium transition-colors ${
-                                            currentPage === p
-                                                ? 'bg-blue-600 text-white shadow-sm'
-                                                : 'text-muted-foreground hover:bg-muted hover:text-foreground'
-                                        }`}
-                                    >
-                                        {p}
-                                    </button>
-                                )
-                            )}
-                            <button
-                                onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
-                                disabled={currentPage === totalPages}
-                                className="p-2 rounded-lg text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
-                                aria-label="Next page"
-                            >
-                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
-                            </button>
+                        <label className="grid gap-1">
+                            <span className="text-fg-muted">Note for the audit trail</span>
+                            <input className="input" value={approvalNote} onChange={(e) => setApprovalNote(e.target.value)} maxLength={300} autoFocus />
+                        </label>
+                        {approvalError && <p role="alert" className="text-danger">{approvalError}</p>}
+                        <div className="flex justify-end gap-2">
+                            <Button variant="secondary" onClick={() => setApproval(null)} disabled={approving}>Cancel</Button>
+                            <Button onClick={() => void submitApproval()} disabled={approving}>{approval.approve ? 'Approve' : 'Withdraw'}</Button>
                         </div>
                     </div>
                 )}
-            </div>
+            </Modal>
 
             {/* Create/Edit Modal */}
             <Modal
@@ -589,12 +623,12 @@ const ChartOfAccounts: React.FC = () => {
                         <Input
                             label="Account Code"
                             placeholder="e.g. 1001-00"
-                            value={newAccount.code}
+                            disabled={!!editingAccount && locked(editingAccount)} value={newAccount.code}
                             onChange={(e) => setNewAccount({ ...newAccount, code: e.target.value })}
                         />
                         <Select
                             label="Account Type"
-                            value={newAccount.type}
+                            disabled={!!editingAccount && locked(editingAccount)} value={newAccount.type}
                             onChange={(e) => setNewAccount({ ...newAccount, type: e.target.value as any })}
                         >
                             <option value="Asset">Asset</option>
@@ -607,7 +641,7 @@ const ChartOfAccounts: React.FC = () => {
                     <Input
                         label="Account Name"
                         placeholder="e.g. Cash on Hand"
-                        value={newAccount.name}
+                        disabled={!!editingAccount && locked(editingAccount)} value={newAccount.name}
                         onChange={(e) => setNewAccount({ ...newAccount, name: e.target.value })}
                     />
                     <Input
@@ -617,26 +651,17 @@ const ChartOfAccounts: React.FC = () => {
                         onChange={(e) => setNewAccount({ ...newAccount, description: e.target.value })}
                     />
 
-                    <div className="flex items-center gap-2">
-                        <input
-                            type="checkbox"
-                            id="isControl"
-                            checked={newAccount.isControlAccount}
-                            onChange={(e) => setNewAccount({ ...newAccount, isControlAccount: e.target.checked })}
-                            className="rounded border-gray-300 dark:border-slate-600 text-blue-600 focus:ring-blue-500"
-                        />
-                        <label htmlFor="isControl" className="text-sm text-muted-foreground font-medium">Control Account (System use)</label>
-                    </div>
+                    {editingAccount && locked(editingAccount) && <p>Protected, linked or awaiting accountant mapping. Only the description can change.</p>}
 
                     {formError && (
-                        <div className="bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800/60 text-rose-700 dark:text-rose-200 px-4 py-3 rounded-lg text-sm font-medium">
+                        <div className="bg-danger-soft border border-danger text-danger px-4 py-3 rounded-lg text-sm font-medium">
                             {formError}
                         </div>
                     )}
 
                     <div className="flex justify-between gap-3 mt-4">
                         <div>
-                            {editingAccount && (
+                            {editingAccount && !locked(editingAccount) && (
                                 <Button
                                     variant="danger"
                                     onClick={handleDelete}

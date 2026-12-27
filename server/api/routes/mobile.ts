@@ -1,3 +1,7 @@
+import { notificationStream } from '../notificationStream.js';
+import {resolveChannel} from '../../hybrid/directory.js';
+import { editionRouter } from '../editionRouter.js';
+import { runWithTenantContext } from '../../services/tenantContext.js';
 import express from 'express';
 import * as fs from 'fs';
 import path from 'path';
@@ -17,8 +21,12 @@ import { getRecipeService } from '../../services/recipeService.js';
 import { getWeeklyMenuPlannerService } from '../../services/weeklyMenuPlannerService.js';
 import { getMobileSearchService } from '../../services/mobileSearchService.js';
 import jwt from 'jsonwebtoken';
+import { mobileTaxView } from '../middleware/mobileTaxView.js';
+import { isDatabaseError, sendPlainError } from '../../utils/plainErrors.js';
 
-const router = express.Router();
+const router = editionRouter('mobile');
+// WP-08-Q6: product and offer tax rates as the customer app should add them on top (see the middleware).
+router.use(mobileTaxView(getDatabaseService()));
 const db = getDatabaseService();
 
 const productUploadStorage = multer.diskStorage({
@@ -53,150 +61,56 @@ const feedbackUpload = multer({
 console.log('✅ Mobile router initialized');
 
 // ╔══════════════════════════════════════════════════════════════════╗
-// ║  DISCOVERY — Find available shops (no auth, no slug needed)    ║
-// ╚══════════════════════════════════════════════════════════════════╝
-
-// Returns available shops for the landing page.
-// If only one shop exists, the PWA auto-redirects to it.
-router.get('/discover', async (_req: any, res) => {
-    try {
-        // Step 1: Try finding shops with mobile ordering enabled
-        let shops: any[] = [];
-        try {
-            shops = await db.query(
-                `SELECT t.slug, t.company_name, t.logo_url, t.brand_color
-           FROM tenants t
-           INNER JOIN mobile_ordering_settings m ON m.tenant_id = t.id AND m.is_enabled = TRUE
-           WHERE t.slug IS NOT NULL
-           ORDER BY t.company_name`
-            );
-        } catch {
-            // mobile_ordering_settings table may not exist yet — that's OK
-        }
-
-        // Step 2: If no mobile-enabled shops found, show all tenants with slugs
-        if (shops.length === 0) {
-            try {
-                shops = await db.query(
-                    `SELECT slug, company_name, logo_url, brand_color FROM tenants WHERE slug IS NOT NULL ORDER BY company_name`
-                );
-            } catch {
-                // slug column may not exist yet — try without it
-                try {
-                    const allTenants = await db.query(
-                        `SELECT id, name, company_name FROM tenants ORDER BY company_name`
-                    );
-                    // Auto-generate slugs from company_name for display
-                    shops = allTenants.map((t: any) => ({
-                        slug: (t.company_name || t.name || t.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
-                        company_name: t.company_name || t.name,
-                        logo_url: null,
-                        brand_color: '#4F46E5',
-                    }));
-                } catch {
-                    shops = [];
-                }
-            }
-        }
-
-        res.json({
-            shops,
-            redirect: shops.length === 1 ? shops[0].slug : null,
-        });
-    } catch (error: any) {
-        res.status(500).json({ error: error.message });
-    }
-});
-
-// ╔══════════════════════════════════════════════════════════════════╗
 // ║  Customer-wide SSE — order / delivery updates for notifications  ║
 // ╚══════════════════════════════════════════════════════════════════╝
 // Must be registered before `/:shopSlug/*` routes. Filters PG NOTIFY by tenant + customer.
 router.get('/notifications/stream', mobileAuthMiddleware(db), async (req: any, res) => {
-    try {
-        res.writeHead(200, {
-            'Content-Type': 'text/event-stream',
-            'Cache-Control': 'no-cache',
-            Connection: 'keep-alive',
-            'X-Accel-Buffering': 'no',
-        });
-        res.write(`data: ${JSON.stringify({ type: 'connected', customerId: req.customerId })}\n\n`);
+  return notificationStream(req, res, {
+    pool: () => db.getPool(),
+    connected: { customerId: req.customerId },
+    channels: ['mobile_order_updated', 'new_mobile_order', 'customer_feedback_updated'],
+    receive(msg, send) {
+      const forwardIfCustomerOrder = async (payload: any) => {
+          if (!payload || payload.tenantId !== req.tenantId || !payload.orderId) return;
+          let belongs = false;
+          if (payload.customerId && payload.customerId === req.customerId) {
+              belongs = true;
+          } else {
+              const rows = await db.query(
+                  'SELECT customer_id FROM mobile_orders WHERE id = $1 AND tenant_id = $2',
+                  [payload.orderId, req.tenantId]
+              );
+              belongs = rows[0]?.customer_id === req.customerId;
+          }
+          if (!belongs) return;
+          send({ type: 'order_event', payload });
+      };
 
-        const heartbeat = setInterval(() => {
-            res.write(`data: ${JSON.stringify({ type: 'heartbeat', timestamp: new Date().toISOString() })}\n\n`);
-        }, 30000);
-
-        const pool = db.getPool();
-        let pgClient: any = null;
-
-        const forwardIfCustomerOrder = async (payload: any) => {
-            if (!payload || payload.tenantId !== req.tenantId || !payload.orderId) return;
-            let belongs = false;
-            if (payload.customerId && payload.customerId === req.customerId) {
-                belongs = true;
-            } else {
-                const rows = await db.query(
-                    'SELECT customer_id FROM mobile_orders WHERE id = $1 AND tenant_id = $2',
-                    [payload.orderId, req.tenantId]
-                );
-                belongs = rows[0]?.customer_id === req.customerId;
-            }
-            if (!belongs) return;
-            res.write(`data: ${JSON.stringify({ type: 'order_event', payload })}\n\n`);
-        };
-
-        const forwardIfCustomerFeedback = (payload: any) => {
-            if (!payload || payload.tenantId !== req.tenantId) return;
-            if (payload.customerId !== req.customerId) return;
-            res.write(`data: ${JSON.stringify({ type: 'feedback_event', payload })}\n\n`);
-        };
-
-        if (pool) {
-            try {
-                pgClient = await pool.connect();
-                await pgClient.query('LISTEN mobile_order_updated');
-                await pgClient.query('LISTEN new_mobile_order');
-                await pgClient.query('LISTEN customer_feedback_updated');
-                pgClient.on('notification', (msg: any) => {
-                    if (msg.channel === 'customer_feedback_updated') {
-                        try {
-                            const payload = JSON.parse(msg.payload);
-                            forwardIfCustomerFeedback(payload);
-                        } catch (e) {
-                            console.error('[mobile notifications SSE] feedback parse error:', e);
-                        }
-                        return;
-                    }
-                    if (msg.channel !== 'mobile_order_updated' && msg.channel !== 'new_mobile_order') return;
-                    try {
-                        const payload = JSON.parse(msg.payload);
-                        void forwardIfCustomerOrder(payload).catch((e) => {
-                            console.error('[mobile notifications SSE] forward error:', e);
-                        });
-                    } catch (e) {
-                        console.error('[mobile notifications SSE] parse error:', e);
-                    }
-                });
-            } catch (err) {
-                console.error('[mobile notifications SSE] LISTEN error:', err);
-            }
-        }
-
-        req.on('close', () => {
-            clearInterval(heartbeat);
-            if (pgClient) {
-                pgClient.query('UNLISTEN mobile_order_updated').catch(() => {});
-                pgClient.query('UNLISTEN new_mobile_order').catch(() => {});
-                pgClient.query('UNLISTEN customer_feedback_updated').catch(() => {});
-                pgClient.release();
-            }
-        });
-    } catch (error: any) {
-        console.error('[mobile notifications SSE]', error);
-        if (!res.headersSent) {
-            res.status(500).json({ error: error.message || 'Stream failed' });
-        }
-    }
+      const forwardIfCustomerFeedback = (payload: any) => {
+          if (!payload || payload.tenantId !== req.tenantId) return;
+          if (payload.customerId !== req.customerId) return;
+          send({ type: 'feedback_event', payload });
+      };
+      if (msg.channel === 'customer_feedback_updated') {
+          try {
+              const payload = JSON.parse(msg.payload ?? '');
+              forwardIfCustomerFeedback(payload);
+          } catch (e) {
+              console.error('[mobile notifications SSE] feedback parse error:', e);
+          }
+          return;
+      }
+      if (msg.channel !== 'mobile_order_updated' && msg.channel !== 'new_mobile_order') return;
+      try {
+          const payload = JSON.parse(msg.payload ?? '');
+          void forwardIfCustomerOrder(payload).catch((e) => {
+              console.error('[mobile notifications SSE] forward error:', e);
+          });
+      } catch (e) {
+          console.error('[mobile notifications SSE] parse error:', e);
+      }
+    },
+  });
 });
 
 // ╔══════════════════════════════════════════════════════════════════╗
@@ -622,7 +536,7 @@ router.get('/:shopSlug/signup-otp-config', publicTenantMiddleware(db), async (re
 router.get('/:shopSlug/voice-order-config', publicTenantMiddleware(db), async (req: any, res) => {
     try {
         const { getVoiceOrderService } = await import('../../services/voiceOrderService.js');
-        const enabled = await getVoiceOrderService().isVoiceOrderingEnabled(req.tenantId);
+        const enabled = resolveChannel(req.tenantId,req.params.shopSlug).mode==='cloud' && await getVoiceOrderService().isVoiceOrderingEnabled(req.tenantId);
         const vs = await getVoiceOrderService().getSettings(req.tenantId);
         res.json({
             enabled,
@@ -690,8 +604,10 @@ router.get('/:shopSlug/info', publicTenantMiddleware(db), async (req: any, res) 
             }
         }
 
+        res.set('Cache-Control','private, no-store');
         res.json({
             shop: {
+                fulfillment: resolveChannel(req.tenantId,req.params.shopSlug).mode,
                 id: req.tenantId,
                 name: req.shop.name,
                 company_name: req.shop.company_name,
@@ -712,7 +628,7 @@ router.get('/:shopSlug/info', publicTenantMiddleware(db), async (req: any, res) 
                 order_acceptance_start: settings.order_acceptance_start,
                 order_acceptance_end: settings.order_acceptance_end,
                 offer_stacking_mode: settings.offer_stacking_mode === 'stack' ? 'stack' : 'best',
-                voice_ordering_enabled: voiceEnabled,
+                voice_ordering_enabled: voiceEnabled && resolveChannel(req.tenantId,req.params.shopSlug).mode==='cloud',
                 max_voice_recording_seconds: voiceSettings.max_recording_seconds,
             },
         });
@@ -966,15 +882,17 @@ router.post('/auth/register', async (req: any, res) => {
         const shop = await getMobileCustomerService().resolveShopBySlug(shopSlug);
         if (!shop) return res.status(404).json({ error: 'Shop not found' });
 
-        if (await getMobileCustomerService().signupOtpEnabledForTenant(shop.id)) {
-            return res.status(400).json({
-                error: 'This shop verifies new registrations by SMS. Request a code first, then enter it to complete signup.',
-                code: 'SIGNUP_OTP_REQUIRED',
-            });
-        }
+        return await runWithTenantContext({ tenantId: shop.id }, async () => {
+            if (await getMobileCustomerService().signupOtpEnabledForTenant(shop.id)) {
+                return res.status(400).json({
+                    error: 'This shop verifies new registrations by SMS. Request a code first, then enter it to complete signup.',
+                    code: 'SIGNUP_OTP_REQUIRED',
+                });
+            }
 
-        const result = await getMobileCustomerService().register(shop.id, phone, name, addressLine1, password);
-        res.json(result);
+            const result = await getMobileCustomerService().register(shop.id, phone, name, addressLine1, password);
+            res.json(result);
+        });
     } catch (error: any) {
         if (error.message === 'PHONE_ALREADY_REGISTERED') {
             return res.status(409).json({ error: 'This mobile number is already registered. Please login instead.' });
@@ -997,9 +915,11 @@ router.post('/auth/register-request', async (req: any, res) => {
         const shop = await getMobileCustomerService().resolveShopBySlug(shopSlug);
         if (!shop) return res.status(404).json({ error: 'Shop not found' });
 
-        const label = shop.company_name || shop.name || 'Shop';
-        const out = await getMobileCustomerService().requestSignupOtp(shop.id, phone, name, addressLine1, password, label);
-        res.json(out);
+        return await runWithTenantContext({ tenantId: shop.id }, async () => {
+            const label = shop.company_name || shop.name || 'Shop';
+            const out = await getMobileCustomerService().requestSignupOtp(shop.id, phone, name, addressLine1, password, label);
+            res.json(out);
+        });
     } catch (error: any) {
         if (error.message === 'PHONE_ALREADY_REGISTERED') {
             return res.status(409).json({ error: 'This mobile number is already registered. Please login instead.' });
@@ -1034,8 +954,10 @@ router.post('/auth/register-verify', async (req: any, res) => {
         const shop = await getMobileCustomerService().resolveShopBySlug(shopSlug);
         if (!shop) return res.status(404).json({ error: 'Shop not found' });
 
-        const result = await getMobileCustomerService().verifySignupOtpAndRegister(shop.id, phone, String(otp));
-        res.json(result);
+        return await runWithTenantContext({ tenantId: shop.id }, async () => {
+            const result = await getMobileCustomerService().verifySignupOtpAndRegister(shop.id, phone, String(otp));
+            res.json(result);
+        });
     } catch (error: any) {
         const msg = String(error?.message || '');
         if (msg === 'INVALID_OTP') {
@@ -1067,8 +989,10 @@ router.post('/auth/login', async (req: any, res) => {
         const shop = await getMobileCustomerService().resolveShopBySlug(shopSlug);
         if (!shop) return res.status(404).json({ error: 'Shop not found' });
 
-        const result = await getMobileCustomerService().login(shop.id, phone, password);
-        res.json(result);
+        return await runWithTenantContext({ tenantId: shop.id }, async () => {
+            const result = await getMobileCustomerService().login(shop.id, phone, password);
+            res.json(result);
+        });
     } catch (error: any) {
         const msg = String(error?.message || '');
         const generic = msg.includes('blocked') ? msg : 'Invalid phone number or password';
@@ -1084,18 +1008,21 @@ router.post('/auth/forgot-password', async (req: any, res) => {
         }
         const shop = await getMobileCustomerService().resolveShopBySlug(shopSlug);
         if (!shop) return res.status(404).json({ error: 'Shop not found' });
-        const e164 = getCustomerIdentityService().normalizeInputToE164(phone);
-        if (!e164) {
-            return res.status(400).json({ error: 'Invalid phone number' });
-        }
-        try {
-            await getCustomerIdentityService().requestPasswordReset(shop.id, e164);
-        } catch {
-            // Do not reveal whether the number is registered
-        }
-        res.json({
-            ok: true,
-            message: 'If an account exists for this number, the shop will receive a reset request.',
+
+        return await runWithTenantContext({ tenantId: shop.id }, async () => {
+            const e164 = getCustomerIdentityService().normalizeInputToE164(phone);
+            if (!e164) {
+                return res.status(400).json({ error: 'Invalid phone number' });
+            }
+            try {
+                await getCustomerIdentityService().requestPasswordReset(shop.id, e164);
+            } catch {
+                // Do not reveal whether the number is registered
+            }
+            res.json({
+                ok: true,
+                message: 'If an account exists for this number, the shop will receive a reset request.',
+            });
         });
     } catch (error: any) {
         res.status(400).json({ error: error.message });
@@ -1201,7 +1128,7 @@ router.put('/profile', mobileAuthMiddleware(db), async (req: any, res) => {
         const profile = await getMobileCustomerService().updateProfile(req.tenantId, req.customerId, req.body);
         res.json(profile);
     } catch (error: any) {
-        res.status(500).json({ error: error.message });
+        sendPlainError(res, error, 'mobile profile'); // uat.29 R-5
     }
 });
 
@@ -1272,7 +1199,7 @@ router.post('/orders', mobileAuthMiddleware(db), mobileTenantGuard(db), async (r
 
         res.status(201).json(result.order);
     } catch (error: any) {
-        res.status(400).json({ error: error.message });
+        sendPlainError(res, error, 'mobile order', 400); // uat.29 R-5
     }
 });
 
@@ -1293,72 +1220,37 @@ router.post('/orders/checkout-preflight', mobileAuthMiddleware(db), mobileTenant
         });
         res.json({ ok: true });
     } catch (error: any) {
-        res.json({ ok: false, error: error.message || 'Checkout validation failed' });
+        if (isDatabaseError(error)) console.error('[mobile checkout] database error:', error.message); // uat.29 R-5
+        res.json({ ok: false, error: isDatabaseError(error) ? 'MyShop could not check this order. Try again.' : (error.message || 'Checkout validation failed') });
     }
 });
 
 // ─── Stages 10–11: SSE — customer stream; Stage 11 also feeds POS + rider streams (same NOTIFY) ───
 router.get('/orders/:id/stream', mobileAuthMiddleware(db), async (req: any, res) => {
-    const orderId = req.params.id;
-    try {
-        const own = await db.query(
-            'SELECT customer_id FROM mobile_orders WHERE id = $1 AND tenant_id = $2',
-            [orderId, req.tenantId]
-        );
-        if (own.length === 0) {
-            return res.status(404).json({ error: 'Order not found' });
-        }
-        if (own[0].customer_id !== req.customerId) {
-            return res.status(403).json({ error: 'Access denied' });
-        }
-
-        res.writeHead(200, {
-            'Content-Type': 'text/event-stream',
-            'Cache-Control': 'no-cache',
-            Connection: 'keep-alive',
-            'X-Accel-Buffering': 'no',
-        });
-        res.write(`data: ${JSON.stringify({ type: 'connected', orderId })}\n\n`);
-
-        const heartbeat = setInterval(() => {
-            res.write(`data: ${JSON.stringify({ type: 'heartbeat', timestamp: new Date().toISOString() })}\n\n`);
-        }, 30000);
-
-        const pool = db.getPool();
-        let pgClient: any = null;
-
-        if (pool) {
-            try {
-                pgClient = await pool.connect();
-                await pgClient.query('LISTEN mobile_order_updated');
-                pgClient.on('notification', (msg: any) => {
-                    try {
-                        const payload = JSON.parse(msg.payload);
-                        if (payload.orderId === orderId && payload.tenantId === req.tenantId) {
-                            res.write(`data: ${JSON.stringify({ type: 'order_updated', ...payload })}\n\n`);
-                        }
-                    } catch (e) {
-                        console.error('[mobile SSE] notification parse error:', e);
-                    }
-                });
-            } catch (err) {
-                console.error('[mobile SSE] LISTEN error:', err);
-            }
-        }
-
-        req.on('close', () => {
-            clearInterval(heartbeat);
-            if (pgClient) {
-                pgClient.query('UNLISTEN mobile_order_updated').catch(() => {});
-                pgClient.release();
-            }
-        });
-    } catch (error: any) {
-        console.error('[mobile SSE]', error);
-        if (!res.headersSent) {
-            res.status(500).json({ error: error.message || 'Stream failed' });
-        }
-    }
+  const orderId = req.params.id;
+  return notificationStream(req, res, {
+    authorize: async () => {
+      const rows = await db.query(
+        'SELECT customer_id FROM mobile_orders WHERE id = $1 AND tenant_id = $2',
+        [orderId, req.tenantId]
+      );
+      if (!rows.length) return 404;
+      if (rows[0].customer_id !== req.customerId) return 403;
+    },
+    pool: () => db.getPool(),
+    connected: { orderId },
+    channels: ['mobile_order_updated'],
+    receive(msg, send) {
+      try {
+          const payload = JSON.parse(msg.payload ?? '');
+          if (payload.orderId === orderId && payload.tenantId === req.tenantId) {
+              send({ type: 'order_updated', ...payload });
+          }
+      } catch (e) {
+          console.error('[mobile SSE] notification parse error:', e);
+      }
+    },
+  });
 });
 
 // Driving ETA (Google Directions; rate-limited server-side). Must be before /orders/:id
@@ -1455,7 +1347,10 @@ router.get('/orders/:id', mobileAuthMiddleware(db), async (req: any, res) => {
             return res.status(403).json({ error: 'Access denied' });
         }
 
-        res.json(order);
+        // UAT25 D-05: only the order's own customer sees the delivery code, and only while the delivery is active.
+        const { customerDeliveryCode } = await import('../../services/deliveryCode.js');
+        const code = await customerDeliveryCode(db, req.tenantId, order.id);
+        res.json(code ? { ...order, code } : order);
     } catch (error: any) {
         res.status(500).json({ error: error.message });
     }
@@ -1505,8 +1400,8 @@ router.get('/budgets/:id', mobileAuthMiddleware(db), async (req: any, res) => {
 router.get('/budget-summary', mobileAuthMiddleware(db), async (req: any, res) => {
     try {
         const { getBudgetService } = await import('../../services/budgetService.js');
-        const month = parseInt(req.query.month as string) || (new Date().getMonth() + 1);
-        const year = parseInt(req.query.year as string) || (new Date().getFullYear());
+        const [y,m]=(await (await import('../../utils/shopTimezone.js')).tenantTodayYmd(req.tenantId)).split('-').map(Number);
+        const month = Number(req.query.month || m),year=Number(req.query.year || y);
         const summary = await getBudgetService().getMonthlySummary(req.tenantId, req.customerId, month, year);
         res.json(summary || { message: 'No budget found for this month' });
     } catch (error: any) {
@@ -1613,6 +1508,7 @@ router.post('/feedback', mobileAuthMiddleware(db), async (req: any, res) => {
         const { getCustomerFeedbackService } = await import('../../services/customerFeedbackService.js');
         const body = req.body || {};
         const item = await getCustomerFeedbackService().submitFeedback(req.tenantId, req.customerId, {
+            requestId: body.requestId,
             feedbackType: body.feedbackType,
             message: body.message,
             orderId: body.orderId,

@@ -1,13 +1,16 @@
 import React, { useState, useMemo, useCallback, useRef, useEffect } from 'react';
+import { canReachServer } from '../../../../config/connectivity';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { AnimatePresence, motion } from 'framer-motion';
 import Fuse from 'fuse.js';
+import {useAuth} from '../../../../context/AuthContext';
 import Modal from '../../../ui/Modal';
 import { useInventory } from '../../../../context/InventoryContext';
 import type { InventoryItem } from '../../../../types/inventory';
 import { shopApi, type ShopBrand, type ShopProductCategory } from '../../../../services/shopApi';
 import { getShopCategoriesOfflineFirst } from '../../../../services/categoriesOfflineCache';
+import { CATEGORIES_CHANGED } from '../../../categories/useCategoryTree';
 import { isApiConnectivityFailure, userMessageForApiError } from '../../../../utils/apiConnectivity';
 import { ICONS } from '../../../../constants';
 import type { AddOrEditSkuModalMode, AddOrEditSkuModalProps, SkuFormStatus, SkuSectionId } from './types';
@@ -19,6 +22,7 @@ import {
     rowsToAttrs,
     parseWeightForSave,
     MAX_IMAGE_BYTES,
+    skuDraftKey,
     saveSkuDraft,
     clearSkuDraft,
     loadSkuDraft,
@@ -40,6 +44,7 @@ export type { AddOrEditSkuModalMode } from './types';
 const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
     isOpen,
     onClose,
+    page,
     initialSkuOrBarcode = '',
     openInAddMode = false,
     closeOnBackFromAdd = false,
@@ -75,6 +80,39 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
 
     const { register, handleSubmit, watch, setValue, reset, formState } = form;
     const values = watch();
+    const {tenant,user}=useAuth()
+    const keyFor=(item?:InventoryItem|null)=>skuDraftKey(tenant?.id || user?.tenantId,user?.id,item?.id)
+    const draftKey=keyFor(editingItem)
+    const [ask,setAsk]=useState(false)
+    const [draftFailed,setDraftFailed]=useState(false)
+    const committed=useRef(false)
+    const dirty=!!formState.isDirty || !!selectedImage
+    const transient=!!selectedImage || !!formState.dirtyFields.imageUrl || !!formState.dirtyFields.customAttrRows;
+    const persistDraft=()=>{
+        const ok=saveSkuDraft(draftKey,form.getValues() as SkuFormSchema)
+        setDraftFailed(!ok)
+        if(ok)setLastAutosave(new Date())
+        return ok
+    }
+    useEffect(()=>{
+        if(!isOpen||!dirty)return
+        const warn=(event:BeforeUnloadEvent)=>{event.preventDefault();event.returnValue=''}
+        window.addEventListener('beforeunload',warn)
+        return ()=>window.removeEventListener('beforeunload',warn)
+    },[isOpen,dirty])
+    useEffect(()=>{page?.dirty(dirty)},[dirty])
+    useEffect(()=>{
+        if(isOpen && page?.closing && !saving && !deleting){
+            if(dirty)setAsk(true)
+            else onClose()
+        }
+    },[page?.closing,saving,deleting])
+    useEffect(()=>{
+        if(!isOpen||!page?.active)return
+        const esc=(e:KeyboardEvent)=>{if(e.key==='Escape' && !saving && !deleting){e.preventDefault();if(dirty)setAsk(true);else onClose()}}
+        window.addEventListener('keydown',esc)
+        return ()=>window.removeEventListener('keydown',esc)
+    },[page?.active,isOpen,saving,deleting,dirty,onClose])
 
     const loadCategories = useCallback(async () => {
         try {
@@ -84,6 +122,13 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
             setShopCategories([]);
         }
     }, []);
+
+    // WP-20: a category created from the picker's "+ New category…" shows up in the label straight away.
+    useEffect(() => {
+        const onChange = () => void loadCategories();
+        window.addEventListener(CATEGORIES_CHANGED, onChange);
+        return () => window.removeEventListener(CATEGORIES_CHANGED, onChange);
+    }, [loadCategories]);
 
     const loadBrands = useCallback(async () => {
         try {
@@ -96,6 +141,7 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
 
     useEffect(() => {
         if (!isOpen) return;
+        committed.current=false; setAsk(false); setLastAutosave(null);setDraftFailed(false);
         loadCategories();
         loadBrands();
 
@@ -115,7 +161,7 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
         brandFormInitForItemId.current = null;
         categoryFormInitForItemId.current = null;
         const skuOrBarcode = (initialSkuOrBarcode || '').trim();
-        const draft = !openInAddMode ? null : loadSkuDraft();
+        const draft = !openInAddMode ? null : loadSkuDraft(keyFor());
         const base = { ...defaultSkuFormValues, ...(draft || {}) };
         setMode(openInAddMode ? 'add' : 'choice');
         setExistingSearch('');
@@ -127,11 +173,22 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
         });
         setSelectedImage(null);
         setImagePreview(null);
+        // WP-08-Q6 / G10-10: a new item starts with the shop's default tax rate (a draft keeps its own).
+        if (!draft || draft.taxRate == null) {
+            void Promise.resolve().then(() => shopApi.getSalesTax()).then((t) => { if (Number(t?.defaultRate) > 0) setValue('taxRate', Number(t.defaultRate)); }).catch(() => undefined);
+        }
     }, [isOpen, initialSkuOrBarcode, openInAddMode, loadCategories, loadBrands, reset]);
 
     useEffect(() => {
         if (!editingItem) return;
-        reset(itemToFormValues(editingItem));
+        const saved=loadSkuDraft(keyFor(editingItem))
+        const initial=itemToFormValues(editingItem)
+        reset(initial)
+        if(saved){
+            categoryFormInitForItemId.current=editingItem.id
+            brandFormInitForItemId.current=editingItem.id
+            reset({...initial,...saved},{keepDefaultValues:true})
+        }
         setImagePreview(editingItem.imageUrl || null);
     }, [editingItem, reset]);
 
@@ -170,16 +227,15 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
     useEffect(() => {
         if (!isOpen || mode === 'choice' || mode === 'search') return;
         if (!formState.isDirty) return;
-        const t = window.setTimeout(() => {
-            saveSkuDraft(values as SkuFormSchema);
-            setLastAutosave(new Date());
-        }, 2000);
-        return () => clearTimeout(t);
-    }, [values, formState.isDirty, isOpen, mode]);
+        if(committed.current || saving)return
+        const ok=saveSkuDraft(draftKey,form.getValues() as SkuFormSchema)
+        setDraftFailed(!ok)
+        if(ok)setLastAutosave(new Date())
+    }, [JSON.stringify(values), draftKey, formState.isDirty, isOpen, mode, saving]);
 
     useEffect(() => {
         const onKey = (e: KeyboardEvent) => {
-            if (!isOpen) return;
+            if (!isOpen || (page && !page.active) || ask || saving || deleting) return;
             if ((e.ctrlKey || e.metaKey) && e.key === 's') {
                 e.preventDefault();
                 void handleSubmit(onValidSave)();
@@ -288,7 +344,13 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
         onClose();
     }, [onClose, reset]);
 
-    const handleFormBack = useCallback(() => {
+    const requestClose=()=>{
+        if(saving||deleting)return
+        if(dirty && showSkuForm)setAsk(true)
+        else handleClose()
+    }
+    const handleFormBack = () => {
+        if(page || dirty){requestClose();return}
         if (editingItem) {
             setEditingItem(null);
             setMode('search');
@@ -297,7 +359,7 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
         } else {
             setMode('choice');
         }
-    }, [editingItem, closeOnBackFromAdd, handleClose]);
+    };
 
     const buildInventoryPayload = useCallback(
         (data: SkuFormSchema, imageUrl: string) => {
@@ -336,11 +398,12 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
         async (data: SkuFormSchema) => {
             if (hasBlockingConflict || hasSkuConflict || weightInvalid) return;
 
+            if (selectedImage && editingItem && !canReachServer()) {alert('Reconnect before saving a replacement photo.');return}
             setSaving(true);
             try {
                 let imageUrl = data.imageUrl;
                 let imageAlreadyUploaded = false;
-                if (selectedImage && typeof navigator !== 'undefined' && navigator.onLine) {
+                if (selectedImage && canReachServer()) {
                     const uploadRes = await shopApi.uploadImage(selectedImage);
                     imageUrl = uploadRes.imageUrl || '';
                     imageAlreadyUploaded = true;
@@ -350,7 +413,7 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
 
                 if (editingItem) {
                     await updateItem(editingItem.id, payload);
-                    clearSkuDraft();
+                    committed.current=true;clearSkuDraft(draftKey);
                     const updated: InventoryItem = {
                         ...editingItem,
                         ...payload,
@@ -363,6 +426,10 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
                     };
                     if (saveContinueAfter) {
                         setSaveContinueAfter(false);
+                        committed.current=false
+                        reset(data)
+                        setSelectedImage(null)
+                        setLastAutosave(null)
                         setSaving(false);
                         onItemReady?.(updated, 'updated');
                         return;
@@ -383,10 +450,10 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
                         },
                         imageAlreadyUploaded ? undefined : selectedImage || undefined
                     );
-                    clearSkuDraft();
+                    committed.current=true;clearSkuDraft(draftKey);
                     if (saveAndNewAfter) {
                         setSaveAndNewAfter(false);
-                        reset(defaultSkuFormValues);
+                        reset(defaultSkuFormValues);committed.current=false;
                         setSelectedImage(null);
                         setImagePreview(null);
                         setSaving(false);
@@ -406,6 +473,7 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
             }
         },
         [
+            draftKey,
             hasBlockingConflict,
             hasSkuConflict,
             weightInvalid,
@@ -439,6 +507,7 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
         setDeleting(true);
         try {
             await deleteItem(editingItem.id);
+            clearSkuDraft(draftKey);
             handleClose();
         } catch (e: unknown) {
             const err = e as { message?: string; error?: string };
@@ -463,9 +532,19 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
         setImagePreview(editingItem.imageUrl || null);
     }, [editingItem, reset]);
 
+    // Two columns and clamped end positions can put several sections at
+    // the same scroll offset. Keep a deliberate choice until manual navigation.
+    const sectionChoice = useRef<SkuSectionId | null>(null);
+    const resumeTracking = () => { sectionChoice.current = null; };
     const scrollToSection = (id: SkuSectionId) => {
+        sectionChoice.current = id;
         setActiveSection(id);
-        document.getElementById(`section-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        const wrap = scrollRef.current;
+        const target = wrap?.querySelector('#section-' + id);
+        if (wrap && target) {
+            const top = wrap.scrollTop + target.getBoundingClientRect().top - wrap.getBoundingClientRect().top;
+            wrap.scrollTo({ top: Math.max(0, top - 12), behavior: 'smooth' });
+        }
     };
 
     const onBrandFieldChange = (value: string) => {
@@ -510,10 +589,16 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
                 ? 'Add New SKU'
                 : 'Edit SKU';
 
+    const position=useRef(0)
+    React.useLayoutEffect(()=>{
+        if(page?.active && scrollRef.current)scrollRef.current.scrollTop=position.current
+    },[page?.active])
+    if(page && !page.active)return null
+    const Container=page ? ItemPage : Modal
     return (
-        <Modal
+        <Container
             isOpen={isOpen}
-            onClose={handleClose}
+            onClose={requestClose}
             title={title}
             size="full"
             hideHeader={showSkuForm}
@@ -525,12 +610,21 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
                     : 'max-w-2xl'
             }
         >
+            {transient&&<p role="status">Photo and custom attribute changes stay in this page only. Save the item before leaving to keep them.</p>}
+            {draftFailed && <p role="alert">Draft unavailable. Keep this page open.</p>}
+            {ask && <aside role="alertdialog" aria-label="Unsaved item" className="flex flex-wrap items-center gap-3 bg-amber-50 p-3 text-slate-900">
+                <strong>Unsaved changes · {values.name}</strong>
+                <button type="button" disabled={transient} onClick={()=>{if(persistDraft())handleClose()}}>Save draft</button>
+                <button type="button" onClick={()=>{if(clearSkuDraft(draftKey))handleClose();else setDraftFailed(true)}}>Discard</button>
+                <button type="button" onClick={()=>{setAsk(false);page?.cancelClose()}}>Continue editing</button>
+                {selectedImage && <small>New photos stay in this window only.</small>}
+            </aside>}
             <AnimatePresence mode="wait">
                 {mode === 'choice' && (
                     <ChoiceScreen
                         onSearch={() => setMode('search')}
                         onAddNew={() => setMode('add')}
-                        onClose={handleClose}
+                        onClose={requestClose}
                     />
                 )}
 
@@ -563,7 +657,7 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
                             activeSection={activeSection}
                             onSectionClick={scrollToSection}
                             onBack={handleFormBack}
-                            onClose={handleClose}
+                            onClose={requestClose}
                             onDuplicate={editingItem ? handleDuplicate : undefined}
                             onArchive={
                                 editingItem && !editingItem.id.startsWith('pending-')
@@ -576,25 +670,28 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
 
                         <div
                             ref={scrollRef}
-                            className="min-h-0 flex-1 overflow-y-auto overscroll-contain bg-slate-50/60 px-4 py-5 sm:px-6"
-                            onScroll={() => {
-                                for (const s of [
-                                    'basic',
-                                    'organization',
-                                    'pricing',
-                                    'inventory',
-                                    'attributes',
-                                    'media'
-                                ] as SkuSectionId[]) {
-                                    const el = document.getElementById(`section-${s}`);
-                                    if (el) {
-                                        const rect = el.getBoundingClientRect();
-                                        if (rect.top >= 80 && rect.top < 280) {
-                                            setActiveSection(s);
-                                            break;
-                                        }
+                            className="min-h-0 flex-1 overflow-y-auto overscroll-contain bg-slate-50/60 p-3"
+                            onWheel={resumeTracking}
+                            onPointerDown={resumeTracking}
+                            onTouchStart={resumeTracking}
+                            onKeyDown={resumeTracking}
+                            onScroll={event => {
+                                const wrap = event.currentTarget;
+                                position.current = wrap.scrollTop;
+                                if (sectionChoice.current) return;
+                                const area = wrap.getBoundingClientRect();
+                                let nearest: SkuSectionId | undefined;
+                                let distance = Infinity;
+                                for (const id of ['basic','organization','pricing','inventory','attributes','media'] as const) {
+                                    const rect = wrap.querySelector('#section-' + id)?.getBoundingClientRect();
+                                    if (!rect || rect.bottom <= area.top || rect.top >= area.bottom) continue;
+                                    const gap = Math.abs(rect.top - area.top - 12);
+                                    if (gap < distance) {
+                                        nearest = id;
+                                        distance = gap;
                                     }
                                 }
+                                if (nearest) setActiveSection(nearest);
                             }}
                         >
                             {hasBlockingConflict && (
@@ -611,8 +708,8 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
                                 </div>
                             )}
 
-                            <div className="grid gap-6 lg:grid-cols-[1fr_340px] xl:grid-cols-[3fr_2fr]">
-                                <div className="space-y-5 min-w-0">
+                            <div className="grid gap-3 lg:grid-cols-[1fr_340px] xl:grid-cols-[3fr_2fr]">
+                                <div className="space-y-3 min-w-0">
                                     <ProductInfoCard
                                         register={register}
                                         errors={formState.errors}
@@ -652,7 +749,7 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
                                     />
                                 </div>
 
-                                <div className="space-y-5 min-w-0">
+                                <div className="space-y-3 min-w-0">
                                     <InventoryCard
                                         watch={watch}
                                         setValue={setValue}
@@ -664,8 +761,7 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
                                         editingItem={editingItem}
                                         categoryLabel={categoryLabel}
                                         onSaveDraft={() => {
-                                            saveSkuDraft(values as SkuFormSchema);
-                                            setLastAutosave(new Date());
+                                            persistDraft();
                                         }}
                                         onSaveAndNew={
                                             !editingItem
@@ -701,10 +797,9 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
                             deleting={deleting}
                             canSave={canSave}
                             isEditing={!!editingItem}
-                            onCancel={handleClose}
+                            onCancel={requestClose}
                             onSaveDraft={() => {
-                                saveSkuDraft(values as SkuFormSchema);
-                                setLastAutosave(new Date());
+                                persistDraft();
                             }}
                             onSave={() => void handleSubmit(onValidSave)()}
                             onArchive={
@@ -716,8 +811,11 @@ const AddOrEditSkuModal: React.FC<AddOrEditSkuModalProps> = ({
                     </motion.div>
                 )}
             </AnimatePresence>
-        </Modal>
+        </Container>
     );
 };
 
+function ItemPage({children}:React.ComponentProps<typeof Modal>){
+    return <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-white">{children}</div>
+}
 export default AddOrEditSkuModal;

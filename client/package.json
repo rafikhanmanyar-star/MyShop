@@ -1,7 +1,7 @@
 {
   "name": "myshop-client",
   "private": true,
-  "version": "1.1.33",
+  "version": "1.2.16",
   "type": "module",
   "scripts": {
     "check:typography": "node scripts/check-typography.mjs",
@@ -9,9 +9,15 @@
     "dev:cloud": "vite --mode cloud",
     "build": "tsc && vite build",
     "build:cloud": "tsc && cross-env VITE_ELECTRON_BUILD=1 vite build --mode cloud",
-    "preview": "vite preview"
+    "dev:standalone": "vite --mode standalone",
+    "build:standalone": "tsc && vite build --mode standalone",
+    "preview": "vite preview",
+    "check:contrast": "node scripts/check-contrast.mjs",
+    "test": "vitest run"
   },
   "dependencies": {
+    "@fontsource-variable/plus-jakarta-sans": "^5.3.0",
+    "@fontsource/jetbrains-mono": "^5.3.0",
     "@hookform/resolvers": "^5.4.0",
     "@react-google-maps/api": "^2.20.8",
     "@tanstack/react-table": "^8.21.3",
@@ -33,18 +39,26 @@
     "react-window": "^1.8.10",
     "recharts": "^2.15.0",
     "xlsx": "^0.18.5",
-    "zod": "^4.4.3"
+    "zod": "^4.4.3",
+    "leaflet": "1.9.4"
   },
   "devDependencies": {
     "@tailwindcss/forms": "^0.5.11",
     "@tailwindcss/vite": "^4.0.0",
+    "@testing-library/jest-dom": "^7.0.1",
+    "@testing-library/react": "^16.3.3",
+    "@testing-library/user-event": "^14.6.7",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",
     "cross-env": "^7.0.3",
+    "jsdom": "^30.1.1",
     "tailwindcss": "^4.0.0",
     "typescript": "^5.8.2",
     "vite": "^6.0.0",
-    "vite-plugin-pwa": "^1.3.0"
+    "vite-plugin-pwa": "^1.3.0",
+    "vitest": "^3.2.7",
+    "@types/node": "22.19.11",
+    "@types/leaflet": "1.9.20"
   }
 }

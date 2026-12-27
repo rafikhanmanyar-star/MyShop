@@ -1,3 +1,6 @@
+import { notificationStream } from '../notificationStream.js';
+import {resolveChannel} from '../../hybrid/directory.js';
+import { editionRouter } from '../editionRouter.js';
 import express from 'express';
 import { getDatabaseService } from '../../services/databaseService.js';
 import { riderAuthMiddleware } from '../../middleware/riderMiddleware.js';
@@ -9,7 +12,7 @@ import { getRiderRouteOptimizationService } from '../../services/riderRouteOptim
 import { getRiderAnalyticsService } from '../../services/riderAnalyticsService.js';
 import { getPushNotificationService } from '../../services/pushNotificationService.js';
 
-const router = express.Router();
+const router = editionRouter('rider');
 const db = getDatabaseService();
 
 router.get('/me', riderAuthMiddleware(db), async (req: any, res) => {
@@ -63,7 +66,7 @@ router.post('/auth/login', async (req: any, res) => {
             return res.status(400).json({ error: 'Phone, password, and shop are required' });
         }
         const result = await getRiderAuthService().login(shopSlug, phone, password);
-        res.json(result);
+        res.json({...result,fulfillment:resolveChannel(result.tenantId,shopSlug).mode});
     } catch (error: any) {
         res.status(401).json({ error: error.message || 'Login failed' });
     }
@@ -110,92 +113,63 @@ router.get('/orders', riderAuthMiddleware(db), async (req: any, res) => {
 
 /** Stage 11: SSE — refresh when assigned orders / delivery rows change (same PG channel as customer Stage 10). */
 router.get('/stream', riderAuthMiddleware(db), async (req: any, res) => {
-    const tenantId = req.tenantId;
-    const riderId = req.riderId;
+  const { tenantId, riderId } = req;
+  return notificationStream(req, res, {
+    pool: () => db.getPool(),
+    connected: { riderId },
+    channels: ['mobile_order_updated'],
+    receive(msg, send) {
+      const forwardIfRelevant = (payload: Record<string, unknown>) => {
+          if (payload.source === 'rider_location' && payload.riderId === riderId) {
+              send({ type: 'rider_location', ...payload });
+              return;
+          }
+          if (payload.source === 'chat_message') {
+              void (async () => {
+                  try {
+                      const rows = await db.query(
+                          `SELECT 1 FROM delivery_orders WHERE tenant_id = $1 AND rider_id = $2 AND order_id = $3 LIMIT 1`,
+                          [tenantId, riderId, payload.orderId]
+                      );
+                      if (rows.length > 0) {
+                          send({ type: 'chat_message', ...payload });
+                      }
+                  } catch {
+                      /* ignore */
+                  }
+              })();
+              return;
+          }
+          if (payload.riderId === riderId) {
+              send({ type: 'order_updated', ...payload });
+              return;
+          }
+          if (payload.riderId != null) return;
 
-    res.writeHead(200, {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        Connection: 'keep-alive',
-        'X-Accel-Buffering': 'no',
-    });
-    res.write(`data: ${JSON.stringify({ type: 'connected', riderId })}\n\n`);
-
-    const heartbeat = setInterval(() => {
-        res.write(`data: ${JSON.stringify({ type: 'heartbeat', timestamp: new Date().toISOString() })}\n\n`);
-    }, 30000);
-
-    const pool = db.getPool();
-    let pgClient: any = null;
-
-    const forwardIfRelevant = (payload: Record<string, unknown>) => {
-        if (payload.source === 'rider_location' && payload.riderId === riderId) {
-            res.write(`data: ${JSON.stringify({ type: 'rider_location', ...payload })}\n\n`);
-            return;
-        }
-        if (payload.source === 'chat_message') {
-            void (async () => {
-                try {
-                    const rows = await db.query(
-                        `SELECT 1 FROM delivery_orders WHERE tenant_id = $1 AND rider_id = $2 AND order_id = $3 LIMIT 1`,
-                        [tenantId, riderId, payload.orderId]
-                    );
-                    if (rows.length > 0) {
-                        res.write(`data: ${JSON.stringify({ type: 'chat_message', ...payload })}\n\n`);
-                    }
-                } catch {
-                    /* ignore */
-                }
-            })();
-            return;
-        }
-        if (payload.riderId === riderId) {
-            res.write(`data: ${JSON.stringify({ type: 'order_updated', ...payload })}\n\n`);
-            return;
-        }
-        if (payload.riderId != null) return;
-
-        void (async () => {
-            try {
-                const rows = await db.query(
-                    `SELECT 1 FROM delivery_orders WHERE tenant_id = $1 AND rider_id = $2 AND order_id = $3 LIMIT 1`,
-                    [tenantId, riderId, payload.orderId]
-                );
-                if (rows.length > 0) {
-                    res.write(`data: ${JSON.stringify({ type: 'order_updated', ...payload })}\n\n`);
-                }
-            } catch {
-                /* ignore */
-            }
-        })();
-    };
-
-    if (pool) {
-        try {
-            pgClient = await pool.connect();
-            await pgClient.query('LISTEN mobile_order_updated');
-            pgClient.on('notification', (msg: any) => {
-                if (msg.channel !== 'mobile_order_updated') return;
-                try {
-                    const payload = JSON.parse(msg.payload);
-                    if (payload.tenantId !== tenantId) return;
-                    forwardIfRelevant(payload);
-                } catch (e) {
-                    console.error('[rider SSE] notification parse error:', e);
-                }
-            });
-        } catch (err) {
-            console.error('[rider SSE] LISTEN error:', err);
-        }
-    }
-
-    req.on('close', () => {
-        clearInterval(heartbeat);
-        if (pgClient) {
-            pgClient.query('UNLISTEN mobile_order_updated').catch(() => {});
-            pgClient.release();
-        }
-    });
+          void (async () => {
+              try {
+                  const rows = await db.query(
+                      `SELECT 1 FROM delivery_orders WHERE tenant_id = $1 AND rider_id = $2 AND order_id = $3 LIMIT 1`,
+                      [tenantId, riderId, payload.orderId]
+                  );
+                  if (rows.length > 0) {
+                      send({ type: 'order_updated', ...payload });
+                  }
+              } catch {
+                  /* ignore */
+              }
+          })();
+      };
+      if (msg.channel !== 'mobile_order_updated') return;
+      try {
+          const payload = JSON.parse(msg.payload ?? '');
+          if (payload.tenantId !== tenantId) return;
+          forwardIfRelevant(payload);
+      } catch (e) {
+          console.error('[rider SSE] notification parse error:', e);
+      }
+    },
+  });
 });
 
 router.get('/orders/:orderId', riderAuthMiddleware(db), async (req: any, res) => {
@@ -275,12 +249,12 @@ router.post('/orders/:orderId/delivered', riderAuthMiddleware(db), async (req: a
             {
                 proofType,
                 proofData,
-                codCollected: codCollected != null ? Number(codCollected) : undefined,
+                codCollected: typeof codCollected === "number" ? codCollected : undefined,
             }
         );
         res.json(out);
     } catch (error: any) {
-        res.status(400).json({ error: error.message });
+        res.status(error?.code?.startsWith?.('CODE_') ? 409 : 400).json({ error: error.message, ...(error?.code?.startsWith?.('CODE_') ? { code: error.code } : {}) });
     }
 });
 

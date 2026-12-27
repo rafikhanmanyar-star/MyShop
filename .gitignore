@@ -14,3 +14,16 @@ server_logs.txt
 server/backups/
 .vscode/
 *.tsbuildinfo
+# Generated standalone runtime, offline build inputs and local test epoch
+/build/runtime-cache/
+/build/runtime/
+/build/prereq/
+/build/server-prod/
+/client/dist-standalone/
+/server/data-epoch.json
+
+# Hybrid harness screenshots (UAT26 D-4): kept as test evidence outside the repository
+/docs/*.png
+
+# uat.29: restore lock state written beside the backups and in the start folder
+.restore-incomplete.json

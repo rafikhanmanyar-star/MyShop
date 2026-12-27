@@ -14,35 +14,21 @@ import { LedgerToolbar, ledgerLineTotals } from './ledger/LedgerToolbar';
 import { LedgerTransactionCard } from './ledger/LedgerTransactionCard';
 import { EmptyLedgerState } from './ledger/EmptyLedgerState';
 import { LedgerSkeleton } from './ledger/LedgerSkeleton';
-import { isCashOrBankAssetCode } from '../../../utils/payFromAccounts';
+
 import type { LedgerJournalEntry, LedgerSortId } from './ledger/types';
 import type { LedgerSourceFilter } from './ledger/types';
 
 type EditFormLine = { accountId: string; description?: string; debit: number; credit: number };
 
-const PAGE_SIZE_OPTIONS = [25, 50, 100, 200] as const;
+const READ_LIMIT = 500;
+const DISPLAY_CHUNK = 100;
 
 function entryDay(d: string | Date): string {
   if (typeof d === 'string') return d.slice(0, 10);
   return new Date(d).toISOString().slice(0, 10);
 }
 
-function escapeCsvField(v: string) {
-  if (/[,"\n\r]/.test(v)) return `"${v.replace(/"/g, '""')}"`;
-  return v;
-}
-
-function downloadCsv(filename: string, rows: string[][]) {
-  const body = rows.map((r) => r.map((c) => escapeCsvField(String(c))).join(',')).join('\r\n');
-  const blob = new Blob([body], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(url);
-}
-
+import {useRowWindow,printRegister,downloadCsv} from '../../reports/RegisterControls'
 function buildLedgerCsv(entries: LedgerJournalEntry[]) {
   const head = [
     'reference',
@@ -91,6 +77,12 @@ export interface GeneralLedgerProps {
 
 const DRAWERUnmount_MS = 400;
 
+// One transient return point. Do not persist a search, journal contents or credentials.
+let sourceReturn: {
+  key:string; term:string; source:LedgerSourceFilter; from:string; to:string; account:string
+  sort:LedgerSortId; id:string; end:number; top:number
+} | undefined
+
 const GeneralLedger: React.FC<GeneralLedgerProps> = ({
   onExportCsvReady,
   onRequestManualJournal,
@@ -98,23 +90,24 @@ const GeneralLedger: React.FC<GeneralLedgerProps> = ({
   cashBankOnly = false,
 }) => {
   const { user } = useAuth();
-  const { accounts, updateJournalEntry, deleteJournalEntry } = useAccounting();
+  const { accounts, bankAccounts, updateJournalEntry, deleteJournalEntry } = useAccounting();
   const branchCtx = useBranch();
   const isAdmin = user?.role === 'admin';
 
-  const [searchTerm, setSearchTerm] = useState('');
-  const [debouncedSearch, setDebouncedSearch] = useState('');
-  const [sourceFilter, setSourceFilter] = useState<LedgerSourceFilter>('all');
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState<(typeof PAGE_SIZE_OPTIONS)[number]>(100);
+  const historyKey=JSON.stringify([window.history.state?.key,window.location.search,user?.tenantId,user?.id,user?.role,branchCtx.selectedBranchId])
+  const returning=React.useRef(sourceReturn?.key===historyKey?sourceReturn:undefined)
+  const [searchTerm, setSearchTerm] = useState(returning.current?.term??'');
+  const [debouncedSearch, setDebouncedSearch] = useState(searchTerm);
+  const [sourceFilter, setSourceFilter] = useState<LedgerSourceFilter>(returning.current?.source??'all');
+  const [failed,setFailed] = useState(false);
   const [ledgerItems, setLedgerItems] = useState<LedgerJournalEntry[]>([]);
   const [ledgerTotal, setLedgerTotal] = useState(0);
   const [ledgerLoading, setLedgerLoading] = useState(true);
 
-  const [dateFrom, setDateFrom] = useState('');
-  const [dateTo, setDateTo] = useState('');
-  const [accountFilter, setAccountFilter] = useState('');
-  const [sort, setSort] = useState<LedgerSortId>('date-desc');
+  const [dateFrom, setDateFrom] = useState(returning.current?.from??'');
+  const [dateTo, setDateTo] = useState(returning.current?.to??'');
+  const [accountFilter, setAccountFilter] = useState(returning.current?.account??initialAccountId);
+  const [sort, setSort] = useState<LedgerSortId>(returning.current?.sort??'date-desc');
 
   const [editingEntry, setEditingEntry] = useState<LedgerJournalEntry | null>(null);
   const [editForm, setEditForm] = useState<{ date: string; reference: string; description: string; lines: EditFormLine[] }>({
@@ -133,20 +126,19 @@ const GeneralLedger: React.FC<GeneralLedgerProps> = ({
   const [ledgerRefreshTick, setLedgerRefreshTick] = useState(0);
 
   useEffect(() => {
-    setAccountFilter(initialAccountId || '');
+    if(!returning.current)setAccountFilter(initialAccountId || '');
   }, [initialAccountId]);
 
   const cashBankAccountIds = useMemo(
     () =>
-      new Set(
-        accounts
-          .filter((a: { type?: string; code?: string }) => a.type === 'Asset' && isCashOrBankAssetCode(String(a.code || '')))
-          .map((a: { id: string }) => a.id)
-      ),
-    [accounts]
+      new Set((bankAccounts??[]).filter(a=>!a.cached&&a.available!==false).map(a=>String(a.chart_account_id??a.id))),
+    [bankAccounts]
   );
 
+  const closeTimer = React.useRef<number | undefined>(undefined);
+  useEffect(()=>()=>window.clearTimeout(closeTimer.current),[]);
   const openDrawerFor = useCallback((e: LedgerJournalEntry) => {
+    window.clearTimeout(closeTimer.current);
     setDrawerEntry(e);
     setSelectedId(e.id);
     setDrawerOpen(true);
@@ -154,7 +146,7 @@ const GeneralLedger: React.FC<GeneralLedgerProps> = ({
 
   const closeDrawer = useCallback(() => {
     setDrawerOpen(false);
-    window.setTimeout(() => {
+    closeTimer.current = window.setTimeout(() => {
       setDrawerEntry(null);
       setSelectedId(null);
     }, DRAWERUnmount_MS);
@@ -166,52 +158,53 @@ const GeneralLedger: React.FC<GeneralLedgerProps> = ({
   }, [searchTerm]);
 
   useEffect(() => {
-    setPage(1);
-  }, [debouncedSearch, sourceFilter, pageSize, dateFrom, dateTo]);
-
-  useEffect(() => {
     let cancelled = false;
+    setLedgerLoading(true);
+    setFailed(false);
+    setLedgerItems([]);
+    setDrawerOpen(false);
+    setDrawerEntry(null);
+    setSelectedId(null);
     (async () => {
-      setLedgerLoading(true);
       try {
-        const res = await accountingApi.getJournalEntriesPage({
-          page,
-          limit: pageSize,
-          search: debouncedSearch || undefined,
-          sourceModule: sourceFilter,
-          dateFrom: dateFrom?.trim() || undefined,
-          dateTo: dateTo?.trim() || undefined,
-        });
-        if (cancelled) return;
-        const total = res.total ?? 0;
-        const computedTotalPages = Math.max(1, Math.ceil(total / pageSize));
-        const safePage = page > computedTotalPages && total > 0 ? computedTotalPages : page;
-        if (safePage !== page) {
-          if (!cancelled) setLedgerLoading(false);
-          if (!cancelled) setPage(safePage);
-          return;
+        if(dateFrom && dateTo && dateFrom>dateTo) throw Error('range');
+        const items:LedgerJournalEntry[]=[];
+        const seen=new Set<string>();
+        let total:number|undefined;
+        for(let page=1; ; page++){
+          const res=await accountingApi.getJournalEntriesPage({
+            page,limit:READ_LIMIT,search:debouncedSearch || undefined,
+            sourceModule:sourceFilter,accountId:accountFilter || undefined,
+            dateFrom:dateFrom || undefined,dateTo:dateTo || undefined,
+          });
+          if(cancelled)return;
+          if(!Number.isSafeInteger(res.total)||res.total<0||!Array.isArray(res.items)||
+            (total!==undefined && total!==res.total))throw Error('invalid read');
+          total=res.total;
+          if(res.items.length!==Math.min(READ_LIMIT,res.total-items.length))throw Error('truncated');
+          for(const entry of res.items){
+            if(!entry.id || seen.has(entry.id))throw Error('duplicated page');
+            seen.add(entry.id);
+            items.push(entry as LedgerJournalEntry);
+          }
+          if(items.length===total)break;
         }
-        setLedgerItems((res.items ?? []) as LedgerJournalEntry[]);
-        setLedgerTotal(total);
+        setLedgerItems(items);
+        setLedgerTotal(items.length);
       } catch {
-        if (!cancelled) {
-          setLedgerItems([]);
-          setLedgerTotal(0);
-        }
+        if(!cancelled)setFailed(true);
       } finally {
-        if (!cancelled) setLedgerLoading(false);
+        if(!cancelled)setLedgerLoading(false);
       }
     })();
-    return () => {
-      cancelled = true;
-    };
-  }, [page, pageSize, debouncedSearch, sourceFilter, dateFrom, dateTo, ledgerRefreshTick]);
+    return ()=>{cancelled=true};
+  },[accountFilter,debouncedSearch,sourceFilter,dateFrom,dateTo,ledgerRefreshTick,user?.id,user?.tenantId,user?.role,branchCtx.selectedBranchId]);
 
   const processedItems = useMemo(() => {
     let rows = ledgerItems.slice();
     if (accountFilter && rows.length) {
       rows = rows.filter((e) => (e.lines || []).some((l) => l.accountId === accountFilter));
-    } else if (cashBankOnly && cashBankAccountIds.size > 0 && rows.length) {
+    } else if (cashBankOnly && rows.length) {
       rows = rows.filter((e) =>
         (e.lines || []).some((l) => cashBankAccountIds.has(l.accountId))
       );
@@ -239,25 +232,42 @@ const GeneralLedger: React.FC<GeneralLedgerProps> = ({
     return sorted;
   }, [ledgerItems, accountFilter, sort, cashBankOnly, cashBankAccountIds]);
 
+  const view=useRowWindow(processedItems.length,JSON.stringify([accountFilter,debouncedSearch,sourceFilter,dateFrom,dateTo,
+    ledgerRefreshTick,user?.id,user?.tenantId,user?.role,branchCtx.selectedBranchId,sort,cashBankOnly]),DISPLAY_CHUNK,returning.current?.end)
+  React.useLayoutEffect(()=>{
+    const saved=returning.current
+    if(!saved||ledgerLoading||failed||saved.key!==historyKey)return
+    sourceReturn=undefined
+    const position=processedItems.findIndex(e=>e.id===saved.id)
+    if(position<0){returning.current=undefined;return}
+    // Render the saved window on first data paint. Only shift it if the row moved.
+    const targetEnd=Math.max(position+1,Math.min(position+600,saved.end,processedItems.length))
+    if(view.end!==targetEnd){view.restore(targetEnd);return}
+    returning.current=undefined
+    setSelectedId(saved.id)
+    const el=view.scroll.ref.current
+    if(el){
+      el.scrollTop=saved.top
+      const link=el.querySelectorAll<HTMLElement>('[data-register-row]')[position-view.start]?.querySelector('a')
+      link?.focus({preventScroll:true})
+    }
+  },[historyKey,ledgerLoading,processedItems,view])
   const clientFilterNotice = accountFilter
-    ? 'Account filter narrows entries on this page only. Clearing it shows all rows returned for the selected date range and server filters.'
+    ? 'Selected account across all matches. Running balance includes all entries in posting order (debit minus credit). Journal totals include both sides.'
     : cashBankOnly
-      ? 'Showing journal lines that touch cash or bank accounts (111xx). Pick one account to narrow further.'
+      ? 'Available cash and bank accounts across all matching entries.'
       : null;
 
   const exportCsvNow = useCallback(() => {
+    if(ledgerLoading||failed||!processedItems.length||searchTerm!==debouncedSearch)return;
     const rows = buildLedgerCsv(processedItems);
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
-    downloadCsv(`general-ledger-page-${stamp}.csv`, rows);
-  }, [processedItems]);
+    downloadCsv(`general-ledger-${stamp}.csv`, rows);
+  }, [processedItems,failed,ledgerLoading,searchTerm,debouncedSearch]);
 
   useEffect(() => {
     onExportCsvReady?.(exportCsvNow);
   }, [onExportCsvReady, exportCsvNow]);
-
-  const totalPages = Math.max(1, Math.ceil(ledgerTotal / pageSize));
-  const rangeStart = ledgerTotal === 0 ? 0 : (page - 1) * pageSize + 1;
-  const rangeEnd = Math.min(page * pageSize, ledgerTotal);
 
   const branchOptions = branchCtx.branches || [];
   const handleBranchPick = useCallback(
@@ -353,10 +363,8 @@ const GeneralLedger: React.FC<GeneralLedgerProps> = ({
     }
   };
 
-  const entryRangeLabel =
-    ledgerTotal === 0
-      ? `0 loaded · Page ${page} / ${totalPages}`
-      : `Server rows ${rangeStart.toLocaleString()}–${rangeEnd.toLocaleString()} · ${processedItems.length} visible`;
+  const entryRangeLabel = ledgerLoading?'Loading journal…':failed?'Unavailable':
+    `${processedItems.length} matching entries · ${ledgerTotal} read`;
 
   const accountPicker = useMemo(() => {
     const list = accounts.map((a: { id: string; code: string; name: string; type?: string }) => ({
@@ -367,12 +375,17 @@ const GeneralLedger: React.FC<GeneralLedgerProps> = ({
     if (!cashBankOnly) return list;
     return list.filter((a) => {
       const full = accounts.find((x: { id: string }) => x.id === a.id);
-      return full?.type === 'Asset' && isCashOrBankAssetCode(String(a.code || ''));
+      return full?.type === 'Asset' && cashBankAccountIds.has(a.id);
     });
-  }, [accounts, cashBankOnly]);
+  }, [accounts, cashBankOnly,cashBankAccountIds]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
+      <div className="flex gap-3 text-xs print:hidden">
+        <button type="button" onClick={()=>{setSearchTerm('');setSourceFilter('all');setDateFrom('');setDateTo('');setAccountFilter(initialAccountId||'');setSort('date-desc')}}>Reset filters</button>
+        <button type="button" disabled={ledgerLoading||failed||!processedItems.length||searchTerm!==debouncedSearch}
+          onClick={()=>printRegister('Ledger · PKR · '+processedItems.length+' entries',buildLedgerCsv(processedItems))}>Print ledger</button>
+      </div>
       <LedgerToolbar
         searchTerm={searchTerm}
         onSearchChange={setSearchTerm}
@@ -394,22 +407,33 @@ const GeneralLedger: React.FC<GeneralLedgerProps> = ({
         onBranchChange={handleBranchPick}
       />
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="min-h-0 flex-1 overflow-y-auto" {...view.scroll} aria-label="Ledger results">
         <div aria-label="Journal entries" className="space-y-2 pb-6">
           {ledgerLoading ? (
             <LedgerSkeleton />
+          ) : failed ? (
+            <p role="alert">Journal entries unavailable. {dateFrom && dateTo && dateFrom>dateTo?'Check the date range.':'The complete result could not be loaded.'} <button onClick={()=>setLedgerRefreshTick(t=>t+1)}>Retry</button></p>
           ) : processedItems.length === 0 ? (
             <EmptyLedgerState onManualJournal={onRequestManualJournal} />
           ) : (
             <AnimatePresence initial={false}>
-              {processedItems.map((entry, idx) => (
+              {processedItems.slice(view.start,view.end).map((entry, idx) => (
                 <motion.div
-                  key={entry.id}
-                  layout
+                  data-register-row key={entry.id}
+                  className={entry.id===selectedId?'ring-1 ring-inset ring-brand':''}
+                  onClickCapture={e=>{
+                    if((e.target as HTMLElement).closest('a')&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey){
+                      // Back can arrive before React has unmounted the list.
+                      setSelectedId(entry.id)
+                      sourceReturn={key:historyKey,term:debouncedSearch,source:sourceFilter,from:dateFrom,to:dateTo,
+                        account:accountFilter,sort,id:entry.id,end:view.end,top:view.scroll.ref.current?.scrollTop??0}
+                    }
+                  }}
                   initial={{ opacity: 0, y: 8 }}
                   animate={{ opacity: 1, y: 0 }}
                   transition={{ duration: 0.22, delay: Math.min(idx * 0.03, 0.24), ease: 'easeOut' }}
                 >
+                  {entry.selectedLine&&<div className="text-xs font-mono p-2">Selected account · Before {entry.selectedLine.opening.toFixed(2)} · Debit {entry.selectedLine.debit.toFixed(2)} · Credit {entry.selectedLine.credit.toFixed(2)} · Balance {entry.selectedLine.closing.toFixed(2)} · Full journal below</div>}
                   <LedgerTransactionCard
                     entry={entry}
                     selected={selectedId === entry.id && drawerOpen}
@@ -424,53 +448,6 @@ const GeneralLedger: React.FC<GeneralLedgerProps> = ({
           )}
         </div>
       </div>
-
-      {!ledgerLoading && ledgerTotal > 0 ? (
-        <div className="flex shrink-0 flex-col gap-3 rounded-2xl border border-[#E5E7EB] bg-white px-4 py-3 dark:border-[#1F2937] dark:bg-[#111827] sm:flex-row sm:items-center sm:justify-between">
-          <div className="text-xs font-semibold tabular-nums text-muted-foreground dark:text-[#94A3B8]">
-            Page <span className="font-bold text-foreground dark:text-[#E5E7EB]">{page}</span> of{' '}
-            <span className="font-bold text-foreground dark:text-[#E5E7EB]">{totalPages}</span>
-          </div>
-          <div className="flex flex-wrap items-center gap-3">
-            <label className="flex items-center gap-2 text-xs font-semibold text-muted-foreground dark:text-[#94A3B8]">
-              <span>Rows per page</span>
-              <select
-                value={pageSize}
-                aria-label="Rows per page"
-                onChange={(e) => {
-                  const n = Number(e.target.value);
-                  if ((PAGE_SIZE_OPTIONS as readonly number[]).includes(n)) setPageSize(n as (typeof PAGE_SIZE_OPTIONS)[number]);
-                }}
-                className="rounded-xl border border-[#E5E7EB] bg-white px-2 py-1.5 text-xs font-bold dark:border-[#1F2937] dark:bg-[#0F172A] dark:text-[#E5E7EB]"
-              >
-                {PAGE_SIZE_OPTIONS.map((n) => (
-                  <option key={n} value={n}>
-                    {n}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                disabled={page <= 1 || ledgerLoading}
-                onClick={() => setPage((p) => Math.max(1, p - 1))}
-                className="rounded-xl border border-[#E5E7EB] bg-white px-3 py-1.5 text-xs font-semibold hover:bg-muted disabled:opacity-40 dark:border-[#1F2937] dark:bg-slate-800"
-              >
-                Previous
-              </button>
-              <button
-                type="button"
-                disabled={page >= totalPages || ledgerLoading}
-                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                className="rounded-xl border border-[#E5E7EB] bg-white px-3 py-1.5 text-xs font-semibold hover:bg-muted disabled:opacity-40 dark:border-[#1F2937] dark:bg-slate-800"
-              >
-                Next
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
 
       <JournalDrawer
         entry={drawerEntry}

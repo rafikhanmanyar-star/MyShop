@@ -1,3 +1,5 @@
+import {pageShop} from './channel';
+import {workOwner} from './mobileSession';
 const DB_NAME = 'myshop_voice_order_sync';
 const STORE = 'pending_voice_orders';
 const DB_VERSION = 1;
@@ -5,6 +7,7 @@ const DB_VERSION = 1;
 export interface PendingVoiceOrder {
     localId: string;
     shopSlug: string;
+    owner?:string;
     meta: {
         branchId?: string;
         notes?: string;
@@ -37,7 +40,7 @@ function openDb(): Promise<IDBDatabase> {
 export async function queueVoiceOrder(item: Omit<PendingVoiceOrder, 'localId' | 'createdAt' | 'status'>): Promise<string> {
     const db = await openDb();
     const localId = `vo-local-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
-    const row: PendingVoiceOrder = { ...item, localId, createdAt: new Date().toISOString(), status: 'pending' };
+    const row: PendingVoiceOrder = { ...item, owner:workOwner(item.shopSlug), localId, createdAt: new Date().toISOString(), status: 'pending' };
     return new Promise((resolve, reject) => {
         const tx = db.transaction(STORE, 'readwrite');
         tx.objectStore(STORE).add(row);
@@ -51,7 +54,7 @@ export async function getPendingVoiceOrders(): Promise<PendingVoiceOrder[]> {
     return new Promise((resolve, reject) => {
         const tx = db.transaction(STORE, 'readonly');
         const req = tx.objectStore(STORE).getAll();
-        req.onsuccess = () => { db.close(); resolve(req.result || []); };
+        req.onsuccess = () => { db.close(); resolve(((req.result || []) as PendingVoiceOrder[]).filter(i=>i.owner && i.shopSlug===pageShop() && i.owner===workOwner(i.shopSlug))); };
         req.onerror = () => { db.close(); reject(req.error); };
     });
 }

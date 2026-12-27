@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { difference } from '../services/budgetDifference'
+import { useEffect, useState, useRef } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { customerApi } from '../api';
 import { useApp } from '../context/AppContext';
@@ -21,22 +22,28 @@ export default function BudgetDetail() {
         loadBudget();
     }, [id, shopSlug]);
 
+    const generation=useRef(0)
     const loadBudget = async () => {
+        const current=++generation.current
+        setBudget(null);setFilter('all');
+        setLoading(true);
         try {
             const data = await customerApi.getBudget(id!);
+            if(current!==generation.current)return;
             setBudget(data);
         } catch (err) {
+            if(current!==generation.current)return;
             console.error(err);
             navigate(`/${shopSlug}/budget`);
         } finally {
-            setLoading(false);
+            if(current===generation.current)setLoading(false);
         }
     };
 
     const formatPrice = (n: any) => {
         const val = parseFloat(n);
         if (isNaN(val)) return 'Rs. 0';
-        return `Rs. ${Math.round(Math.abs(val)).toLocaleString()}`;
+        return `Rs. ${Math.abs(val).toLocaleString('en-US',{maximumFractionDigits:2})}`;
     };
 
     const getItemStatus = (item: any): 'exceeded' | 'within' | 'near' | 'unused' => {
@@ -125,7 +132,7 @@ export default function BudgetDetail() {
             insights.push({ text: `${unused.length} items not purchased yet`, type: 'info' });
         }
 
-        const totalActual = items.reduce((acc: number, i: any) => acc + (parseFloat(i.actual_amount) || 0), 0);
+        const totalActual = items.reduce((acc: number, i: any) => acc + Math.round(Number(i.actual_amount)*100), 0)/100;
         const totalPlanned = parseFloat(budget.total_budget_amount) || 0;
         const now = new Date();
         if (budget.month === now.getMonth() + 1 && budget.year === now.getFullYear()) {
@@ -154,7 +161,8 @@ export default function BudgetDetail() {
     );
     if (!budget) return null;
 
-    const insights = generateInsights(budget);
+    const known=budget.actualAvailable===true;
+    const insights = known && budget.items?.some((i:any)=>Number(i.actual_amount)>0) ? generateInsights(budget) : [];
     const items = budget.items || [];
     const totalActual = items.reduce((acc: number, i: any) => acc + (parseFloat(i.actual_amount) || 0), 0);
     const totalPlanned = parseFloat(budget.total_budget_amount) || 0;
@@ -168,7 +176,7 @@ export default function BudgetDetail() {
         unused: items.filter((i: any) => getItemStatus(i) === 'unused').length,
     };
 
-    const filteredItems = filter === 'all'
+    const filteredItems = !known || filter === 'all'
         ? items
         : items.filter((i: any) => {
             const s = getItemStatus(i);
@@ -230,19 +238,19 @@ export default function BudgetDetail() {
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16, marginBottom: 16 }}>
                     <div>
                         <div style={{ fontSize: 11, opacity: 0.8, marginBottom: 2 }}>Total Budget</div>
-                        <div style={{ fontSize: 22, fontWeight: 800 }}>{formatPrice(totalPlanned)}</div>
+                        <div style={{ fontSize: 22, fontWeight: 800 }}>{formatPrice(totalPlanned)}</div><small>Plan {difference(items.reduce((sum:number,i:any)=>sum+Number(i.planned_total),0),totalPlanned)}</small>
                     </div>
                     <div style={{ textAlign: 'right' }}>
                         <div style={{ fontSize: 11, opacity: 0.8, marginBottom: 2 }}>Actual Spend</div>
-                        <div style={{ fontSize: 22, fontWeight: 800 }}>{formatPrice(totalActual)}</div>
+                        <div style={{ fontSize: 22, fontWeight: 800 }}>{known ? formatPrice(totalActual) : 'Unavailable'}</div>
                     </div>
                 </div>
 
                 {/* Progress */}
                 <div style={{ marginBottom: 12 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 6, opacity: 0.9 }}>
-                        <span>{Math.round(progress)}% Used</span>
-                        <span>{formatPrice(Math.abs(variance))} {variance >= 0 ? 'remaining' : 'over'}</span>
+                        <span>{known && totalPlanned ? Math.round(progress)+'% Used' : ''}</span>
+                        <span>{difference(known ? totalActual : null,totalPlanned)}</span>
                     </div>
                     <div style={{ height: 8, background: 'rgba(255,255,255,0.2)', borderRadius: 4, overflow: 'hidden' }}>
                         <div style={{
@@ -253,12 +261,13 @@ export default function BudgetDetail() {
                     </div>
                 </div>
 
+                {budget.partialActual!=null && <p>Posted online invoices only · {formatPrice(budget.partialActual)} · Excludes local purchases and unsynced returns</p>}
                 {/* Quick Stats */}
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                     <div style={{ background: 'rgba(255,255,255,0.15)', padding: '10px 12px', borderRadius: 'var(--radius-md)' }}>
-                        <div style={{ fontSize: 10, opacity: 0.8 }}>{variance >= 0 ? 'Savings' : 'Over Budget'}</div>
+                        <div style={{ fontSize: 10, opacity: 0.8 }}>{variance >= 0 ? 'Remaining' : 'Over Budget'}</div>
                         <div style={{ fontSize: 16, fontWeight: 800, color: variance >= 0 ? '#86EFAC' : '#FCA5A5' }}>
-                            {formatPrice(variance)}
+                            {known ? formatPrice(Math.abs(variance)) : 'Unavailable'}
                         </div>
                     </div>
                     <div style={{ background: 'rgba(255,255,255,0.15)', padding: '10px 12px', borderRadius: 'var(--radius-md)' }}>
@@ -304,7 +313,7 @@ export default function BudgetDetail() {
                     { key: 'exceeded' as const, label: 'Exceeded' },
                     { key: 'within' as const, label: 'Within' },
                     { key: 'unused' as const, label: 'Unused' },
-                ]).map(({ key, label }) => (
+                ]).filter(x=>known||x.key==='all').map(({ key, label }) => (
                     <button key={key} onClick={() => setFilter(key)}
                         style={{
                             padding: '6px 14px', borderRadius: 'var(--radius-full)', fontSize: 12, fontWeight: 600,
@@ -353,7 +362,7 @@ export default function BudgetDetail() {
                                                     fontSize: 10, fontWeight: 700, padding: '2px 8px',
                                                     borderRadius: 'var(--radius-full)',
                                                     background: getStatusBg(status), color: getStatusColor(status),
-                                                }}>{getStatusLabel(status)}</span>
+                                                }}>{known ? getStatusLabel(status) : 'Unavailable'}</span>
                                             </div>
                                             <div style={{ fontSize: 12, color: 'var(--text-muted)', display: 'flex', gap: 12 }}>
                                                 <span>Planned: {formatPrice(planned)} ({plannedQty} qty)</span>
@@ -361,10 +370,10 @@ export default function BudgetDetail() {
                                         </div>
                                         <div style={{ textAlign: 'right' }}>
                                             <div style={{ fontWeight: 700, fontSize: 14, color: getStatusColor(status) }}>
-                                                {formatPrice(actual)}
+                                                {known ? formatPrice(actual) : 'Unavailable'}
                                             </div>
                                             <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                                                {actualQty} qty
+                                                {actualQty ? actualQty+' qty' : ''}
                                             </div>
                                         </div>
                                     </div>

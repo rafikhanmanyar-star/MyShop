@@ -2,8 +2,10 @@ import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import { normalizeShopSlugForLookup } from '../utils/shopSlug.js';
 import { getDatabaseService } from './databaseService.js';
+import { readCoordinate } from '../utils/plainErrors.js';
 import { getCustomerIdentityService, assertMobilePasswordValid } from './customerIdentityService.js';
 import { sendTwilioSms } from './twilioSmsService.js';
+import { isCloud } from '../config/edition.js';
 
 const JWT_EXPIRY = '30d';
 
@@ -170,6 +172,28 @@ export class MobileCustomerService {
             rawTtl == null || rawTtl === ''
                 ? 30
                 : Math.min(10080, Math.max(5, Number.isFinite(parsedTtl) ? parsedTtl : 30));
+
+        if (isCloud()) {
+            // UAT26 CL-N5: in Cloud the platform provisions this row and the owner edits only the ordering rules; SMS
+            // provider credentials and the sign-up verification switch stay with MyShop support (no grant for them).
+            const rows = await this.db.query(
+                `UPDATE mobile_ordering_settings SET is_enabled = $2, minimum_order_amount = $3, delivery_fee = $4,
+                    free_delivery_above = $5, max_delivery_radius_km = $6, auto_confirm_orders = $7,
+                    order_acceptance_start = $8, order_acceptance_end = $9, estimated_delivery_minutes = $10,
+                    rider_assignment_mode = $11, pending_reservation_ttl_minutes = $12, updated_at = NOW()
+                  WHERE tenant_id = $1 RETURNING *`,
+                [tenantId, data.is_enabled ?? false, data.minimum_order_amount ?? 0, data.delivery_fee ?? 0,
+                    data.free_delivery_above ?? null, data.max_delivery_radius_km ?? null, data.auto_confirm_orders ?? false,
+                    data.order_acceptance_start ?? '09:00', data.order_acceptance_end ?? '21:00', data.estimated_delivery_minutes ?? 60,
+                    riderMode, pendingReservationTtl]
+            );
+            if (!rows.length) {
+                const err: any = new Error('Online ordering is not set up for this shop yet. Ask MyShop support to set it up.');
+                err.statusCode = 409;
+                throw err;
+            }
+            return rows[0];
+        }
 
         let twilioAuthToken = ex.twilio_auth_token ?? null;
         if (Object.prototype.hasOwnProperty.call(data, 'twilio_auth_token')) {
@@ -674,6 +698,8 @@ export class MobileCustomerService {
         lat?: number;
         lng?: number;
     }) {
+        const lat = readCoordinate(data.lat, 'lat') ?? null; // uat.29 R-4: checked before the write
+        const lng = readCoordinate(data.lng, 'lng') ?? null;
         await this.db.execute(
             `UPDATE mobile_customers
        SET name = COALESCE($1, name),
@@ -688,7 +714,7 @@ export class MobileCustomerService {
        WHERE tenant_id = $9 AND id = $10`,
             [
                 data.name, data.email, data.address_line1, data.address_line2,
-                data.city, data.postal_code, data.lat, data.lng,
+                data.city, data.postal_code, lat, lng,
                 tenantId, customerId,
             ]
         );

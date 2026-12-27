@@ -8,10 +8,18 @@ export type ReportCatalogEntry = {
 };
 
 export type ReportDataResponse = {
-  meta: { category: string; reportSlug: string; limit: number; offset: number };
+  rowKinds?: ('detail'|'total')[];
+  grossProfit?:number;
+  accountsByLine?:Record<string,{id:string;code:string;name:string;amount:number}[]>;
+  interims?:(import('../../../server/shared/interim').Interim|null)[];
+  rowRefs?:(string|null)[];
+  closingIds?:(string|null)[];
+  meta: { shop?:string; scope?:string; category: string; reportSlug: string; limit: number; offset: number };
   columns: string[];
   rows: (string | number | null)[][];
   total: number;
+  /** Caveats shown under the table (WP-20: approximate category history before the upgrade). */
+  notes?: string[];
 };
 
 export type ExportJobResponse = {
@@ -25,6 +33,7 @@ export type ExportJobResponse = {
 };
 
 export type AuditSummaryResponse = {
+  checksComplete:boolean;
   voidTransactions: { count: number; trend: string };
   cancelledInvoices: { count: number; trend: string };
   discountAudit: { linesWithDiscount: number };
@@ -38,11 +47,14 @@ export interface ExecutiveSummaryResponse {
   kpis: {
     totalSales: number;
     netSales: number;
-    netProfit: number;
-    grossMarginPct: number;
+    lineCost?:number|null;
+    netProfit: number|null;
+    grossMarginPct: number|null;
     discounts: number;
     taxes: number;
     expenses: number;
+    /** uat.32: posted stock losses less gains (51002), whole shop only; null with a branch filter. */
+    stockLosses?: number | null;
     refunds: number;
     cashInHand: number | null;
     receivables: number | null;
@@ -58,6 +70,16 @@ export interface ExecutiveSummaryResponse {
 }
 
 export const reportsApi = {
+  trace(category:string,slug:string,ref:string,from:string,to:string,branch:string|null,signal:AbortSignal){
+    const q=new URLSearchParams({trace:ref,from,to});
+    if(branch)q.set('branchId',branch);
+    return apiClient.get<any>('/shop/reports/data/'+category+'/'+slug+'?'+q,undefined,signal);
+  },
+  savedClosing(id:string,from:string,to:string,branch:string|null,signal:AbortSignal){
+    const q=new URLSearchParams({closingId:id,from,to});
+    if(branch)q.set('branchId',branch);
+    return apiClient.get<any>('/shop/reports/data/cash_shift/shift-closing-z-report?'+q,undefined,signal);
+  },
   catalog() {
     return apiClient.get<{ items: ReportCatalogEntry[] }>('/shop/reports/catalog');
   },
@@ -69,6 +91,10 @@ export const reportsApi = {
     branchId?: string | null;
     limit?: number;
     offset?: number;
+    complete?:boolean;
+    signal?:AbortSignal;
+    /** UAT25 I-03: read the whole shop even when a branch is selected (the Accounting overview is shop-wide). */
+    shopWide?: boolean;
   }) {
     const q = new URLSearchParams({
       from: params.from,
@@ -76,9 +102,14 @@ export const reportsApi = {
       limit: String(params.limit ?? 100),
       offset: String(params.offset ?? 0),
     });
+    if(params.complete)q.set('complete','1');
     if (params.branchId) q.set('branchId', params.branchId);
+    if (params.shopWide && !params.branchId) {
+      return apiClient.getWithoutBranch<ReportDataResponse>(
+        `/shop/reports/data/${encodeURIComponent(params.category)}/${encodeURIComponent(params.slug)}?${q.toString()}`);
+    }
     return apiClient.get<ReportDataResponse>(
-      `/shop/reports/data/${encodeURIComponent(params.category)}/${encodeURIComponent(params.slug)}?${q.toString()}`
+      `/shop/reports/data/${encodeURIComponent(params.category)}/${encodeURIComponent(params.slug)}?${q.toString()}`,undefined,params.signal
     );
   },
   queueReportExport(body: {
@@ -99,6 +130,7 @@ export const reportsApi = {
     return apiClient.getBlob(`/shop/reports/exports/${encodeURIComponent(id)}/download`);
   },
   executiveSummary(params: {
+    explicitStore?: boolean;
     from: string;
     to: string;
     branchId?: string | null;
@@ -132,6 +164,7 @@ export const reportsApi = {
     add('userId', params.userId ?? undefined);
     add('paymentMethod', params.paymentMethod ?? undefined);
     add('search', params.search ?? undefined);
+    if(params.explicitStore)return apiClient.getExecutiveReport<ExecutiveSummaryResponse>(q.toString(),params.branchId||null);
     return apiClient.get<ExecutiveSummaryResponse>(`/shop/reports/executive-summary?${q.toString()}`);
   },
   listSaved() {

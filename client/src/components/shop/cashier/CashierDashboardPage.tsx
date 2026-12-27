@@ -1,4 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { Link } from 'react-router-dom';
+import { IS_STANDALONE, hasFeature } from '../../../config/edition';
+import { lanApi } from '../../../services/lanApi';
 import {
   Wallet,
   ShoppingCart,
@@ -29,6 +32,15 @@ export default function CashierDashboardPage() {
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
   const [closeModalOpen, setCloseModalOpen] = useState(false);
+  // WP-05-2/7 (Network): the shift opens on this PC's own terminal, which the server derives from the approved device.
+  // There is no location or terminal to choose; a PC that is not an approved counter cannot open one.
+  const network = hasFeature('lanPairing');
+  const [device, setDevice] = useState<{ terminalId: string; terminalName: string } | null | 'unapproved' | 'loading'>(network ? 'loading' : null);
+  useEffect(() => {
+    if (!network) return;
+    lanApi.me().then((d) => setDevice({ terminalId: d.terminalId, terminalName: d.terminalName })).catch(() => setDevice('unapproved'));
+  }, [network, isOnline]);
+  const deviceTerminal = device && typeof device === 'object' ? device : null;
 
   const loadBranches = useCallback(() => {
     const tenantId = getTenantId();
@@ -94,10 +106,14 @@ export default function CashierDashboardPage() {
 
   const handleStartShift = async (e: React.FormEvent) => {
     e.preventDefault();
-    const terminalId = startForm.terminalId.trim();
+    const terminalId = network ? deviceTerminal?.terminalId ?? '' : startForm.terminalId.trim();
     const openingCash = parseFloat(startForm.openingCash);
-    if (!startForm.branchId || !terminalId || isNaN(openingCash) || openingCash < 0) {
-      setStartError('Select location, terminal, and enter opening cash amount.');
+    if (network && !terminalId) {
+      setStartError('This computer is not an approved counter. Ask the owner to approve it in Settings › Terminals & network.');
+      return;
+    }
+    if ((!network && (!startForm.branchId || !terminalId)) || isNaN(openingCash) || openingCash < 0) {
+      setStartError(network ? 'Count the drawer and enter the opening cash.' : 'Select location, terminal, and enter opening cash amount.');
       return;
     }
     setStartError(null);
@@ -159,10 +175,22 @@ export default function CashierDashboardPage() {
             </div>
             <div>
               <h1 className="text-xl font-bold text-foreground">Start your shift</h1>
-              <p className="text-sm text-muted-foreground">Enter opening cash and confirm terminal</p>
+              <p className="text-sm text-muted-foreground">{network ? 'Count the drawer and enter the opening cash' : 'Enter opening cash and confirm terminal'}</p>
             </div>
           </div>
           <form onSubmit={handleStartShift} className="space-y-5">
+            {network ? (
+              <div className="rounded-xl border border-border bg-surface-1 px-4 py-3" data-testid="myshift-device-terminal">
+                <p className="text-sm font-medium text-foreground">Counter</p>
+                {device === 'loading' ? (
+                  <p className="text-sm text-muted-foreground">Checking this computer…</p>
+                ) : deviceTerminal ? (
+                  <p className="text-base font-semibold text-foreground">{deviceTerminal.terminalName} <span className="text-xs font-normal text-muted-foreground">— this computer</span></p>
+                ) : (
+                  <p role="alert" className="text-sm text-rose-600">This computer is not an approved counter, so it cannot open a shift. Ask the owner to approve it in Settings › Terminals &amp; network.</p>
+                )}
+              </div>
+            ) : (<>
             <div>
               <label className="block text-sm font-medium text-foreground mb-1">Location</label>
               <select
@@ -202,6 +230,7 @@ export default function CashierDashboardPage() {
                 <p className="mt-1 text-xs text-muted-foreground">No terminals at this location. Ask admin to add a terminal in Multi-Store.</p>
               )}
             </div>
+            </>)}
             <div>
               <label className="block text-sm font-medium text-foreground mb-1">Opening cash (amount in drawer)</label>
               <input
@@ -220,7 +249,7 @@ export default function CashierDashboardPage() {
             )}
             <button
               type="submit"
-              disabled={starting || !isOnline}
+              disabled={starting || !isOnline || (network && !deviceTerminal)}
               className="w-full py-3 rounded-xl bg-indigo-600 text-white font-semibold hover:bg-indigo-700 disabled:opacity-50"
             >
               {starting ? 'Starting…' : isOnline ? 'Start shift' : 'Start shift (offline)'}
@@ -235,7 +264,7 @@ export default function CashierDashboardPage() {
     <div className="space-y-8">
       {!isOnline && (
         <div className="p-3 rounded-xl bg-amber-50 text-amber-800 text-sm border border-amber-200">
-          Offline — Connect to the internet to close your shift or refresh stats.
+          {IS_STANDALONE ? "Can't reach the MyShop service — your shift can be closed and its figures refreshed when it answers again." : 'Offline — Connect to the internet to close your shift or refresh stats.'}
         </div>
       )}
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -243,12 +272,13 @@ export default function CashierDashboardPage() {
           <h1 className="text-2xl font-bold text-foreground">My shift</h1>
           <p className="text-muted-foreground text-sm">
             Started {new Date(currentShift.opening_time).toLocaleString()}
-            {currentShift.terminal_id && terminals.length && (
-              <> · {terminals.find((t) => t.id === currentShift.terminal_id)?.name || currentShift.terminal_id}</>
+            {currentShift.terminal_id && (
+              <> · {(deviceTerminal?.terminalId === currentShift.terminal_id ? deviceTerminal.terminalName : null) ?? terminals.find((t) => t.id === currentShift.terminal_id)?.name ?? currentShift.terminal_id}</>
             )}
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <Link to="/pos" className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-brand text-brand-fg font-semibold shadow-brand hover:bg-brand-hover" data-testid="myshift-go-pos">Go to POS</Link>
           <button
             type="button"
             onClick={() => { refreshCurrentShift(); loadStats(); }}
@@ -264,7 +294,7 @@ export default function CashierDashboardPage() {
             className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-rose-100 text-rose-700 font-semibold hover:bg-rose-200 disabled:opacity-50"
           >
             <LogOut className="w-5 h-5" />
-            Close terminal
+            Close my shift
           </button>
         </div>
       </div>
@@ -306,7 +336,7 @@ export default function CashierDashboardPage() {
               <p className="text-2xl font-bold text-foreground">
                 {CURRENCY} {Number(stats.expectedCash).toFixed(2)}
               </p>
-              <p className="text-xs text-muted-foreground">Opening + Cash sales − Refunds − Expenses</p>
+              <p className="text-xs text-muted-foreground">Opening + Cash sales {stats.riderCashReceived ? '+ Cash Received from Riders ' : ''}− Refunds − Expenses</p>
             </div>
             <div className="bg-card rounded-2xl border border-border p-5 shadow-sm">
               <div className="flex items-center gap-3 mb-2">
@@ -326,9 +356,10 @@ export default function CashierDashboardPage() {
               <h3 className="font-semibold text-foreground mb-4">Payment breakdown</h3>
               <ul className="space-y-2 text-sm">
                 <li className="flex justify-between">
-                  <span className="text-muted-foreground">Cash</span>
+                  <span className="text-muted-foreground">Cash sales</span>
                   <span className="font-medium">{CURRENCY} {Number(stats.cashCollected).toFixed(2)}</span>
                 </li>
+                {!!stats.riderCashReceived && <li className="flex justify-between"><span>Cash Received from Riders</span><span>{CURRENCY} {stats.riderCashReceived.toFixed(2)}</span></li>}
                 <li className="flex justify-between">
                   <span className="text-muted-foreground">Card</span>
                   <span className="font-medium">{CURRENCY} {Number(stats.cardCollected).toFixed(2)}</span>
@@ -371,6 +402,7 @@ export default function CashierDashboardPage() {
             opening_cash: currentShift.opening_cash,
             expectedCash: stats.expectedCash,
             cashCollected: stats.cashCollected,
+            riderCashReceived: stats.riderCashReceived,
             totalRefundAmount: stats.totalRefundAmount,
             pettyCashUsed: stats.pettyCashUsed,
             totalSales: stats.totalSales,

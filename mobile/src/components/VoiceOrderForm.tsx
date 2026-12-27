@@ -1,3 +1,4 @@
+import {hybrid,canPlaceVoice} from '../services/channel';
 import { useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
@@ -20,7 +21,7 @@ export default function VoiceOrderForm({ requireLogin = true, onSwitchToCart, co
     const { state, showToast } = useApp();
     const online = useOnline();
 
-    const voiceEnabled = state.settings?.voice_ordering_enabled !== false;
+    const voiceEnabled = canPlaceVoice(state.settings?.voice_ordering_enabled);
     const maxSeconds = state.settings?.max_voice_recording_seconds ?? 120;
 
     const [recording, setRecording] = useState<VoiceRecorderResult | null>(null);
@@ -35,7 +36,7 @@ export default function VoiceOrderForm({ requireLogin = true, onSwitchToCart, co
     const [apiEnabled, setApiEnabled] = useState<boolean | null>(null);
 
     useEffect(() => {
-        if (!state.isLoggedIn) return;
+        if (!state.isLoggedIn || hybrid()) return;
         voiceOrderApi.getSettings().then((s: { enabled?: boolean; maxRecordingSeconds?: number }) => {
             setApiEnabled(!!s.enabled);
             setSettingsLoaded(true);
@@ -139,6 +140,8 @@ export default function VoiceOrderForm({ requireLogin = true, onSwitchToCart, co
             setUploadPct(null);
         }
     };
+
+    if (hybrid()) return <p role="status">Voice order conversion is unavailable at this shop. Use the product cart to place an order.</p>;
 
     if (requireLogin && !state.isLoggedIn) {
         return (

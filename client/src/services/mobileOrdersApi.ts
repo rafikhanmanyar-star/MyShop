@@ -1,6 +1,7 @@
 import { apiClient } from './apiClient';
 
 export interface MobileOrder {
+    trip?:{state:string;stage?:string;assignment?:string;picked?:number;onWay?:number;arrived?:number;ended:boolean};
     id: string;
     /** Mobile app customer record (for shop actions such as password reset). */
     customer_id?: string;

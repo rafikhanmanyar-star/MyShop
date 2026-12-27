@@ -1,5 +1,6 @@
 import { getDatabaseService } from './databaseService.js';
 import { getMobileOrderService } from './mobileOrderService.js';
+import { verifyDeliveryCode, DeliveryCodeRefused } from './deliveryCode.js';
 import { haversineDistanceKm } from '../utils/haversine.js';
 
 function safeNum(v: any): number {
@@ -279,6 +280,8 @@ export class RiderDeliveryService {
         );
         if (chk.length === 0) throw new Error('Delivery task not found');
         const st = chk[0].status;
+        // UAT26 CL-replay: a repeated confirmation says plainly that the order is already delivered (nothing is posted again).
+        if (st === 'DELIVERED') throw new Error('This order is already delivered. Nothing was changed.');
         if (st !== 'PICKED' && st !== 'ON_THE_WAY') {
             throw new Error('Mark the order as picked before completing delivery.');
         }
@@ -286,40 +289,51 @@ export class RiderDeliveryService {
         const pm = String(chk[0].payment_method || '').toLowerCase();
         const isCod = pm.includes('cod') || pm === 'cash' || pm === '';
         const expected = safeNum(chk[0].grand_total);
-        const collected =
-            opts?.codCollected != null && Number.isFinite(Number(opts.codCollected))
-                ? Number(opts.codCollected)
-                : isCod
-                  ? expected
-                  : null;
+        const collected = isCod ? opts?.codCollected ?? null : null;
+        if (isCod && (collected === null || !Number.isFinite(collected) || collected < 0 ||
+            !Number.isSafeInteger(Math.round(collected * 100)) || Number(collected.toFixed(2)) !== collected)) {
+            throw new Error('Explicit COD amount required.');
+        }
+        // UAT25 D-05: the customer's delivery code is the proof. Free-text signature or photo cannot prove receipt and
+        // is not accepted on its own. The code is checked on the server before anything is posted.
+        if (opts?.proofType !== 'otp') {
+            throw new DeliveryCodeRefused('Enter the 8-digit delivery code from the customer.', 'CODE_REQUIRED');
+        }
+        await verifyDeliveryCode(this.db, tenantId, riderId, mobileOrderId, opts?.proofData);
 
-        await this.db.query(
-            `UPDATE delivery_orders
-       SET status = 'DELIVERED', delivered_at = NOW(), updated_at = NOW(),
-           cod_expected = COALESCE(cod_expected, $4),
-           cod_collected = $5,
-           delivery_proof_type = $6,
-           delivery_proof_data = $7
-       WHERE tenant_id = $1 AND rider_id = $2 AND order_id = $3`,
-            [
-                tenantId,
-                riderId,
-                mobileOrderId,
-                isCod ? expected : null,
-                collected,
-                opts?.proofType || null,
-                opts?.proofData || null,
-            ]
-        );
-
-        const m = getMobileOrderService();
-        await m.updateOrderStatus(tenantId, mobileOrderId, 'Delivered', 'rider', 'rider');
-
-        await this.db.query(
-            `UPDATE riders SET status = 'AVAILABLE', updated_at = NOW() WHERE id = $1 AND tenant_id = $2`,
-            [riderId, tenantId]
-        );
-
+        await getMobileOrderService().updateOrderStatus(tenantId, mobileOrderId, 'Delivered', 'rider', 'rider', undefined, undefined, async client => {
+            const changed = await client.query(
+                `UPDATE delivery_orders
+           SET status = 'DELIVERED', delivered_at = NOW(), updated_at = NOW(),
+               cod_expected = COALESCE(cod_expected, $4),
+               cod_collected = $5,
+               delivery_proof_type = $6,
+               delivery_proof_data = $7,
+               delivery_code = NULL
+           WHERE tenant_id = $1 AND rider_id = $2 AND order_id = $3 AND status IN ('PICKED','ON_THE_WAY') RETURNING id`,
+                [
+                    tenantId,
+                    riderId,
+                    mobileOrderId,
+                    isCod ? expected : null,
+                    collected,
+                    'otp',
+                    'customer code verified',
+                ]
+            );
+            if (!changed.length) throw new Error('Delivery is no longer active.');
+            const remaining = await client.query(
+                `SELECT COUNT(*)::int AS n FROM delivery_orders
+           WHERE tenant_id = $1 AND rider_id = $2 AND status NOT IN ('DELIVERED', 'FAILED')`,
+                [tenantId, riderId]
+            );
+            if ((remaining[0]?.n ?? 0) === 0) {
+                await client.query(
+                    `UPDATE riders SET status = 'AVAILABLE', updated_at = NOW() WHERE id = $1 AND tenant_id = $2`,
+                    [riderId, tenantId]
+                );
+            }
+        });
         return { ok: true };
     }
 
@@ -332,35 +346,38 @@ export class RiderDeliveryService {
         const reason = String(body.reason || '').trim();
         if (!reason) throw new Error('Failure reason is required.');
 
-        const res = await this.db.query(
-            `UPDATE delivery_orders
-       SET status = 'FAILED', failed_at = NOW(), failed_reason = $4, failed_notes = $5,
-           delivery_proof_type = 'failed_photo', delivery_proof_data = $6, updated_at = NOW()
-       WHERE tenant_id = $1 AND rider_id = $2 AND order_id = $3
-         AND status IN ('ASSIGNED', 'PICKED', 'ON_THE_WAY')
-       RETURNING id`,
-            [
-                tenantId,
-                riderId,
-                mobileOrderId,
-                reason,
-                body.notes?.trim() || null,
-                body.proofData || null,
-            ]
-        );
-        if (res.length === 0) throw new Error('Cannot mark this delivery as failed.');
-
-        const remaining = await this.db.query(
-            `SELECT COUNT(*)::int AS n FROM delivery_orders
-       WHERE tenant_id = $1 AND rider_id = $2 AND status NOT IN ('DELIVERED', 'FAILED')`,
-            [tenantId, riderId]
-        );
-        if ((remaining[0]?.n ?? 0) === 0) {
-            await this.db.execute(
-                `UPDATE riders SET status = 'AVAILABLE', updated_at = NOW() WHERE id = $1 AND tenant_id = $2`,
-                [riderId, tenantId]
+        // A failed attempt is not physical receipt. Preserve the hold and the
+        // failed task until staff inspect the goods and close the order.
+        await this.db.transaction(async (client: any) => {
+            const res = await client.query(
+                `UPDATE delivery_orders
+           SET status = 'FAILED', failed_at = NOW(), failed_reason = $4, failed_notes = $5,
+               delivery_proof_type = 'failed_photo', delivery_proof_data = $6, updated_at = NOW()
+           WHERE tenant_id = $1 AND rider_id = $2 AND order_id = $3
+             AND status IN ('ASSIGNED', 'PICKED', 'ON_THE_WAY')
+           RETURNING id`,
+                [
+                    tenantId,
+                    riderId,
+                    mobileOrderId,
+                    reason,
+                    body.notes?.trim() || null,
+                    body.proofData || null,
+                ]
             );
-        }
+            if (res.length === 0) throw new Error('Cannot mark this delivery as failed.');
+            const remaining = await client.query(
+                `SELECT COUNT(*)::int AS n FROM delivery_orders
+           WHERE tenant_id = $1 AND rider_id = $2 AND status NOT IN ('DELIVERED', 'FAILED')`,
+                [tenantId, riderId]
+            );
+            if ((remaining[0]?.n ?? 0) === 0) {
+                await client.query(
+                    `UPDATE riders SET status = 'AVAILABLE', updated_at = NOW() WHERE id = $1 AND tenant_id = $2`,
+                    [riderId, tenantId]
+                );
+            }
+        });
         return { ok: true };
     }
 
@@ -371,12 +388,12 @@ export class RiderDeliveryService {
         );
         const counts = await this.db.query(
             `SELECT
-         SUM(CASE WHEN status = 'ASSIGNED' AND accepted_at IS NULL THEN 1 ELSE 0 END)::int AS assigned_pending,
-         SUM(CASE WHEN status = 'ASSIGNED' AND accepted_at IS NOT NULL THEN 1 ELSE 0 END)::int AS pickup_pending,
-         SUM(CASE WHEN status IN ('PICKED', 'ON_THE_WAY') THEN 1 ELSE 0 END)::int AS deliveries_pending,
-         SUM(CASE WHEN status = 'DELIVERED' AND delivered_at >= CURRENT_DATE THEN 1 ELSE 0 END)::int AS delivered_today,
-         SUM(CASE WHEN status = 'DELIVERED' AND delivered_at >= CURRENT_DATE THEN COALESCE(cod_collected, cod_expected, 0) ELSE 0 END)::numeric AS cod_collected_today,
-         SUM(CASE WHEN status IN ('PICKED', 'ON_THE_WAY', 'ASSIGNED') AND accepted_at IS NOT NULL
+         SUM(CASE WHEN d.status = 'ASSIGNED' AND d.accepted_at IS NULL THEN 1 ELSE 0 END)::int AS assigned_pending,
+         SUM(CASE WHEN d.status = 'ASSIGNED' AND d.accepted_at IS NOT NULL THEN 1 ELSE 0 END)::int AS pickup_pending,
+         SUM(CASE WHEN d.status IN ('PICKED', 'ON_THE_WAY') THEN 1 ELSE 0 END)::int AS deliveries_pending,
+         SUM(CASE WHEN d.status = 'DELIVERED' AND d.delivered_at >= CURRENT_DATE THEN 1 ELSE 0 END)::int AS delivered_today,
+         SUM(CASE WHEN d.status = 'DELIVERED' AND d.delivered_at >= CURRENT_DATE THEN COALESCE(cod_collected, 0) ELSE 0 END)::numeric AS cod_collected_today,
+         SUM(CASE WHEN d.status IN ('PICKED', 'ON_THE_WAY', 'ASSIGNED') AND d.accepted_at IS NOT NULL
            AND (
              LOWER(COALESCE(o.payment_method, '')) LIKE '%cod%'
              OR LOWER(COALESCE(o.payment_method, '')) IN ('cash', '')
@@ -434,7 +451,7 @@ export class RiderDeliveryService {
             if (r.status === 'DELIVERED') {
                 const deliveredAt = r.delivered_at ? new Date(r.delivered_at) : null;
                 if (deliveredAt && deliveredAt.toDateString() === new Date().toDateString()) {
-                    collectedToday += collected ?? expected;
+                    collectedToday += collected ?? 0;
                 }
             } else {
                 pending += expected;

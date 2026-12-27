@@ -1,8 +1,10 @@
+import {riderScope} from '../lib/hybrid';
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 
 export type OfflineAction = {
   id: string;
+  owner?: string;
   type: 'accept' | 'picked' | 'onTheWay' | 'arrived' | 'delivered' | 'failed' | 'location';
   orderId?: string;
   body?: Record<string, unknown>;
@@ -29,7 +31,7 @@ export const useOfflineStore = create<OfflineState>()(
           queue: [
             ...s.queue,
             {
-              ...action,
+              ...action, owner:riderScope(),
               id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
               createdAt: new Date().toISOString(),
               retries: 0,
@@ -38,8 +40,8 @@ export const useOfflineStore = create<OfflineState>()(
         })),
       dequeue: (id) => set((s) => ({ queue: s.queue.filter((a) => a.id !== id) })),
       setCachedOrders: (bucket, data) =>
-        set((s) => ({ cachedOrders: { ...s.cachedOrders, [bucket]: data } })),
-      getCachedOrders: (bucket) => get().cachedOrders[bucket] ?? null,
+        set((s) => ({ cachedOrders: { ...s.cachedOrders, [riderScope()+bucket]: data } })),
+      getCachedOrders: (bucket) => get().cachedOrders[riderScope()+bucket] ?? null,
     }),
     { name: 'rider_offline_v1' }
   )

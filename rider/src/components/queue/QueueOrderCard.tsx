@@ -25,8 +25,10 @@ export function QueueOrderCard({ order, tab, onOpen, onAccept }: Props) {
       <p className="r-queue-card__addr">{order.delivery_address || 'No address'}</p>
       <div className="r-queue-card__meta">
         {order.distance_km != null ? <span>📍 {order.distance_km} km</span> : null}
-        {order.item_count != null ? <span>📦 {order.item_count} items</span> : null}
-        {isCod ? <span className="r-badge r-badge--cod">{formatPkr(order.grand_total)} COD</span> : null}
+        {order.item_count != null ? <span>📦 {order.item_count} {order.unit_count == null
+          ? (order.item_count===1?'item':'items')
+          : <>{order.item_count===1?'line':'lines'} · {order.unit_count} {order.unit_count===1?'unit':'units'}</>}</span> : null}
+        {isCod ? <span className="r-badge r-badge--cod">{order.unit_count!=null && tab==='completed' ? <>Order value {formatPkr(order.grand_total)}{order.cod_collected!=null && <> · Collected {formatPkr(order.cod_collected)}</>}</> : <>{formatPkr(order.grand_total)} COD</>}</span> : null}
       </div>
       {showAccept && onAccept ? (
         <button

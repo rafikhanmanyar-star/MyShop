@@ -3,6 +3,7 @@ import { useAuth } from './AuthContext';
 import { shopApi } from '../services/shopApi';
 import { getAppContext, setAppContext } from '../services/appContext';
 import { apiClient } from '../services/apiClient';
+import { BRANCH_INVALID_EVENT } from '../services/contextEvents';
 
 interface BranchContextType {
   branches: { id: string; name: string; code?: string }[];
@@ -54,6 +55,13 @@ export function BranchProvider({ children }: { children: React.ReactNode }) {
     window.addEventListener('branch-changed', handler);
     return () => window.removeEventListener('branch-changed', handler);
   }, []);
+
+  // The saved branch was found not to belong to this shop and was dropped (services/apiClient.ts, services/businessContext.ts).
+  useEffect(() => {
+    const onInvalid = () => { setSelectedBranchIdState(null); void loadBranches(); };
+    window.addEventListener(BRANCH_INVALID_EVENT, onInvalid);
+    return () => window.removeEventListener(BRANCH_INVALID_EVENT, onInvalid);
+  }, [loadBranches]);
 
   const setBranch = useCallback((branchId: string) => {
     setAppContext({ branch_id: branchId, selected_by_qr: false });

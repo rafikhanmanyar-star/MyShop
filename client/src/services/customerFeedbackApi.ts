@@ -1,4 +1,4 @@
-import { apiClient } from './apiClient';
+import { apiClient, CLIENT_HEADER } from './apiClient';
 
 export type FeedbackStatus = 'submitted' | 'under_review' | 'responded' | 'resolved';
 export type FeedbackPriority = 'low' | 'normal' | 'high' | 'urgent';
@@ -19,7 +19,7 @@ export interface CustomerFeedbackItem {
     overall_rating?: number | null;
     delivery_rating?: number | null;
     product_quality_rating?: number | null;
-    product_request?: {
+    product_request?: { quantity?:string | number; unit?:string; pack?:string;
         product_name?: string;
         brand?: string;
         category?: string;
@@ -74,7 +74,7 @@ export const customerFeedbackApi = {
         const token = localStorage.getItem('token');
         const res = await fetch('/api/shop/customer-feedback/upload-attachment', {
             method: 'POST',
-            headers: token ? { Authorization: `Bearer ${token}` } : {},
+            headers: { ...CLIENT_HEADER, ...(token ? { Authorization: `Bearer ${token}` } : {}) },
             body: form,
         });
         const data = await res.json();

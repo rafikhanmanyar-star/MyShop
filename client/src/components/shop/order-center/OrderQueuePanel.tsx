@@ -22,7 +22,7 @@ interface Props {
 }
 
 export function OrderQueuePanel({ selectedKey, onSelect }: Props) {
-    const { items, counts, loading, filter, search, setFilter, setSearch, refreshQueue, sseConnected } =
+    const { hybrid,items, counts, loading, filter, search, setFilter, setSearch, refreshQueue, sseConnected } =
         useOrderCenter();
     const countFor = (f: OrderCenterQueueFilter) => counts[f] ?? 0;
 
@@ -55,7 +55,7 @@ export function OrderQueuePanel({ selectedKey, onSelect }: Props) {
                 </div>
             </div>
             <div className="flex gap-1 p-2 overflow-x-auto border-b border-slate-100 dark:border-slate-800 shrink-0 scrollbar-thin">
-                {FILTERS.map((f) => (
+                {FILTERS.filter(f=>!hybrid||!['voice_pending','ready','unpaid'].includes(f)).map((f) => (
                     <button
                         key={f}
                         type="button"

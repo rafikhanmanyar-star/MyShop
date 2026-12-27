@@ -1,3 +1,4 @@
+import { validPoint, withinDeliveryRadius } from '../../../server/shared/deliveryArea';
 /**
  * Validates whether a customer pin falls within a shop branch delivery radius.
  * Client-side UX guard — server remains authoritative (mobileOrderBranchRouting).
@@ -9,7 +10,8 @@ import type { DeliveryRangeValidationInput, DeliveryRangeValidationResult } from
 export function validateDeliveryRange(input: DeliveryRangeValidationInput): DeliveryRangeValidationResult {
     const unit = input.unit ?? 'km';
     const distanceKm = distanceBetween(input.customer, input.branch, 'km');
-    const withinRange = distanceKm <= input.maxRadiusKm;
+    const withinRange = validPoint(input.customer.latitude, input.customer.longitude) &&
+        validPoint(input.branch.latitude, input.branch.longitude) && withinDeliveryRadius(distanceKm, input.maxRadiusKm);
     const maxLabel = formatDistance(input.maxRadiusKm, unit);
     const distLabel = formatDistance(distanceKm, unit);
 

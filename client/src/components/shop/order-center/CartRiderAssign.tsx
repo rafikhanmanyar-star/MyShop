@@ -161,3 +161,16 @@ export async function fetchRidersOverview(): Promise<PosRidersOverview | null> {
         return null;
     }
 }
+
+export function HybridRiderAssign({o,busy,decide}:{
+  o:import('../../../services/hybridOrderCenter').Ticket;
+  busy:boolean;
+  decide:(order:import('../../../services/hybridOrderCenter').Ticket,action:string,details:object)=>Promise<void>;
+}){
+  return <form className="flex gap-2 flex-wrap" onSubmit={e=>{e.preventDefault();decide(o,'assign',{assignment:crypto.randomUUID(),rider:new FormData(e.currentTarget).get('rider')})}}>
+            {o.contact?<select required name="rider" aria-label="Rider" className="border p-2" defaultValue="">
+              <option value="">Select rider</option>
+              {o.contact.riders.map(r=><option key={r.id} value={r.id}>{r.name}</option>)}
+            </select>:<input name="rider" placeholder="Rider ID" required pattern="[a-zA-Z0-9_\\-]+" className="border p-2"/>}
+            <button className="rounded-lg bg-primary-600 text-white px-3 py-2" disabled={busy}>Assign rider</button></form>;
+}

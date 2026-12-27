@@ -3,12 +3,16 @@ import { POSPaymentMethod } from '../types/pos';
 /** Chart-of-accounts entries that can fund supplier payments, expenses, POS receipts, etc. */
 
 export type PayFromAccountOption = {
+  funding_id?: string;
+  funding_type?: string;
   id: string;
   name: string;
   code?: string;
 };
 
 type RawAccount = {
+  funding_id?: string;
+  funding_type?: string;
   id: string;
   name: string;
   code?: string;
@@ -68,7 +72,7 @@ export function filterPayFromChartAccounts(
       if (isCashOrBankAssetCode(code)) return true;
       return true;
     })
-    .map((a) => ({ id: a.id, name: a.name, code: a.code }))
+    .map((a) => ({ id: a.id, name: a.name, code: a.code, funding_id:a.funding_id, funding_type:a.funding_type }))
     .sort(
       (a, b) =>
         (a.code || '').localeCompare(b.code || '') || a.name.localeCompare(b.name)

@@ -22,7 +22,10 @@ export default defineConfig(({ command, mode }) => {
     command === 'build' &&
     (process.env.VITE_ELECTRON_BUILD === '1' || mode === 'cloud');
 
-  const disablePwa = useRelativeAssetBase;
+  /** Standalone (offline/LAN) edition: UI is served by the local API — no service worker, no API caching. */
+  const isStandalone = mode === 'standalone' || env.VITE_MYSHOP_EDITION === 'standalone';
+
+  const disablePwa = useRelativeAssetBase || isStandalone;
 
   return {
     plugins: [
@@ -87,7 +90,8 @@ export default defineConfig(({ command, mode }) => {
           navigateFallback: 'index.html',
           navigateFallbackAllowlist: [/^\//],
           navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//],
-          runtimeCaching: [
+          // Keep the shell precache, but never replay a previous shop's API or upload responses.
+          runtimeCaching: !isStandalone ? [] : [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
@@ -105,6 +109,12 @@ export default defineConfig(({ command, mode }) => {
                 expiration: { maxEntries: 10, maxAgeSeconds: 60 * 60 * 24 * 365 },
                 cacheableResponse: { statuses: [0, 200] },
               },
+            },
+            {
+              // CB-2: event streams never end, so caching them (NetworkFirst below) keeps this service worker
+              // busy forever and a new version can never take over. Streams pass straight to the network.
+              urlPattern: ({ url, request }) => url.pathname.startsWith('/api/') && (request.headers.get('accept') || '').includes('text/event-stream'),
+              handler: 'NetworkOnly',
             },
             {
               urlPattern: /\/api\/.*/i,
@@ -134,6 +144,9 @@ export default defineConfig(({ command, mode }) => {
     ],
     define: {
       __APP_VERSION__: JSON.stringify(appVersion),
+      // Simple / Network installers never carry cloud-only third-party keys from a developer's .env.local
+      // (Google Maps is used by the Cloud mobile-orders map only).
+      ...(isStandalone ? { 'import.meta.env.VITE_GOOGLE_MAPS_API_KEY': JSON.stringify('') } : {}),
     },
     optimizeDeps: {
       exclude: ['react-window'],

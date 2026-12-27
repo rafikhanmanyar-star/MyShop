@@ -1,3 +1,4 @@
+import {scopeKey} from './channel';
 /**
  * Per-shop mobile customer session — prevents JWT from tenant A being used on shop slug B.
  */
@@ -17,7 +18,7 @@ export interface MobileSession {
 }
 
 function keysForSlug(shopSlug: string) {
-  const slug = shopSlug.trim().toLowerCase();
+  const slug = scopeKey(shopSlug.trim());
   return {
     token: `${AUTH_KEY_PREFIX}${slug}`,
     customer: `${CUSTOMER_KEY_PREFIX}${slug}`,
@@ -54,10 +55,7 @@ export function saveMobileSession(shopSlug: string, session: MobileSession): voi
     k.customer,
     JSON.stringify({ id: session.customerId, phone: session.phone, name: session.name })
   );
-  // Legacy keys for code paths not yet migrated — always mirror active shop only
-  localStorage.setItem(LEGACY_AUTH_KEY, session.token);
-  localStorage.setItem(LEGACY_CUSTOMER_KEY, JSON.stringify({ id: session.customerId, phone: session.phone, name: session.name }));
-  localStorage.setItem('mobile_tenant_id', session.tenantId);
+
 }
 
 export function clearMobileSession(shopSlug: string | null | undefined): void {
@@ -87,7 +85,12 @@ export function decodeJwtTenantId(token: string): string | null {
 export function getAuthTokenForShop(shopSlug: string | null | undefined): string | null {
   const session = getMobileSession(shopSlug);
   if (session?.token) return session.token;
-  return localStorage.getItem(LEGACY_AUTH_KEY);
+  return null;
 }
 
 export const MOBILE_SHOP_SLUG_HEADER = 'x-shop-slug';
+
+export function workOwner(slug:string){
+ const s=getMobileSession(slug)
+ return s ? scopeKey(slug)+':'+s.customerId : undefined
+}

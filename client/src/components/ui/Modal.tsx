@@ -1,8 +1,20 @@
 
-import React, { ReactNode, useEffect, useState } from 'react';
+import React, { ReactNode, useEffect, useId, useState } from 'react';
+import {useReportBackdrop} from './useReportBackdrop';
 import { createPortal } from 'react-dom';
+import { useFocusTrap } from '../../hooks/useFocusTrap';
+
+/**
+ * Modal / Dialog — focus is trapped inside, moved in on open (or to `initialFocusRef`) and returned
+ * to the opener on close; Esc closes. Also exported as `Dialog`.
+ */
+
+/** Open dialogs, innermost last: Esc closes only the top one (a picker's create dialog over a form). */
+const openStack: symbol[] = [];
 
 interface ModalProps {
+  /** Only for read-only report viewers. Forms keep their original dismissal rules. */
+  reportView?: boolean;
   isOpen: boolean;
   onClose: () => void;
   title: ReactNode;
@@ -14,6 +26,8 @@ interface ModalProps {
   className?: string; // Optional custom classes
   hideHeader?: boolean; // Optional to hide the default header
   hideClose?: boolean; // Optional to hide the close button
+  /** Element to focus when the dialog opens (defaults to the first focusable element). */
+  initialFocusRef?: React.RefObject<HTMLElement | null>;
 }
 
 const Modal: React.FC<ModalProps> = ({
@@ -27,22 +41,44 @@ const Modal: React.FC<ModalProps> = ({
   maxContentHeight,
   className,
   hideHeader = false,
-  hideClose = false
+  hideClose = false,
+  initialFocusRef,
+  reportView = false,
 }) => {
+  const backdrop = useReportBackdrop(() => {
+    if (openStack[openStack.length - 1] === stackTokenRef.current) onClose();
+  });
   const [mounted, setMounted] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [mouseDownTarget, setMouseDownTarget] = useState<EventTarget | null>(null);
   const [mouseDownPosition, setMouseDownPosition] = useState<{ x: number; y: number } | null>(null);
   const modalContentRef = React.useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  useFocusTrap(modalContentRef, isOpen && mounted, initialFocusRef);
 
   useEffect(() => {
     setMounted(true);
     return () => setMounted(false);
   }, []);
 
+  const stackTokenRef = React.useRef<symbol | null>(null);
+  useEffect(() => {
+    if (!isOpen) return;
+    const token = Symbol('modal');
+    stackTokenRef.current = token;
+    openStack.push(token);
+    return () => {
+      const i = openStack.indexOf(token);
+      if (i >= 0) openStack.splice(i, 1);
+      stackTokenRef.current = null;
+    };
+  }, [isOpen]);
+
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !event.defaultPrevented) {
+        const top = openStack[openStack.length - 1];
+        if (top && top !== stackTokenRef.current) return;
         onClose();
       }
     };
@@ -59,14 +95,14 @@ const Modal: React.FC<ModalProps> = ({
       window.addEventListener('keydown', handleKeyDown);
       window.addEventListener('mouseup', handleMouseUp);
       document.body.style.overflow = 'hidden';
-    } else {
+    } else if (openStack.length === 0) {
       document.body.style.overflow = 'unset';
     }
 
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('mouseup', handleMouseUp);
-      document.body.style.overflow = 'unset';
+      if (openStack.length === 0) document.body.style.overflow = 'unset';
       // Reset state when modal closes
       setIsDragging(false);
       setMouseDownTarget(null);
@@ -83,7 +119,7 @@ const Modal: React.FC<ModalProps> = ({
     }
 
     const baseSizes = {
-      sm: 'w-full mx-4 sm:max-w-lg sm:mx-0',
+      sm: 'w-full mx-4 sm:max-w-[520px] sm:mx-0',
       md: 'w-full mx-4 sm:max-w-2xl sm:mx-0',
       lg: 'w-full mx-4 sm:max-w-4xl sm:mx-0',
       xl: 'w-full mx-4 sm:max-w-6xl sm:mx-0',
@@ -113,7 +149,8 @@ const Modal: React.FC<ModalProps> = ({
     : {};
 
   // Responsive padding classes (CSS-only) - optimized for forms and content
-  const paddingClasses = 'p-3 sm:p-4 md:p-6 lg:p-8';
+  // prototype v11 .theme-modern .dlg: 22 px × 24 px
+  const paddingClasses = hideHeader ? 'px-4 py-4 sm:px-6 sm:py-[22px]' : 'px-4 pb-4 sm:px-6 sm:pb-[22px]';
 
   // Container alignment - bottom sheet on mobile, centered on desktop (CSS-only)
   const containerClasses = fullScreen
@@ -170,30 +207,32 @@ const Modal: React.FC<ModalProps> = ({
 
   return createPortal(
     <div
-      className={`fixed inset-0 bg-gray-900/70 z-[9999] flex ${containerClasses} p-0 sm:p-4 backdrop-blur-sm animate-fade-in-fast transition-all`}
-      onMouseDown={handleBackdropMouseDown}
-      onMouseMove={handleBackdropMouseMove}
-      onClick={handleBackdropClick}
+      className={`fixed inset-0 bg-[var(--scrim)] z-[9999] flex ${containerClasses} p-0 sm:p-4 animate-fade-in-fast`}
+      {...(reportView ? backdrop : {onMouseDown: handleBackdropMouseDown, onMouseMove: handleBackdropMouseMove, onClick: handleBackdropClick})}
+      onWheel={reportView ? e=>{if(e.target===e.currentTarget)e.stopPropagation()} : undefined}
+      style={reportView ? {overscrollBehavior:'contain',overflow:'hidden'} : undefined}
     >
       <div
         ref={modalContentRef}
         data-pos-modal="true"
-        className={`bg-card ${modalPositionClasses} shadow-2xl ${sizeClasses} ${maxHeightClass} flex flex-col overflow-hidden mx-auto sm:mx-0 transition-transform duration-300 transform translate-y-0 border border-border ${className || ''}`}
+        className={`bg-surface-1 text-fg ${modalPositionClasses} shadow-soft ${sizeClasses} ${maxHeightClass} flex flex-col overflow-hidden mx-auto sm:mx-0 border border-border ${className || ''}`}
         style={maxHeightStyle}
         role="dialog"
         aria-modal="true"
-        aria-labelledby="modal-title"
+        aria-labelledby={hideHeader ? undefined : titleId}
+        aria-label={hideHeader && typeof title === 'string' ? title : undefined}
       >
         {!hideHeader && (
-          <div className="flex justify-between items-center p-3 sm:p-4 border-b border-border flex-shrink-0 bg-card">
-            <div id="modal-title" className="text-base sm:text-lg font-bold text-foreground min-w-0 pr-2 sm:pr-4 flex-grow [overflow:visible]">{title}</div>
+          <div className="flex flex-shrink-0 items-start justify-between gap-3 px-4 pb-2.5 pt-4 sm:px-6 sm:pt-[22px]">
+            <div id={titleId} className="min-w-0 flex-grow text-lg font-bold text-fg [overflow:visible]">{title}</div>
             {!hideClose && (
               <button
+                type="button"
                 onClick={onClose}
-                className="text-muted-foreground hover:text-foreground p-2 rounded-full hover:bg-muted transition-colors focus:outline-none focus:ring-2 focus:ring-ring min-w-[44px] min-h-[44px] flex items-center justify-center flex-shrink-0"
-                aria-label="Close modal"
+                className="-mr-2 -mt-1 flex size-8 flex-shrink-0 items-center justify-center rounded-sm text-fg-subtle transition-colors hover:bg-surface-3 hover:text-fg max-sm:size-11"
+                aria-label="Close"
               >
-                <span className="text-2xl leading-none">&times;</span>
+                <span aria-hidden className="text-xl leading-none">&times;</span>
               </button>
             )}
           </div>
@@ -210,3 +249,4 @@ const Modal: React.FC<ModalProps> = ({
 };
 
 export default Modal;
+export { Modal as Dialog };

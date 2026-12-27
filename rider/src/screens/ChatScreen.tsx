@@ -1,3 +1,4 @@
+import { hybrid } from '../lib/hybrid';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
@@ -19,9 +20,11 @@ export default function ChatScreen() {
   const { deliveryFeedRevision } = useRiderWork();
   const qc = useQueryClient();
 
+  const [sendError,setSendError]=useState(false);
   const { data: threads } = useQuery({
     queryKey: ['chat-threads', deliveryFeedRevision],
     queryFn: () => riderApi.getChatThreads(),
+    refetchInterval: hybrid() && orderId ? 8000 : false,
   });
 
   const { data: messages } = useQuery({
@@ -32,22 +35,29 @@ export default function ChatScreen() {
   });
 
   const send = async (body: string) => {
-    if (!orderId || !body.trim()) return;
+    if (sending || !orderId || !body.trim()) return;
+    setSendError(false);
     setSending(true);
     try {
       await riderApi.sendChatMessage(orderId, body.trim());
       setText('');
       void qc.invalidateQueries({ queryKey: ['chat-messages', orderId] });
+    } catch {
+      setSendError(true);
     } finally {
       setSending(false);
     }
   };
 
+  const stage=threads?.threads.find(t=>t.order_id===orderId)?.delivery_status;
+  const replies=!hybrid()?QUICK_REPLIES:!stage?[]:[
+    ...(stage==='ON_THE_WAY'?['On my way']:stage==='ARRIVED'?['Arrived at your location']:[]),'Please call me'
+  ];
   if (!orderId) {
     return (
       <div className="r-page">
         <h2 style={{ fontSize: 22, fontWeight: 800 }}>Messages</h2>
-        <p style={{ color: 'var(--r-muted)' }}>Chat with dispatch and customers on active deliveries.</p>
+        <p style={{ color: 'var(--r-muted)' }}>The customer and shop see every message in this chat.</p>
         {(threads?.threads ?? []).map((t) => (
           <button
             key={t.order_id}
@@ -75,6 +85,7 @@ export default function ChatScreen() {
       <button type="button" className="r-btn r-btn--ghost" style={{ width: 'auto' }} onClick={() => nav('/chat')}>
         ← Threads
       </button>
+      {hybrid() && <p>The customer, you and shop staff can see every message.</p>}
       <div style={{ flex: 1, overflow: 'auto', margin: '12px 0' }}>
         {(messages?.messages ?? []).map((m) => (
           <div
@@ -99,14 +110,15 @@ export default function ChatScreen() {
             </span>
             <div style={{ fontSize: 11, color: 'var(--r-muted)', marginTop: 2 }}>
                 {m.sender_role === 'customer' ? 'Customer' : m.sender_role === 'shop' ? 'Dispatch' : 'You'} ·{' '}
-                {new Date(m.created_at).toLocaleTimeString()}
+                {Number.isFinite(Date.parse(m.created_at))?new Date(m.created_at).toLocaleString():'Time unavailable'}
             </div>
           </div>
         ))}
       </div>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
-        {QUICK_REPLIES.map((q) => (
-          <button key={q} type="button" className="r-tab" style={{ fontSize: 12 }} onClick={() => void send(q)}>
+        {sendError&&<p role="alert">Could not confirm sending. Check the conversation before trying again.</p>}
+        {replies.map((q) => (
+          <button disabled={sending} key={q} type="button" className="r-tab" style={{ fontSize: 12 }} onClick={() => void send(q)}>
             {q}
           </button>
         ))}
@@ -117,7 +129,7 @@ export default function ChatScreen() {
           style={{ flex: 1, padding: 12, borderRadius: 12, border: '1px solid var(--r-border)' }}
           value={text}
           onChange={(e) => setText(e.target.value)}
-          placeholder="Message dispatch or customer…"
+          placeholder="Message customer and shop…"
         />
         <button type="button" className="r-btn r-btn--primary" style={{ width: 'auto', minWidth: 80 }} disabled={sending} onClick={() => void send(text)}>
           Send

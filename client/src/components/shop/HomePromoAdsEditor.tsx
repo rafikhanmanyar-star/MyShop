@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { shopApi, type HomePromoLinkType, type HomePromoSlide } from '../../services/shopApi';
+import {uploadBrandImage,brandPreview} from '../../services/hybridOrderCenter';
 import { getFullImageUrl } from '../../config/apiUrl';
 import {
     HOME_PROMO_MAX_SLIDES,
@@ -17,6 +18,7 @@ export type HomePromoAdsValue = {
 };
 
 type Props = {
+    hybrid?:boolean;
     value: HomePromoAdsValue;
     onChange: (patch: Partial<HomePromoAdsValue>) => void;
     /** Match Settings → Mobile branding panel (default) or legacy Card layout */
@@ -26,7 +28,7 @@ type Props = {
 const fieldClass =
     'w-full rounded-xl border border-slate-200 bg-[#F4F4F9] px-3.5 py-2.5 text-sm text-foreground outline-none focus:border-[#004494] focus:ring-2 focus:ring-[#004494]/20 dark:border-slate-600 dark:bg-slate-800/80';
 
-export default function HomePromoAdsEditor({ value, onChange, variant = 'panel' }: Props) {
+export default function HomePromoAdsEditor({ value, onChange, variant = 'panel', hybrid=false }: Props) {
     const slides: HomePromoSlide[] = value.home_promo_slides ?? [];
     const intervalSec = clampHomePromoIntervalSeconds(value.home_promo_interval_seconds);
     const [promoUploading, setPromoUploading] = useState(false);
@@ -69,7 +71,7 @@ export default function HomePromoAdsEditor({ value, onChange, variant = 'panel' 
         const index = promoPickIndexRef.current;
         try {
             setPromoUploading(true);
-            const res = await shopApi.uploadImage(file);
+            const res = await (hybrid?uploadBrandImage(file):shopApi.uploadImage(file));
             updateSlide(index, { image_url: res.imageUrl });
         } catch (error) {
             console.error('Promo upload failed', error);
@@ -150,7 +152,7 @@ export default function HomePromoAdsEditor({ value, onChange, variant = 'panel' 
                                 >
                                     {slide.image_url ? (
                                         <img
-                                            src={getFullImageUrl(slide.image_url)}
+                                            src={getFullImageUrl(brandPreview(slide.image_url))}
                                             alt=""
                                             className="w-full h-full object-cover"
                                         />

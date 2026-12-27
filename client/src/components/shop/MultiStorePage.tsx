@@ -312,26 +312,12 @@ const MultiStoreContent: React.FC = () => {
                             />
                         </div>
 
-                        <div className="flex items-center justify-between p-3 bg-card dark:bg-slate-900/90 border border-border dark:border-slate-600 rounded-xl">
-                            <div>
-                                <h4 className="text-sm font-bold text-foreground">Tax Inclusive Pricing</h4>
-                                <p className="text-xs text-muted-foreground">Prices displayed include all taxes.</p>
-                            </div>
-                            <input
-                                type="checkbox"
-                                checked={policyForm.taxInclusive}
-                                onChange={(e) => setPolicyForm({ ...policyForm, taxInclusive: e.target.checked })}
-                                className="w-5 h-5 text-indigo-600 rounded border-gray-300 dark:border-slate-600 dark:bg-slate-800"
-                            />
+                        {/* WP-08-Q6: sales tax (registration, prices including tax, default rate) is set in Settings › Accounting. */}
+                        <div className="rounded-xl border border-border bg-card p-3 text-sm text-muted-foreground">
+                            Sales tax (registration, prices including tax, default rate) is set in <a href="/settings/accounting" className="font-semibold text-primary underline">Settings › Accounting</a>.
                         </div>
 
                         <div className="grid grid-cols-2 gap-4">
-                            <Input
-                                label="Default Tax Rate (%)"
-                                type="number"
-                                value={policyForm.defaultTaxRate}
-                                onChange={(e) => setPolicyForm({ ...policyForm, defaultTaxRate: parseFloat(e.target.value) })}
-                            />
                             <Input
                                 label="Loyalty Redemption Ratio"
                                 type="number"

@@ -1,3 +1,5 @@
+import {workOwner} from './mobileSession';
+import {channel,pageShop} from './channel';
 /**
  * Offline order sync: queue order when offline, POST to API when online.
  * Process queue on app load and when browser comes back online.
@@ -21,6 +23,7 @@ export async function placeOrderOfflineFirst(
     shopSlug: string,
     payload: PendingOrderPayload
 ): Promise<{ synced: boolean; localId?: string; orderId?: string; error?: string }> {
+    if(channel()?.fulfillment!=='cloud')return {synced:false,error:'Ordering unavailable'};
     if (isOnline()) {
         try {
             const preflightBody = {
@@ -66,6 +69,7 @@ export async function processOrderQueue(): Promise<{
     succeeded: number;
     failed: number;
 }> {
+    if(channel()?.fulfillment!=='cloud')return {processed:0,succeeded:0,failed:0};
     const pending = await getAllPendingOrders();
     const activeSlug =
         typeof localStorage !== 'undefined'
@@ -74,6 +78,7 @@ export async function processOrderQueue(): Promise<{
     let succeeded = 0;
     let failed = 0;
     for (const item of pending) {
+        if (item.shopSlug!==pageShop()||!item.owner||workOwner(item.shopSlug)!==item.owner) continue;
         if (!isOnline()) break;
         if (activeSlug && item.shopSlug !== activeSlug) continue;
         await setOrderStatus(item.localId, 'syncing');

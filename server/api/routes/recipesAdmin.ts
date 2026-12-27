@@ -1,3 +1,4 @@
+import { editionRouter } from '../editionRouter.js';
 import express from 'express';
 import multer from 'multer';
 import path from 'path';
@@ -15,7 +16,7 @@ const recipeUpload = multer({
   },
 });
 
-const router = express.Router();
+const router = editionRouter('shop/admin/recipes');
 
 router.get('/categories', checkRole(['admin']), async (req: any, res) => {
   try {

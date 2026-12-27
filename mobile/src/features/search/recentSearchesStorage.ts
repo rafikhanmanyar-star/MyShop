@@ -1,4 +1,6 @@
-const key = (shopSlug: string) => `myshop_recent_searches_${shopSlug}`;
+import { workOwner } from '../../services/mobileSession';
+import { scopeKey } from '../../services/channel';
+const key = (shopSlug: string) => `myshop_recent_searches_${workOwner(shopSlug) ?? scopeKey(shopSlug)+':guest'}`;
 
 export function getRecentSearches(shopSlug: string): string[] {
     try {

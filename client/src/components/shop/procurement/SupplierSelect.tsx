@@ -59,9 +59,9 @@ export default function SupplierSelect({
   const inputValue = vendorDropdownOpen ? vendorSearch : vendorDisplayName || vendorSearch;
 
   return (
-    <div ref={containerRef} className="relative space-y-0.5">
+    <div ref={containerRef} className="relative flex flex-col gap-1">
       <div className="flex items-end justify-between gap-2">
-        <label className="label mb-0.5 block">Supplier / Vendor *</label>
+        <label className="text-caption font-medium text-fg-muted">Supplier *</label>
         <button
           type="button"
           onClick={() => {
@@ -69,10 +69,10 @@ export default function SupplierSelect({
             onOpenChange(false);
           }}
           disabled={disabled}
-          className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold text-primary transition-all duration-200 hover:bg-accent disabled:opacity-50"
+          className="inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-caption font-semibold text-brand hover:bg-brand-soft disabled:opacity-50"
         >
           <UserPlus className="h-3.5 w-3.5" />
-          Add Supplier
+          New supplier
         </button>
       </div>
       <input
@@ -100,16 +100,17 @@ export default function SupplierSelect({
           }
           if (supplierId && !vendorSearch) onVendorSearchChange(vendorDisplayName);
         }}
-        placeholder="Search supplier by name or company..."
+        placeholder="Search supplier…"
+        aria-label="Supplier"
         readOnly={disabled}
-        className={`input input-text py-2 transition-all duration-200 placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-80 ${
+        className={`input h-9 read-only:bg-surface-2 disabled:cursor-not-allowed ${
           disabled ? '' : ''
         }`}
       />
       {vendorDropdownOpen && !disabled && (
-        <ul className="absolute z-30 mt-1 max-h-56 w-full overflow-y-auto rounded-xl border border-border bg-card py-1 shadow-erp-md custom-scrollbar">
+        <ul className="absolute z-30 mt-1 max-h-56 w-full overflow-y-auto rounded-lg border border-border bg-surface-1 py-1 shadow-card custom-scrollbar">
           {filtered.length === 0 ? (
-            <li className="px-3 py-2.5 text-sm text-muted-foreground">
+            <li className="px-3 py-2.5 text-sm text-fg-muted">
               {vendorSearch ? `No supplier matching "${vendorSearch}"` : 'Type to search'}
             </li>
           ) : (
@@ -119,7 +120,7 @@ export default function SupplierSelect({
                   type="button"
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => onSelect(v)}
-                  className="w-full border-b border-border px-3 py-2.5 text-left text-sm text-foreground transition-all duration-200 last:border-0 hover:bg-accent"
+                  className="w-full border-b border-border px-3 py-2 text-left text-sm text-fg last:border-0 hover:bg-surface-2"
                 >
                   {vendorLabel(v)}
                 </button>
@@ -134,16 +135,16 @@ export default function SupplierSelect({
                 onAddSupplier();
                 onOpenChange(false);
               }}
-              className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm font-semibold text-primary transition-all duration-200 hover:bg-accent"
+              className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm font-semibold text-brand hover:bg-brand-soft"
             >
               <UserPlus className="h-4 w-4 shrink-0" />
-              Add new vendor
+              New supplier…
             </button>
           </li>
         </ul>
       )}
       {!loadingData && vendors.length === 0 && (
-        <p className="text-xs text-warning">No vendors yet. Add one with &quot;Add Supplier&quot; or under Procurement → Vendor Directory.</p>
+        <p className="text-caption text-warning">No suppliers yet. Add one with New supplier.</p>
       )}
     </div>
   );

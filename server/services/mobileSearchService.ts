@@ -136,8 +136,8 @@ export class MobileSearchService {
 
         const catSql =
             type === 'postgres'
-                ? `SELECT id, name FROM categories WHERE tenant_id = $1 AND name ILIKE $2 ORDER BY name ASC LIMIT $3`
-                : `SELECT id, name FROM categories WHERE tenant_id = $1 AND name LIKE $2 ORDER BY name ASC LIMIT $3`;
+                ? `SELECT id, name FROM categories WHERE tenant_id = $1 AND type = 'product' AND deleted_at IS NULL AND archived_at IS NULL AND COALESCE(show_on_mobile, TRUE) = TRUE AND name ILIKE $2 ORDER BY name ASC LIMIT $3`
+                : `SELECT id, name FROM categories WHERE tenant_id = $1 AND type = 'product' AND deleted_at IS NULL AND archived_at IS NULL AND COALESCE(show_on_mobile, TRUE) = TRUE AND name LIKE $2 ORDER BY name ASC LIMIT $3`;
         const crows = await this.db.query(catSql, [tenantId, pattern, 5]);
         if (crows.length) {
             sections.push({

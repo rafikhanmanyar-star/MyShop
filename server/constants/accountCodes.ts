@@ -11,6 +11,8 @@ export const COA = {
   SECONDARY_BANK: '11103',
   MOBILE_WALLET: '11104',
   PETTY_CASH: '11105',
+  // Owner decision WP-21-D5: cash kept in the safe (not drawer cash); moved in and out by safe-sourced entries.
+  CASH_IN_SAFE: '11106',
   TRADE_RECEIVABLES: '11201',
   CUSTOMER_ADVANCES: '11202',
   RENTAL_RECEIVABLES: '11203',

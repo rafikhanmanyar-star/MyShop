@@ -2,7 +2,10 @@
  * Offline-first category sync: queue create category when offline, sync when online.
  */
 
+import { withOutboxLock } from '../offline/outboxLock';
+import { canReachServer } from '../config/connectivity';
 import { shopApi } from './shopApi';
+import { recordOnServer, writeQueueAllowed } from '../offline/browserQueue';
 import { setCategories, getCachedCategories } from './categoriesOfflineCache';
 import { getTenantId } from './posOfflineDb';
 import {
@@ -10,10 +13,11 @@ import {
   getAllPendingCategories,
   setPendingCategoryStatus,
   removePendingCategory,
+  getInterruptedCategories,
 } from './categorySyncStore';
 
 export function isOnline(): boolean {
-  return typeof navigator !== 'undefined' && navigator.onLine;
+  return canReachServer();
 }
 
 function isRetryableError(err: any): boolean {
@@ -34,6 +38,13 @@ export async function createCategoryOfflineFirst(
 }> {
   const tenantId = getTenantId();
   const payload = { name, ...(parentId ? { parentId } : {}) };
+  // Simple / Network (Option A): the local API or the Main PC records it, or nothing is recorded. Never queued here.
+  if (!writeQueueAllowed()) {
+    const result = await recordOnServer(() => shopApi.createShopCategory(payload));
+    const list = await shopApi.getShopCategories().catch(() => null);
+    if (tenantId && Array.isArray(list)) await setCategories(tenantId, list);
+    return { synced: true, id: result?.id };
+  }
   if (isOnline()) {
     try {
       const result = await shopApi.createShopCategory(payload);
@@ -80,11 +91,17 @@ export async function createCategoryOfflineFirst(
   return { synced: false, localId };
 }
 
-export async function processPendingCategoryQueue(): Promise<{
+export function processPendingCategoryQueue(): Promise<{ processed: number; succeeded: number; failed: number }> {
+  if (!writeQueueAllowed()) return Promise.resolve({ processed: 0, succeeded: 0, failed: 0 }); // offline editions never replay
+  return withOutboxLock('categories', processPendingCategoryQueueLocked);
+}
+
+async function processPendingCategoryQueueLocked(): Promise<{
   processed: number;
   succeeded: number;
   failed: number;
 }> {
+  for (const i of await getInterruptedCategories()) await setPendingCategoryStatus(i.localId, 'failed', undefined, 'Interrupted while sending; will retry.');
   const pending = await getAllPendingCategories();
   const tenantId = getTenantId();
   let succeeded = 0;

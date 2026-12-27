@@ -1,3 +1,4 @@
+import {hybridAmount} from '../../../server/shared/hybridAmount';
 import { useEffect, useMemo, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { publicApi } from '../api';
@@ -69,7 +70,7 @@ export default function OfferDetail() {
   );
 
   const lineTotal =
-    preview != null ? (preview.merchandisePerBundle + preview.taxPerBundle) * preview.quantity : 0;
+    offer.hybridQuote ? hybridAmount(offer.hybridQuote,qty).amount/100 : preview != null ? (preview.merchandisePerBundle + preview.taxPerBundle) * preview.quantity : 0;
 
   return (
     <div className="page slide-up">
@@ -136,9 +137,9 @@ export default function OfferDetail() {
 
         <h3 style={{ fontSize: 15, fontWeight: 700, marginBottom: 10 }}>Included products</h3>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          {offer.items.map(i => (
+          {offer.items.map((i,index) => (
             <div
-              key={`${i.product_id}`}
+              key={`${i.product_id}-${index}`}
               style={{
                 display: 'flex',
                 gap: 12,

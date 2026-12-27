@@ -1,947 +1,275 @@
-import React, { useMemo, useState, useEffect } from 'react';
-import {
-    AlertCircle,
-    Ban,
-    BadgePercent,
-    CircleAlert,
-    Clock,
-    ImageOff,
-    Lightbulb,
-    MoreVertical,
-    Ruler,
-    ScanBarcode,
-    Search,
-    SlidersHorizontal,
-    Tag,
-    Type,
-    Upload,
-    ImageIcon,
-} from 'lucide-react';
+/**
+ * Incomplete items tab: items missing a picture, barcode, name, SKU or unit, with weak pricing, or not for sale.
+ * Issue chips with counts, search, category, sale status, CSV export; "Fix" opens the item form.
+ */
+import React, { useEffect, useMemo, useState } from 'react';
+import { ArrowDown, ArrowUp, ArrowUpDown, ChevronLeft, ChevronRight, CircleCheck, Download, ImageOff, Search } from 'lucide-react';
 import { useInventory } from '../../../context/InventoryContext';
-import { InventoryItem } from '../../../types/inventory';
-import { CURRENCY, ICONS } from '../../../constants';
+import type { InventoryItem } from '../../../types/inventory';
+import { CURRENCY } from '../../../constants';
+import Badge from '../../ui/Badge';
 import Button from '../../ui/Button';
+import Chip from '../../ui/Chip';
+import EmptyState from '../../ui/EmptyState';
 import AddOrEditSkuModal from '../pos/AddOrEditSkuModal';
-import { getShopCategoriesOfflineFirst } from '../../../services/categoriesOfflineCache';
+import CategoryPicker from '../../categories/CategoryPicker';
+import { categoryLabel, matchesCategory } from '../../categories/categoryTree';
+import { useCategoryTree } from '../../categories/useCategoryTree';
+import {
+    compareIncomplete,
+    displayIssueKeys,
+    grossMarginPercentOnRetail,
+    isIncompleteServerProduct,
+    issueBadge,
+    issueStats,
+    marginTone,
+    matchesSummaryFilter,
+    rowIssueLabels,
+    type SalesStatusFilter,
+    type SortKey,
+    type SummaryIssueFilter,
+} from './incomplete/incompleteLogic';
 
 const PAGE_SIZE = 25;
+const fmt = (n: number) => Number(n).toLocaleString(undefined, { maximumFractionDigits: 2 });
 
-type SortKey =
-    | 'image'
-    | 'sku'
-    | 'name'
-    | 'barcode'
-    | 'category'
-    | 'unit'
-    | 'costPrice'
-    | 'retailPrice'
-    | 'reorderPoint'
-    | 'onHand'
-    | 'missing';
-
-type SalesStatusFilter = 'active' | 'all' | 'deactivated_only';
-
-function missingLabels(item: InventoryItem): string[] {
-    const m: string[] = [];
-    if (!item.imageUrl?.trim()) m.push('Image');
-    if (!item.barcode?.trim()) m.push('Barcode');
-    if (!item.name?.trim()) m.push('Name');
-    if (!item.sku?.trim()) m.push('SKU');
-    if (!item.unit?.trim()) m.push('Unit');
-    return m;
-}
-
-function grossMarginPercentOnRetail(retail: number, cost: number): number {
-    if (retail <= 0) return 0;
-    return ((retail - cost) / retail) * 100;
-}
-
-function pricingIssueLabels(item: InventoryItem): string[] {
-    const retail = item.retailPrice;
-    const cost = item.costPrice;
-    if (!Number.isFinite(retail) || !Number.isFinite(cost)) return [];
-    if (retail < 0 || cost < 0) return [];
-    if (retail === 0 && cost === 0) return [];
-
-    if (retail <= cost) {
-        return ['Retail ≤ cost'];
-    }
-    if (retail > 0) {
-        const marginPct = grossMarginPercentOnRetail(retail, cost);
-        if (marginPct < 5) {
-            return ['Margin < 5%'];
-        }
-    }
-    return [];
-}
-
-function allIssueLabels(item: InventoryItem): string[] {
-    return [...missingLabels(item), ...pricingIssueLabels(item)];
-}
-
-function rowIssueLabels(item: InventoryItem): string[] {
-    const base = allIssueLabels(item);
-    if (item.salesDeactivated) {
-        return ['Sales off', ...base];
-    }
-    return base;
-}
-
-function isPricingIssueLabel(label: string): boolean {
-    return label === 'Retail ≤ cost' || label === 'Margin < 5%';
-}
-
-function issuePillMeta(label: string): { text: string; className: string } {
-    if (label === 'Sales off') {
-        return {
-            text: 'DEACTIVATED',
-            className: 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-200',
-        };
-    }
-    if (isPricingIssueLabel(label)) {
-        return {
-            text: 'PRICING',
-            className: 'bg-orange-100 text-orange-900 dark:bg-orange-950/50 dark:text-orange-200',
-        };
-    }
-    switch (label) {
-        case 'Image':
-            return {
-                text: 'IMAGE',
-                className: 'bg-sky-100 text-sky-900 dark:bg-sky-950/50 dark:text-sky-200',
-            };
-        case 'Barcode':
-            return {
-                text: 'BARCODE',
-                className: 'bg-amber-100 text-amber-900 dark:bg-amber-950/50 dark:text-amber-200',
-            };
-        case 'Name':
-            return {
-                text: 'NAME',
-                className: 'bg-indigo-100 text-indigo-900 dark:bg-indigo-950/50 dark:text-indigo-200',
-            };
-        case 'SKU':
-            return {
-                text: 'SKU',
-                className: 'bg-red-100 text-red-900 dark:bg-red-950/50 dark:text-red-200',
-            };
-        case 'Unit':
-            return {
-                text: 'UNIT',
-                className: 'bg-slate-200 text-slate-800 dark:bg-slate-800 dark:text-slate-200',
-            };
-        default:
-            return {
-                text: label.toUpperCase(),
-                className: 'bg-amber-100 text-amber-900 dark:bg-amber-950/50 dark:text-amber-200',
-            };
-    }
-}
-
-/** Dedupe display pills: multiple pricing labels → one PRICING */
-function displayIssueKeys(labels: string[]): string[] {
-    const out: string[] = [];
-    let hasPricing = false;
-    for (const l of labels) {
-        if (isPricingIssueLabel(l)) {
-            hasPricing = true;
-            continue;
-        }
-        if (!out.includes(l)) out.push(l);
-    }
-    if (hasPricing) out.push('Margin < 5%');
-    return out;
-}
-
-function isIncompleteServerProduct(item: InventoryItem): boolean {
-    if (item.id.startsWith('pending-')) return false;
-    return allIssueLabels(item).length > 0;
-}
-
-type SummaryIssueFilter = 'all' | 'image' | 'barcode' | 'name' | 'sku' | 'unit' | 'weak_pricing' | 'deactivated';
-
-function matchesSummaryFilter(item: InventoryItem, filter: SummaryIssueFilter): boolean {
-    if (filter === 'all') return true;
-    if (filter === 'weak_pricing') return pricingIssueLabels(item).length > 0;
-    if (filter === 'deactivated') return false;
-    const labelByFilter: Record<Exclude<SummaryIssueFilter, 'all' | 'weak_pricing' | 'deactivated'>, string> = {
-        image: 'Image',
-        barcode: 'Barcode',
-        name: 'Name',
-        sku: 'SKU',
-        unit: 'Unit',
-    };
-    return missingLabels(item).includes(labelByFilter[filter]);
-}
-
-function categoryLabel(categories: { id: string; name: string }[], category: string): string {
-    if (category === 'General' || !category) return 'General';
-    const c = categories.find((x) => x.id === category);
-    return c?.name ?? category;
-}
-
-function formatPrice(n: number): string {
-    return Number(n).toLocaleString(undefined, { maximumFractionDigits: 2, minimumFractionDigits: 0 });
-}
-
-function formatStatCount(n: number): string {
-    return n < 100 ? String(n).padStart(2, '0') : String(n);
-}
-
-function formatLastUpdated(ts: number): string {
-    const sec = Math.floor((Date.now() - ts) / 1000);
-    if (sec < 60) return 'JUST NOW';
-    const mins = Math.floor(sec / 60);
-    if (mins === 1) return '1 MIN AGO';
-    return `${mins} MINS AGO`;
-}
-
-function stockStatusDot(item: InventoryItem): { dotClass: string } {
-    if (item.onHand <= 0) return { dotClass: 'bg-slate-300 dark:bg-slate-600' };
-    if (item.reorderPoint > 0 && item.onHand <= item.reorderPoint) {
-        return { dotClass: 'bg-amber-500' };
-    }
-    return { dotClass: 'bg-emerald-500' };
-}
-
-function marginPillClass(marginPct: number, retail: number, cost: number): string {
-    if (retail <= 0) {
-        return 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300';
-    }
-    if (retail <= cost || marginPct < 5) {
-        return 'bg-red-100 text-red-800 dark:bg-red-950/50 dark:text-red-200';
-    }
-    if (marginPct >= 25) {
-        return 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200';
-    }
-    return 'bg-amber-100 text-amber-900 dark:bg-amber-950/50 dark:text-amber-200';
-}
+const CHIPS: [SummaryIssueFilter, string][] = [
+    ['all', 'All issues'],
+    ['image', 'No picture'],
+    ['barcode', 'No barcode'],
+    ['name', 'No name'],
+    ['sku', 'No SKU'],
+    ['unit', 'No unit'],
+    ['weak_pricing', 'Weak pricing'],
+    ['deactivated', 'Not for sale'],
+];
 
 const IncompleteProductsTab: React.FC = () => {
     const { items } = useInventory();
-    const [categories, setCategories] = useState<{ id: string; name: string }[]>([]);
+    const { tree } = useCategoryTree();
     const [search, setSearch] = useState('');
-    const [summaryIssueFilter, setSummaryIssueFilter] = useState<SummaryIssueFilter>('all');
-    const [categoryFilter, setCategoryFilter] = useState<string>('all');
-    const [salesStatusFilter, setSalesStatusFilter] = useState<SalesStatusFilter>('active');
+    const [issue, setIssue] = useState<SummaryIssueFilter>('all');
+    const [categoryFilter, setCategoryFilter] = useState('');
+    const [salesStatus, setSalesStatus] = useState<SalesStatusFilter>('active');
     const [sortKey, setSortKey] = useState<SortKey>('sku');
-    const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
-    const [skuEditOpen, setSkuEditOpen] = useState(false);
-    const [skuToEdit, setSkuToEdit] = useState<InventoryItem | null>(null);
+    const [sortAsc, setSortAsc] = useState(true);
+    const [editing, setEditing] = useState<InventoryItem | null>(null);
     const [page, setPage] = useState(1);
-    const [advancedOpen, setAdvancedOpen] = useState(false);
-    const [lastDataAt, setLastDataAt] = useState(() => Date.now());
 
-    useEffect(() => {
-        getShopCategoriesOfflineFirst()
-            .then((res) => setCategories(Array.isArray(res) ? res : []))
-            .catch(() => setCategories([]));
-    }, []);
+    useEffect(() => setPage(1), [search, issue, categoryFilter, salesStatus]);
 
-    useEffect(() => {
-        setLastDataAt(Date.now());
-    }, [items]);
-
-    useEffect(() => {
-        setPage(1);
-    }, [search, summaryIssueFilter, categoryFilter, salesStatusFilter]);
-
+    const catOf = (i: InventoryItem) => categoryLabel(tree, i.category, i.subcategoryId);
     const incomplete = useMemo(() => items.filter(isIncompleteServerProduct), [items]);
-
-    const deactivatedSkus = useMemo(
-        () => items.filter((i) => !i.id.startsWith('pending-') && i.salesDeactivated === true),
-        [items]
-    );
-
-    const issueStats = useMemo(() => {
-        let missingImage = 0;
-        let missingBarcode = 0;
-        let missingName = 0;
-        let missingSku = 0;
-        let missingUnit = 0;
-        let pricingRetailLteCost = 0;
-        let pricingLowMargin = 0;
-        let totalIssueFlags = 0;
-        for (const item of incomplete) {
-            const field = missingLabels(item);
-            const pricing = pricingIssueLabels(item);
-            totalIssueFlags += field.length + pricing.length;
-            if (field.includes('Image')) missingImage += 1;
-            if (field.includes('Barcode')) missingBarcode += 1;
-            if (field.includes('Name')) missingName += 1;
-            if (field.includes('SKU')) missingSku += 1;
-            if (field.includes('Unit')) missingUnit += 1;
-            if (pricing.includes('Retail ≤ cost')) pricingRetailLteCost += 1;
-            if (pricing.includes('Margin < 5%')) pricingLowMargin += 1;
-        }
-        return {
-            totalSkus: incomplete.length,
-            missingImage,
-            missingBarcode,
-            missingName,
-            missingSku,
-            missingUnit,
-            pricingRetailLteCost,
-            pricingLowMargin,
-            pricingSkus: pricingRetailLteCost + pricingLowMargin,
-            totalIssueFlags,
-            deactivatedCount: deactivatedSkus.length,
-        };
-    }, [incomplete, deactivatedSkus]);
+    const deactivated = useMemo(() => items.filter((i) => !i.id.startsWith('pending-') && i.salesDeactivated === true), [items]);
+    const stats = useMemo(() => issueStats(incomplete, deactivated.length), [incomplete, deactivated]);
 
     const filtered = useMemo(() => {
         const q = search.trim().toLowerCase();
-
-        if (summaryIssueFilter === 'deactivated') {
-            let rows = deactivatedSkus;
-            if (categoryFilter !== 'all') {
-                rows = rows.filter((i) => (i.category || 'General') === categoryFilter);
-            }
-            if (q) {
-                rows = rows.filter(
-                    (i) =>
-                        i.sku.toLowerCase().includes(q) ||
-                        i.name.toLowerCase().includes(q) ||
-                        (i.barcode && i.barcode.toLowerCase().includes(q))
-                );
-            }
-            return rows;
+        let rows = issue === 'deactivated' ? deactivated : incomplete.filter((i) => matchesSummaryFilter(i, issue));
+        if (categoryFilter) rows = rows.filter((i) => matchesCategory(i, categoryFilter));
+        if (issue !== 'deactivated') {
+            if (salesStatus === 'active') rows = rows.filter((i) => !i.salesDeactivated);
+            else if (salesStatus === 'deactivated_only') rows = rows.filter((i) => i.salesDeactivated === true);
         }
-
-        let rows = incomplete.filter((i) => matchesSummaryFilter(i, summaryIssueFilter));
-
-        if (categoryFilter !== 'all') {
-            rows = rows.filter((i) => (i.category || 'General') === categoryFilter);
-        }
-
-        if (salesStatusFilter === 'active') {
-            rows = rows.filter((i) => !i.salesDeactivated);
-        } else if (salesStatusFilter === 'deactivated_only') {
-            rows = rows.filter((i) => i.salesDeactivated === true);
-        }
-
         if (!q) return rows;
-        return rows.filter(
-            (i) =>
-                i.sku.toLowerCase().includes(q) ||
-                i.name.toLowerCase().includes(q) ||
-                (i.barcode && i.barcode.toLowerCase().includes(q))
-        );
-    }, [incomplete, deactivatedSkus, search, summaryIssueFilter, categoryFilter, salesStatusFilter]);
+        return rows.filter((i) => i.sku.toLowerCase().includes(q) || i.name.toLowerCase().includes(q) || (i.barcode && i.barcode.toLowerCase().includes(q)));
+    }, [incomplete, deactivated, search, issue, categoryFilter, salesStatus]);
 
-    const sorted = useMemo(() => {
-        const dir = sortDir === 'asc' ? 1 : -1;
-        const compare = (a: InventoryItem, b: InventoryItem): number => {
-            const num = (x: number, y: number) => (x === y ? 0 : x < y ? -dir : dir);
-            switch (sortKey) {
-                case 'image': {
-                    const ai = a.imageUrl?.trim() ? 1 : 0;
-                    const bi = b.imageUrl?.trim() ? 1 : 0;
-                    return num(ai, bi);
-                }
-                case 'sku':
-                    return a.sku.localeCompare(b.sku, undefined, { sensitivity: 'base' }) * dir;
-                case 'name':
-                    return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) * dir;
-                case 'barcode':
-                    return (a.barcode || '').localeCompare(b.barcode || '', undefined, { sensitivity: 'base' }) * dir;
-                case 'category':
-                    return (
-                        categoryLabel(categories, a.category).localeCompare(
-                            categoryLabel(categories, b.category),
-                            undefined,
-                            { sensitivity: 'base' }
-                        ) * dir
-                    );
-                case 'unit':
-                    return (a.unit || '').localeCompare(b.unit || '', undefined, { sensitivity: 'base' }) * dir;
-                case 'costPrice':
-                    return num(a.costPrice, b.costPrice);
-                case 'retailPrice':
-                    return num(a.retailPrice, b.retailPrice);
-                case 'reorderPoint':
-                    return num(a.reorderPoint, b.reorderPoint);
-                case 'onHand':
-                    return num(a.onHand, b.onHand);
-                case 'missing':
-                    return rowIssueLabels(a).join(', ').localeCompare(rowIssueLabels(b).join(', '), undefined, {
-                        sensitivity: 'base',
-                    }) * dir;
-                default:
-                    return 0;
-            }
-        };
-        return [...filtered].sort(compare);
-    }, [filtered, sortKey, sortDir, categories]);
-
-    const totalEntries = sorted.length;
-    const totalPages = Math.max(1, Math.ceil(totalEntries / PAGE_SIZE));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const sorted = useMemo(() => [...filtered].sort((a, b) => compareIncomplete(a, b, sortKey, sortAsc, catOf)), [filtered, sortKey, sortAsc, tree]);
+    const [selected,setSelected]=useState<string[]>([]);
+    const [review,setReview]=useState<string[]>([]);
+    const visibleSelected=sorted.filter(item=>selected.includes(item.id));
+    // Review one item at a time with the existing editor and its rights,
+    // validation, failed-save recovery and draft handling. No bulk POST.
+    const beginReview=()=>{
+        setReview(visibleSelected.map(item=>item.id));
+        setEditing(visibleSelected[0]??null);
+    };
+    const saved=(item:InventoryItem,action?:'created'|'updated')=>{
+        if(action!=='updated'||item.id!==editing?.id)return;
+        setSelected(ids=>ids.filter(id=>id!==item.id));
+        if(review[0]!==item.id)return;
+        const pending=review.slice(1).filter(id=>items.some(i=>i.id===id));
+        setReview(pending);
+        setEditing(items.find(i=>i.id===pending[0])??null);
+    };
+    const totalPages = Math.max(1, Math.ceil(sorted.length / PAGE_SIZE));
     const safePage = Math.min(Math.max(1, page), totalPages);
-    const pageSlice = useMemo(() => {
-        const start = (safePage - 1) * PAGE_SIZE;
-        return sorted.slice(start, start + PAGE_SIZE);
-    }, [sorted, safePage]);
+    const pageRows = sorted.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
 
-    useEffect(() => {
-        if (page > totalPages) setPage(totalPages);
-    }, [page, totalPages]);
-
-    const toggleSort = (key: SortKey) => {
-        if (sortKey === key) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    const toggleSort = (k: SortKey) => {
+        if (sortKey === k) setSortAsc((v) => !v);
         else {
-            setSortKey(key);
-            setSortDir('asc');
+            setSortKey(k);
+            setSortAsc(true);
         }
-    };
-
-    const openSkuEditModal = (item: InventoryItem) => {
-        const fresh = items.find((i) => i.id === item.id) ?? item;
-        setSkuToEdit(fresh);
-        setSkuEditOpen(true);
-    };
-
-    const closeSkuEditModal = () => {
-        setSkuEditOpen(false);
-        setSkuToEdit(null);
     };
 
     const exportCsv = () => {
-        const headers = ['SKU', 'Name', 'Barcode', 'Category', 'Unit', 'Retail', 'Cost', 'Stock', 'Issues'];
+        const q = (s: string) => `"${s.replace(/"/g, '""')}"`;
         const lines = [
-            headers.join(','),
-            ...sorted.map((item) => {
-                const issues = rowIssueLabels(item).join('; ');
-                const vals = [
-                    item.sku,
-                    `"${(item.name || '').replace(/"/g, '""')}"`,
-                    item.barcode || '',
-                    categoryLabel(categories, item.category),
-                    item.unit || '',
-                    item.retailPrice,
-                    item.costPrice,
-                    item.onHand,
-                    `"${issues.replace(/"/g, '""')}"`,
-                ];
-                return vals.join(',');
-            }),
+            ['SKU', 'Name', 'Barcode', 'Category', 'Unit', 'Retail', 'Cost', 'Stock', 'Issues'].join(','),
+            ...sorted.map((i) => [i.sku, q(i.name || ''), i.barcode || '', q(catOf(i)), i.unit || '', i.retailPrice, i.costPrice, i.onHand, q(rowIssueLabels(i).join('; '))].join(',')),
         ];
-        const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
+        const url = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' }));
         const a = document.createElement('a');
         a.href = url;
-        a.download = `incomplete-skus-${new Date().toISOString().slice(0, 10)}.csv`;
+        a.download = `incomplete-items-${new Date().toISOString().slice(0, 10)}.csv`;
         a.click();
         URL.revokeObjectURL(url);
     };
 
-    const SortTh = ({ label, field }: { label: string; field: SortKey }) => (
-        <th
-            className="sticky top-0 z-10 cursor-pointer select-none whitespace-nowrap bg-slate-100/95 px-4 py-3 text-left text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:bg-slate-800/95 dark:text-slate-400"
-            onClick={() => toggleSort(field)}
-        >
-            <span className="inline-flex items-center gap-1">
-                {label}
-                {advancedOpen &&
-                    (sortKey === field
-                        ? React.cloneElement((sortDir === 'asc' ? ICONS.arrowUp : ICONS.arrowDown) as React.ReactElement, {
-                              width: 12,
-                              height: 12,
-                          })
-                        : React.cloneElement(ICONS.arrowUpDown as React.ReactElement, {
-                              width: 12,
-                              height: 12,
-                              className: 'opacity-35',
-                          }))}
-            </span>
+    const th = (label: string, k: SortKey | null, right = false) => (
+        <th className={right ? '!text-right' : ''}>
+            {k ? (
+                <button type="button" onClick={() => toggleSort(k)} className="inline-flex items-center gap-1 hover:text-fg">
+                    {label}
+                    {sortKey === k ? (sortAsc ? <ArrowUp aria-hidden className="size-3.5 text-brand" /> : <ArrowDown aria-hidden className="size-3.5 text-brand" />) : <ArrowUpDown aria-hidden className="size-3.5 opacity-50" />}
+                </button>
+            ) : (
+                label
+            )}
         </th>
     );
 
-    const statCardBase =
-        'shrink-0 rounded-xl border border-slate-200/90 bg-white px-2.5 py-2 text-left shadow-sm transition hover:border-slate-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:hover:border-slate-600 min-w-[5.5rem] sm:min-w-0 sm:flex-1';
-    const statCardActive = 'ring-2 ring-indigo-500 ring-offset-1 ring-offset-[#f4f6fa] dark:ring-offset-slate-900';
-
-    const issueSelectValue =
-        summaryIssueFilter === 'deactivated' ? 'deactivated' : summaryIssueFilter === 'all' ? 'all' : summaryIssueFilter;
+    const nothing = issue === 'deactivated' ? deactivated.length === 0 : incomplete.length === 0;
 
     return (
-        <div className="flex h-full min-h-0 flex-col overflow-hidden bg-[#f4f6fa] dark:bg-slate-950/40">
-            <div className="custom-scrollbar flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-5 py-5">
-                {/* Page header */}
-                <header className="flex flex-shrink-0 flex-col gap-1 sm:flex-row sm:items-start sm:justify-between">
-                    <div>
-                        <div className="flex items-center gap-2">
-                            <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-                                Incomplete SKUs
-                            </h1>
-                            <span
-                                className="inline-flex h-6 w-6 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-400 dark:border-slate-600 dark:bg-slate-900"
-                                title="SKUs with missing catalog fields, weak pricing (margin under 5% or retail at/below cost), or deactivated for sales. Counts by issue can exceed unique SKUs when one product has multiple gaps."
-                            >
-                                <AlertCircle className="h-3.5 w-3.5" strokeWidth={2} />
-                            </span>
-                        </div>
-                        <p className="mt-1 max-w-2xl text-sm text-slate-500 dark:text-slate-400">
-                            Identify and fix catalog issues affecting sales and operations.
-                        </p>
+        <div className="flex min-h-0 flex-1 flex-col gap-3">
+            <p className="text-sm text-fg-muted">
+                {stats.totalSkus.toLocaleString()} items need attention. Fixing one field often clears other issues too.
+            </p>
+            <div className="flex flex-wrap gap-1.5" role="group" aria-label="Issue">
+                {CHIPS.map(([id, label]) => (
+                    <Chip key={id} selected={issue === id} onToggle={() => setIssue(id)} count={id === 'all' ? stats.totalSkus : stats[id]}>
+                        {label}
+                    </Chip>
+                ))}
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative w-[260px] max-w-full">
+                        <Search aria-hidden className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-fg-subtle" />
+                        <input type="search" className="input h-9 pl-9" placeholder="Name, SKU or barcode…" aria-label="Search incomplete items" value={search} onChange={(e) => setSearch(e.target.value)} />
                     </div>
-                    <div className="mt-2 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400 sm:mt-0">
-                        <Clock className="h-3.5 w-3.5" strokeWidth={2} />
-                        Last updated: {formatLastUpdated(lastDataAt)}
-                    </div>
-                </header>
-
-                {/* Summary cards — single compact row (scroll on narrow viewports) */}
-                <section className="flex flex-shrink-0 gap-2 overflow-x-auto pb-0.5 [scrollbar-gutter:stable]">
-                    <button
-                        type="button"
-                        aria-pressed={summaryIssueFilter === 'all'}
-                        onClick={() => setSummaryIssueFilter('all')}
-                        className={`flex min-w-[6.5rem] shrink-0 flex-col justify-between rounded-xl bg-gradient-to-br from-[#5b4fd4] to-[#7c6ae8] px-2.5 py-2 text-left text-white shadow-sm transition hover:brightness-[1.03] focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 focus-visible:ring-offset-1 dark:focus-visible:ring-offset-slate-900 sm:min-w-0 sm:flex-[1.15] ${
-                            summaryIssueFilter === 'all'
-                                ? 'ring-2 ring-white/60 ring-offset-1 ring-offset-[#f4f6fa] dark:ring-offset-slate-900'
-                                : ''
-                        }`}
+                    <CategoryPicker aria-label="Category filter" mode="filter" className="h-9 w-[200px]" value={categoryFilter} onChange={(v) => setCategoryFilter(v)} />
+                    <select
+                        aria-label="Sale status"
+                        className="input h-9 w-[170px]"
+                        disabled={issue === 'deactivated'}
+                        value={salesStatus}
+                        onChange={(e) => setSalesStatus(e.target.value as SalesStatusFilter)}
                     >
-                        <CircleAlert className="h-4 w-4 opacity-90" strokeWidth={2} />
-                        <div>
-                            <p className="text-xl font-bold tabular-nums leading-tight sm:text-2xl">{issueStats.totalSkus}</p>
-                            <p className="mt-0.5 text-[8px] font-bold uppercase leading-tight tracking-wide text-white/90 sm:text-[9px]">
-                                SKUs TO FIX
-                            </p>
-                        </div>
-                    </button>
-
-                    {(
-                        [
-                            {
-                                id: 'image' as const,
-                                label: 'No image',
-                                short: 'NO IMAGE',
-                                value: issueStats.missingImage,
-                                icon: ImageOff,
-                                iconClass: 'text-violet-600 bg-violet-50 dark:bg-violet-950/40 dark:text-violet-400',
-                            },
-                            {
-                                id: 'barcode' as const,
-                                label: 'No barcode',
-                                short: 'NO BARCODE',
-                                value: issueStats.missingBarcode,
-                                icon: ScanBarcode,
-                                iconClass: 'text-orange-600 bg-orange-50 dark:bg-orange-950/40 dark:text-orange-400',
-                            },
-                            {
-                                id: 'name' as const,
-                                label: 'No name',
-                                short: 'NO NAME',
-                                value: issueStats.missingName,
-                                icon: Type,
-                                iconClass: 'text-sky-600 bg-sky-50 dark:bg-sky-950/40 dark:text-sky-400',
-                            },
-                            {
-                                id: 'deactivated' as const,
-                                label: 'Deactivated',
-                                short: 'DEACTIVATED',
-                                value: issueStats.deactivatedCount,
-                                icon: Ban,
-                                iconClass: 'text-rose-600 bg-rose-50 dark:bg-rose-950/40 dark:text-rose-400',
-                            },
-                            {
-                                id: 'sku' as const,
-                                label: 'No SKU',
-                                short: 'NO SKU',
-                                value: issueStats.missingSku,
-                                icon: Tag,
-                                iconClass: 'text-sky-700 bg-sky-50 dark:bg-sky-950/40 dark:text-sky-300',
-                            },
-                            {
-                                id: 'unit' as const,
-                                label: 'No unit',
-                                short: 'NO UNIT',
-                                value: issueStats.missingUnit,
-                                icon: Ruler,
-                                iconClass: 'text-indigo-600 bg-indigo-50 dark:bg-indigo-950/40 dark:text-indigo-400',
-                            },
-                            {
-                                id: 'weak_pricing' as const,
-                                label: 'Weak pricing',
-                                short: 'WEAK PRICING',
-                                value: issueStats.pricingSkus,
-                                icon: BadgePercent,
-                                iconClass: 'text-orange-600 bg-orange-50 dark:bg-orange-950/40 dark:text-orange-400',
-                            },
-                        ] as const
-                    ).map((c) => {
-                        const Icon = c.icon;
-                        return (
-                            <button
-                                key={c.id}
-                                type="button"
-                                aria-pressed={summaryIssueFilter === c.id}
-                                aria-label={c.label}
-                                onClick={() => setSummaryIssueFilter(c.id)}
-                                className={`${statCardBase} flex flex-col items-stretch gap-1 ${summaryIssueFilter === c.id ? statCardActive : ''}`}
-                            >
-                                <span className={`flex h-7 w-7 items-center justify-center rounded-md ${c.iconClass}`}>
-                                    <Icon className="h-3.5 w-3.5" strokeWidth={2} />
-                                </span>
-                                <p className="text-lg font-bold tabular-nums leading-none text-slate-900 dark:text-white sm:text-xl">
-                                    {formatStatCount(c.value)}
-                                </p>
-                                <p className="text-[8px] font-bold uppercase leading-tight tracking-wide text-slate-500 dark:text-slate-400 sm:text-[9px]">
-                                    {c.short}
-                                </p>
-                            </button>
-                        );
-                    })}
-                </section>
-
-                {/* Info banner */}
-                <div className="flex flex-shrink-0 items-start gap-3 rounded-2xl bg-sky-50 px-4 py-3 text-sm text-sky-900 dark:bg-sky-950/35 dark:text-sky-100">
-                    <Lightbulb className="mt-0.5 h-5 w-5 shrink-0 text-sky-600 dark:text-sky-400" strokeWidth={2} />
-                    <p>
-                        Some products have multiple issues. Fixing one may resolve others automatically.
-                    </p>
+                        <option value="active">For sale</option>
+                        <option value="all">For sale or not</option>
+                        <option value="deactivated_only">Not for sale only</option>
+                    </select>
                 </div>
+                {visibleSelected.length>0 && <>
+                    <Button onClick={beginReview}>Fix selected ({visibleSelected.length})</Button>
+                    <Button variant="secondary" onClick={()=>setSelected([])}>Clear selection</Button>
+                </>}
+                <Button variant="secondary" onClick={exportCsv} disabled={!sorted.length}>
+                    <Download aria-hidden className="size-4" />
+                    Export
+                </Button>
+            </div>
 
-                {/* Toolbar */}
-                <div className="flex flex-shrink-0 flex-col gap-3 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-sm dark:border-slate-700 dark:bg-slate-950 lg:flex-row lg:flex-wrap lg:items-center">
-                    <div className="relative min-w-[200px] flex-1 lg:max-w-md">
-                        <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                        <input
-                            type="text"
-                            className="w-full rounded-xl border border-slate-200 bg-slate-50/80 py-2.5 pl-10 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/25 dark:border-slate-600 dark:bg-slate-900 dark:text-white dark:placeholder:text-slate-500"
-                            placeholder="Search by SKU"
-                            value={search}
-                            onChange={(e) => setSearch(e.target.value)}
-                        />
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                        <select
-                            aria-label="Category filter"
-                            className="rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-800 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/25 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200"
-                            value={categoryFilter}
-                            onChange={(e) => setCategoryFilter(e.target.value)}
-                        >
-                            <option value="all">All categories</option>
-                            <option value="General">General</option>
-                            {categories.map((cat) => (
-                                <option key={cat.id} value={cat.id}>
-                                    {cat.name}
-                                </option>
-                            ))}
-                        </select>
-
-                        <select
-                            aria-label="Issue type filter"
-                            className="rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-800 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/25 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200"
-                            value={issueSelectValue}
-                            onChange={(e) => {
-                                const v = e.target.value;
-                                if (v === 'all') setSummaryIssueFilter('all');
-                                else if (v === 'deactivated') setSummaryIssueFilter('deactivated');
-                                else setSummaryIssueFilter(v as SummaryIssueFilter);
-                            }}
-                        >
-                            <option value="all">All issues</option>
-                            <option value="image">No image</option>
-                            <option value="barcode">No barcode</option>
-                            <option value="name">No name</option>
-                            <option value="sku">No SKU</option>
-                            <option value="unit">No unit</option>
-                            <option value="weak_pricing">Weak pricing</option>
-                            <option value="deactivated">Deactivated</option>
-                        </select>
-
-                        <select
-                            aria-label="Sales status filter"
-                            disabled={summaryIssueFilter === 'deactivated'}
-                            className="rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-800 disabled:cursor-not-allowed disabled:opacity-50 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/25 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200"
-                            value={salesStatusFilter}
-                            onChange={(e) => setSalesStatusFilter(e.target.value as SalesStatusFilter)}
-                        >
-                            <option value="active">Active</option>
-                            <option value="all">All statuses</option>
-                            <option value="deactivated_only">Deactivated only</option>
-                        </select>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 lg:ml-auto">
-                        <Button
-                            type="button"
-                            variant="secondary"
-                            size="sm"
-                            disabled
-                            className="rounded-xl border-slate-200 bg-slate-100 text-slate-400 dark:bg-slate-800 dark:text-slate-500"
-                            title="Bulk fix coming soon"
-                        >
-                            Bulk fix
-                        </Button>
-                        <button
-                            type="button"
-                            onClick={exportCsv}
-                            className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
-                            title="Export CSV"
-                        >
-                            <Upload className="h-4 w-4" strokeWidth={2} />
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => setAdvancedOpen((o) => !o)}
-                            className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-sm font-medium transition ${
-                                advancedOpen
-                                    ? 'border-indigo-300 bg-indigo-50 text-indigo-800 dark:border-indigo-800 dark:bg-indigo-950/50 dark:text-indigo-200'
-                                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
-                            }`}
-                        >
-                            <SlidersHorizontal className="h-4 w-4" strokeWidth={2} />
-                            Advanced
-                        </button>
-                    </div>
-                </div>
-
-                {advancedOpen && (
-                    <p className="flex-shrink-0 text-xs text-slate-500 dark:text-slate-400">
-                        Advanced: extra reorder column and sort direction hints on headers. Weak pricing means retail at or
-                        below cost, or gross margin on retail under 5%. Deactivated lists all SKUs hidden from POS and mobile.
-                    </p>
-                )}
-
-                {/* Table */}
-                <div className="flex min-h-[320px] flex-1 flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-sm dark:border-slate-700 dark:bg-slate-950">
-                    <div className="custom-scrollbar min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]">
-                        <table className="w-full min-w-[900px] text-left">
+            <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[14px] border border-border bg-surface-1 shadow-sm">
+                {pageRows.length === 0 ? (
+                    <EmptyState
+                        icon={<CircleCheck />}
+                        title={nothing ? (issue === 'deactivated' ? 'Every item is for sale' : 'Nothing to fix') : 'No items match'}
+                        description={nothing ? (issue === 'deactivated' ? undefined : 'Every item has its details, and prices cover cost.') : 'Try another search, chip or category.'}
+                    />
+                ) : (
+                    <div className="min-h-0 flex-1 overflow-auto">
+                        <table className="w-full min-w-[960px] border-collapse text-sm">
                             <thead>
-                                <tr>
-                                    <SortTh label="Product" field="name" />
-                                    <SortTh label="Barcode" field="barcode" />
-                                    <SortTh label="Category" field="category" />
-                                    <SortTh label="Unit" field="unit" />
-                                    <SortTh label="Price / cost" field="retailPrice" />
-                                    <SortTh label="Stock" field="onHand" />
-                                    {advancedOpen && <SortTh label="Reorder" field="reorderPoint" />}
-                                    <SortTh label="Issues" field="missing" />
-                                    <th className="sticky top-0 z-10 bg-slate-100/95 px-4 py-3 text-right text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:bg-slate-800/95 dark:text-slate-400">
-                                        Actions
-                                    </th>
+                                <tr className="[&_th]:sticky [&_th]:top-0 [&_th]:z-10 [&_th]:border-b [&_th]:border-border [&_th]:bg-surface-2 [&_th]:px-3.5 [&_th]:py-2.5 [&_th]:text-left [&_th]:text-caption [&_th]:font-semibold [&_th]:text-fg-muted">
+                                    {th('Item', 'name')}
+                                    {th('Barcode', 'barcode')}
+                                    {th('Category', 'category')}
+                                    {th('Unit', 'unit')}
+                                    {th('Price / cost', 'retailPrice', true)}
+                                    {th('Stock', 'onHand', true)}
+                                    {th('Reorder', 'reorderPoint', true)}
+                                    {th('Issues', 'missing')}
+                                    <th />
                                 </tr>
                             </thead>
-                            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                                {pageSlice.length === 0 ? (
-                                    <tr>
-                                        <td
-                                            colSpan={advancedOpen ? 9 : 8}
-                                            className="px-6 py-16 text-center text-sm text-slate-500 dark:text-slate-400"
-                                        >
-                                            {summaryIssueFilter === 'deactivated' && deactivatedSkus.length === 0
-                                                ? 'No SKUs are deactivated for sales.'
-                                                : incomplete.length === 0 && summaryIssueFilter !== 'deactivated'
-                                                  ? 'No catalog issues — data is complete and pricing meets margin rules where prices apply.'
-                                                  : search.trim() !== ''
-                                                    ? 'No rows match your search.'
-                                                    : summaryIssueFilter !== 'all'
-                                                      ? 'No SKUs match this filter.'
-                                                      : 'No rows to show.'}
-                                        </td>
-                                    </tr>
-                                ) : (
-                                    pageSlice.map((item) => {
-                                        const rawIssues = rowIssueLabels(item);
-                                        const displayKeys = displayIssueKeys(rawIssues);
-                                        const pills = displayKeys.map(issuePillMeta);
-                                        const visible = pills.slice(0, 3);
-                                        const more = pills.length - visible.length;
-                                        const marginPct = grossMarginPercentOnRetail(item.retailPrice, item.costPrice);
-                                        const { dotClass } = stockStatusDot(item);
-
-                                        return (
-                                            <tr key={item.id} className="align-top hover:bg-slate-50/80 dark:hover:bg-slate-900/50">
-                                                <td className="px-4 py-3">
-                                                    <div className="flex gap-3">
-                                                        <div className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-slate-200 bg-slate-100 dark:border-slate-600 dark:bg-slate-800">
-                                                            {item.imageUrl ? (
-                                                                <img src={item.imageUrl} alt="" className="h-full w-full object-cover" />
-                                                            ) : (
-                                                                <ImageIcon className="h-5 w-5 text-slate-300 dark:text-slate-600" />
-                                                            )}
-                                                        </div>
-                                                        <div className="min-w-0">
-                                                            <p className="font-semibold text-slate-900 dark:text-white">
-                                                                {item.name || '—'}
-                                                            </p>
-                                                            <p className="mt-0.5 font-mono text-xs text-slate-500 dark:text-slate-400">
-                                                                {item.sku || '—'}
-                                                            </p>
-                                                        </div>
+                            <tbody>
+                                {pageRows.map((item) => {
+                                    const badges = displayIssueKeys(rowIssueLabels(item)).map(issueBadge);
+                                    const margin = grossMarginPercentOnRetail(item.retailPrice, item.costPrice);
+                                    const missing = <span className="font-semibold text-danger">Missing</span>;
+                                    return (
+                                        <tr key={item.id} className="[&_td]:border-b [&_td]:border-border [&_td]:px-3.5 [&_td]:py-2.5 hover:[&_td]:bg-surface-2">
+                                            <td>
+                                                <div className="flex items-center gap-3">
+                                                    <input type="checkbox" aria-label={'Select '+(item.name || item.sku)}
+                                                      checked={selected.includes(item.id)}
+                                                      onChange={e=>setSelected(ids=>ids.includes(item.id)?ids.filter(id=>id!==item.id):[...ids,item.id])}/>
+                                                    <div className="flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-md border border-border bg-surface-2">
+                                                        {item.imageUrl ? <img src={item.imageUrl} alt="" className="size-full object-cover" /> : <ImageOff aria-hidden className="size-4 text-fg-subtle" />}
                                                     </div>
-                                                </td>
-                                                <td className="px-4 py-3 font-mono text-sm">
-                                                    {item.barcode?.trim() ? (
-                                                        item.barcode
-                                                    ) : (
-                                                        <span className="font-bold text-red-600 dark:text-red-400">MISSING</span>
-                                                    )}
-                                                </td>
-                                                <td className="px-4 py-3 text-sm text-slate-700 dark:text-slate-300">
-                                                    {categoryLabel(categories, item.category)}
-                                                </td>
-                                                <td className="px-4 py-3 text-sm">
-                                                    {item.unit?.trim() ? (
-                                                        item.unit
-                                                    ) : (
-                                                        <span className="font-bold text-red-600 dark:text-red-400">MISSING</span>
-                                                    )}
-                                                </td>
-                                                <td className="px-4 py-3">
-                                                    <div className="flex flex-wrap items-center gap-2">
-                                                        <div>
-                                                            <p className="font-semibold text-slate-900 dark:text-white">
-                                                                {CURRENCY} {formatPrice(item.retailPrice)}
-                                                            </p>
-                                                            <p className="text-xs text-slate-500 dark:text-slate-400">
-                                                                C: {CURRENCY} {formatPrice(item.costPrice)}
-                                                            </p>
-                                                        </div>
-                                                        <span
-                                                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold tabular-nums ${marginPillClass(
-                                                                marginPct,
-                                                                item.retailPrice,
-                                                                item.costPrice
-                                                            )}`}
-                                                        >
-                                                            {item.retailPrice > 0
-                                                                ? `${marginPct >= 0 ? '+' : ''}${marginPct.toFixed(1)}%`
-                                                                : '—'}
-                                                        </span>
+                                                    <div className="min-w-0">
+                                                        <p className="max-w-[240px] truncate font-semibold text-fg">{item.name || '—'}</p>
+                                                        <p className="font-mono text-caption text-fg-subtle">{item.sku || '—'}</p>
                                                     </div>
-                                                </td>
-                                                <td className="px-4 py-3">
-                                                    <div className="flex items-center gap-2">
-                                                        <span className={`h-2 w-2 shrink-0 rounded-full ${dotClass}`} />
-                                                        <span className="font-mono text-sm text-slate-800 dark:text-slate-200">
-                                                            {item.onHand}
-                                                        </span>
-                                                    </div>
-                                                </td>
-                                                {advancedOpen && (
-                                                    <td className="px-4 py-3 text-sm tabular-nums text-slate-700 dark:text-slate-300">
-                                                        {item.reorderPoint}
-                                                    </td>
-                                                )}
-                                                <td className="px-4 py-3">
-                                                    <div className="flex max-w-[220px] flex-wrap items-center gap-1">
-                                                        {visible.map((pill, pi) => (
-                                                            <span
-                                                                key={`${item.id}-pill-${pi}-${pill.text}`}
-                                                                className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${pill.className}`}
-                                                            >
-                                                                {pill.text}
-                                                            </span>
-                                                        ))}
-                                                        {more > 0 && (
-                                                            <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
-                                                                +{more} more
-                                                            </span>
-                                                        )}
-                                                    </div>
-                                                </td>
-                                                <td className="px-4 py-3 text-right whitespace-nowrap">
-                                                    <div className="flex items-center justify-end gap-1">
-                                                        <Button
-                                                            type="button"
-                                                            size="sm"
-                                                            className="rounded-lg bg-indigo-600 px-3 hover:bg-indigo-700"
-                                                            onClick={() => openSkuEditModal(item)}
-                                                        >
-                                                            Fix
-                                                        </Button>
-                                                        <details className="relative">
-                                                            <summary className="flex h-9 w-9 cursor-pointer list-none items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 [&::-webkit-details-marker]:hidden">
-                                                                <MoreVertical className="h-4 w-4" strokeWidth={2} />
-                                                            </summary>
-                                                            <div className="absolute right-0 z-20 mt-1 min-w-[120px] rounded-lg border border-slate-200 bg-white py-1 shadow-lg dark:border-slate-600 dark:bg-slate-900">
-                                                                <button
-                                                                    type="button"
-                                                                    className="w-full px-3 py-2 text-left text-sm hover:bg-slate-50 dark:hover:bg-slate-800"
-                                                                    onClick={() => openSkuEditModal(item)}
-                                                                >
-                                                                    Fix
-                                                                </button>
-                                                            </div>
-                                                        </details>
-                                                    </div>
-                                                </td>
-                                            </tr>
-                                        );
-                                    })
-                                )}
+                                                </div>
+                                            </td>
+                                            <td className="font-mono">{item.barcode?.trim() || missing}</td>
+                                            <td className="text-fg-muted">{catOf(item)}</td>
+                                            <td>{item.unit?.trim() || missing}</td>
+                                            <td className="text-right">
+                                                <div className="font-mono tabular-nums text-fg">{CURRENCY} {fmt(item.retailPrice)}</div>
+                                                <div className="flex items-center justify-end gap-1.5 text-caption text-fg-subtle">
+                                                    <span className="font-mono">cost {fmt(item.costPrice)}</span>
+                                                    <Badge tone={marginTone(margin, item.retailPrice, item.costPrice)}>{item.retailPrice > 0 ? `${margin >= 0 ? '+' : ''}${margin.toFixed(1)}%` : '—'}</Badge>
+                                                </div>
+                                            </td>
+                                            <td className="text-right font-mono tabular-nums">{item.onHand}</td>
+                                            <td className="text-right font-mono tabular-nums text-fg-muted">{item.reorderPoint}</td>
+                                            <td>
+                                                <div className="flex max-w-[240px] flex-wrap gap-1">
+                                                    {badges.map((b, i) => (
+                                                        <Badge key={`${b.text}-${i}`} tone={b.tone}>{b.text}</Badge>
+                                                    ))}
+                                                </div>
+                                            </td>
+                                            <td className="text-right">
+                                                <Button size="sm" onClick={() => setEditing(items.find((i) => i.id === item.id) ?? item)}>
+                                                    Fix
+                                                </Button>
+                                            </td>
+                                        </tr>
+                                    );
+                                })}
                             </tbody>
                         </table>
                     </div>
+                )}
+                {sorted.length > 0 && (
+                    <div className="flex shrink-0 items-center justify-between border-t border-border px-4 py-2.5 text-caption text-fg-muted">
+                        <span>
+                            {(safePage - 1) * PAGE_SIZE + 1}–{Math.min(safePage * PAGE_SIZE, sorted.length)} of {sorted.length.toLocaleString()} items
+                        </span>
+                        <div className="flex items-center gap-1">
+                            <Button size="icon" variant="ghost" disabled={safePage <= 1} onClick={() => setPage(safePage - 1)} aria-label="Previous page">
+                                <ChevronLeft aria-hidden className="size-4" />
+                            </Button>
+                            <span className="num">{safePage} / {totalPages}</span>
+                            <Button size="icon" variant="ghost" disabled={safePage >= totalPages} onClick={() => setPage(safePage + 1)} aria-label="Next page">
+                                <ChevronRight aria-hidden className="size-4" />
+                            </Button>
+                        </div>
+                    </div>
+                )}
+            </section>
 
-                    {/* Pagination */}
-                    {totalEntries > 0 && (
-                        <footer className="flex flex-shrink-0 flex-col items-stretch justify-between gap-3 border-t border-slate-100 px-4 py-3 text-sm text-slate-500 dark:border-slate-800 dark:text-slate-400 sm:flex-row sm:items-center">
-                            <p>
-                                Showing {(safePage - 1) * PAGE_SIZE + 1} to{' '}
-                                {Math.min(safePage * PAGE_SIZE, totalEntries)} of {totalEntries} entries
-                            </p>
-                            <div className="flex items-center gap-1">
-                                <button
-                                    type="button"
-                                    disabled={safePage <= 1}
-                                    onClick={() => setPage((p) => Math.max(1, p - 1))}
-                                    className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-slate-600 enabled:hover:bg-slate-50 disabled:opacity-40 dark:border-slate-600 dark:text-slate-300 dark:enabled:hover:bg-slate-800"
-                                >
-                                    ‹
-                                </button>
-                                {Array.from({ length: totalPages }, (_, i) => i + 1)
-                                    .filter((n) => {
-                                        if (totalPages <= 7) return true;
-                                        if (n === 1 || n === totalPages) return true;
-                                        if (Math.abs(n - safePage) <= 1) return true;
-                                        return false;
-                                    })
-                                    .map((n, idx, arr) => {
-                                        const prev = arr[idx - 1];
-                                        const showEllipsis = prev && n - prev > 1;
-                                        return (
-                                            <React.Fragment key={n}>
-                                                {showEllipsis && <span className="px-1 text-slate-400">…</span>}
-                                                <button
-                                                    type="button"
-                                                    onClick={() => setPage(n)}
-                                                    className={`min-w-[2rem] rounded-lg px-2.5 py-1.5 text-center text-sm font-medium ${
-                                                        n === safePage
-                                                            ? 'bg-indigo-600 text-white shadow-sm'
-                                                            : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
-                                                    }`}
-                                                >
-                                                    {n}
-                                                </button>
-                                            </React.Fragment>
-                                        );
-                                    })}
-                                <button
-                                    type="button"
-                                    disabled={safePage >= totalPages}
-                                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                                    className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-slate-600 enabled:hover:bg-slate-50 disabled:opacity-40 dark:border-slate-600 dark:text-slate-300 dark:enabled:hover:bg-slate-800"
-                                >
-                                    ›
-                                </button>
-                            </div>
-                        </footer>
-                    )}
-                </div>
-            </div>
-
-            <AddOrEditSkuModal
-                key={skuToEdit?.id ?? 'sku-edit'}
-                isOpen={skuEditOpen}
-                onClose={closeSkuEditModal}
-                initialEditingItem={skuToEdit}
-            />
+            <AddOrEditSkuModal key={editing?.id ?? 'sku-edit'} isOpen={!!editing} onClose={() => {setEditing(null);setReview([])}} onItemReady={saved} initialEditingItem={editing} />
         </div>
     );
 };

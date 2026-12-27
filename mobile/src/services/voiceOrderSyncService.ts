@@ -1,3 +1,5 @@
+import {workOwner} from './mobileSession';
+import {channel,pageShop} from './channel';
 import { voiceOrderApi } from '../api';
 import {
     getPendingVoiceOrders,
@@ -6,10 +8,12 @@ import {
 } from './voiceOrderSyncStore';
 
 export async function processVoiceOrderQueue(): Promise<{ succeeded: number; failed: number }> {
+    if(channel()?.fulfillment!=='cloud')return {succeeded:0,failed:0};
     const pending = await getPendingVoiceOrders();
     let succeeded = 0;
     let failed = 0;
     for (const item of pending.filter((p) => p.status === 'pending' || p.status === 'failed')) {
+        if (item.shopSlug!==pageShop()||!item.owner||workOwner(item.shopSlug)!==item.owner) continue;
         try {
             await updatePendingVoiceOrder(item.localId, { status: 'syncing' });
             const created = await voiceOrderApi.create({

@@ -1,11 +1,18 @@
+import { editionRouter } from '../editionRouter.js';
+import { idempotent } from '../../services/idempotency.js';
 import express from 'express';
 import { getProcurementService } from '../../services/procurementService.js';
 import { checkRole } from '../../middleware/roleMiddleware.js';
+import { errorBody } from '../../services/corrections/types.js';
 
-const router = express.Router();
+const router = editionRouter('shop/procurement');
+
+/** WP-21-D7: the payer and the drawer/safe they named, from the session (a counterCash field in the body is ignored). */
+const counterCashOf = (req: any) => ({ reserved:req.app.locals.hybridAccountRoles,userId: req.userId ?? null, role: req.userRole ?? null, request: req.body?.cashSource ?? null });
 
 function procurementWriteErrorStatus(e: any): number {
-  if (e?.statusCode === 409) return 409;
+  // A refusal that carries its own status (e.g. the drawer rules, WP-21-D7) keeps it.
+  if (Number.isInteger(e?.statusCode) && e.statusCode >= 400 && e.statusCode < 500) return e.statusCode;
   const m = String(e?.message || '');
   if (
     /line \d|expiry|quantity|required|must be|cannot (change|reverse)|negative|no warehouse|not found|paid|outstanding balance/i.test(
@@ -37,12 +44,12 @@ router.get('/purchase-bills/:id', checkRole(['admin', 'accountant']), async (req
   }
 });
 
-router.post('/purchase-bills', checkRole(['admin', 'accountant']), async (req: any, res) => {
+router.post('/purchase-bills', checkRole(['admin', 'accountant']), idempotent('purchase_bill.create'), async (req: any, res) => {
   try {
-    const id = await getProcurementService().createPurchaseBill(req.tenantId, req.body);
+    const id = await getProcurementService().createPurchaseBill(req.tenantId, { ...req.body, counterCash: counterCashOf(req) });
     res.status(201).json({ id, message: 'Purchase bill created' });
   } catch (e: any) {
-    res.status(procurementWriteErrorStatus(e)).json({ error: e.message });
+    res.status(procurementWriteErrorStatus(e)).json(errorBody(e));
   }
 });
 
@@ -51,16 +58,16 @@ router.patch('/purchase-bills/:id', checkRole(['admin', 'accountant']), async (r
     await getProcurementService().updatePurchaseBill(req.tenantId, req.params.id, req.body);
     res.json({ message: 'Purchase bill updated' });
   } catch (e: any) {
-    res.status(procurementWriteErrorStatus(e)).json({ error: e.message });
+    res.status(procurementWriteErrorStatus(e)).json(errorBody(e));
   }
 });
 
 router.post('/purchase-bills/:id/post', checkRole(['admin', 'accountant']), async (req: any, res) => {
   try {
-    await getProcurementService().postPurchaseBill(req.tenantId, req.params.id, req.body);
+    await getProcurementService().postPurchaseBill(req.tenantId, req.params.id, { ...req.body, counterCash: counterCashOf(req) });
     res.json({ message: 'Purchase bill posted' });
   } catch (e: any) {
-    res.status(procurementWriteErrorStatus(e)).json({ error: e.message });
+    res.status(procurementWriteErrorStatus(e)).json(errorBody(e));
   }
 });
 
@@ -69,7 +76,7 @@ router.delete('/purchase-bills/:id', checkRole(['admin', 'accountant']), async (
     await getProcurementService().deletePurchaseBill(req.tenantId, req.params.id);
     res.json({ message: 'Purchase bill deleted' });
   } catch (e: any) {
-    res.status(procurementWriteErrorStatus(e)).json({ error: e.message });
+    res.status(procurementWriteErrorStatus(e)).json(errorBody(e));
   }
 });
 
@@ -83,12 +90,12 @@ router.get('/supplier-payments', checkRole(['admin', 'accountant']), async (req:
   }
 });
 
-router.post('/supplier-payments', checkRole(['admin', 'accountant']), async (req: any, res) => {
+router.post('/supplier-payments', checkRole(['admin', 'accountant']), idempotent('supplier_payment.create'), async (req: any, res) => {
   try {
-    const id = await getProcurementService().recordSupplierPayment(req.tenantId, req.body);
+    const id = await getProcurementService().recordSupplierPayment(req.tenantId, req.body, { counterCash: counterCashOf(req) });
     res.status(201).json({ id, message: 'Supplier payment recorded' });
   } catch (e: any) {
-    res.status(500).json({ error: e.message });
+    res.status(procurementWriteErrorStatus(e)).json(errorBody(e));
   }
 });
 
@@ -107,7 +114,7 @@ router.put('/supplier-payments/:id', checkRole(['admin', 'accountant']), async (
     await getProcurementService().updateSupplierPayment(req.tenantId, req.params.id, req.body);
     res.json({ message: 'Supplier payment updated' });
   } catch (e: any) {
-    res.status(500).json({ error: e.message });
+    res.status(procurementWriteErrorStatus(e)).json(errorBody(e));
   }
 });
 
@@ -116,7 +123,7 @@ router.delete('/supplier-payments/:id', checkRole(['admin', 'accountant']), asyn
     await getProcurementService().deleteSupplierPayment(req.tenantId, req.params.id);
     res.json({ message: 'Supplier payment deleted' });
   } catch (e: any) {
-    res.status(500).json({ error: e.message });
+    res.status(procurementWriteErrorStatus(e)).json(errorBody(e));
   }
 });
 

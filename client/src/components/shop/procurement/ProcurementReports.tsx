@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Bell, Calendar, Settings } from 'lucide-react';
+import { canReachServer } from '../../../config/connectivity';
 import { procurementApi, shopApi } from '../../../services/shopApi';
 import { getProcurementCache, setProcurementCache } from '../../../services/procurementSyncService';
 import { getTenantId } from '../../../services/posOfflineDb';
+import {useShopDay} from '../../../hooks/useShopDay';
 import APAgingReport from './APAgingReport';
-import InventoryValuationReport from './InventoryValuationReport';
+import InventoryValuationReport, {stockStatusLabel} from './InventoryValuationReport';
 import SupplierLedgerReport from './SupplierLedgerReport';
 
 type ReportTab = 'ledger' | 'ap-aging' | 'inventory';
@@ -12,100 +13,83 @@ type ReportTab = 'ledger' | 'ap-aging' | 'inventory';
 export type ProcurementReportsProps = {
   /** Opens the new purchase bill flow (Procurement → Purchase Bills). */
   onNewBill?: () => void;
+  onSuppliers?:()=>void;
 };
 
-export default function ProcurementReports({ onNewBill }: ProcurementReportsProps) {
+export default function ProcurementReports({ onNewBill,onSuppliers }: ProcurementReportsProps) {
   const [tab, setTab] = useState<ReportTab>('ledger');
   const [vendors, setVendors] = useState<any[]>([]);
   const [supplierFilter, setSupplierFilter] = useState('');
   const [ledger, setLedger] = useState<any>(null);
   const [apAging, setApAging] = useState<any>(null);
   const [inventoryVal, setInventoryVal] = useState<any>(null);
+  const {day:calendarDay} = useShopDay(apAging?.timeZone);
+  const rollover = tab === 'ap-aging' ? calendarDay : '';
   const [loading, setLoading] = useState(false);
+  const denied = React.useRef(new Set<ReportTab>());
+  const [message,setMessage] = useState('');
   const [inventoryRefreshKey, setInventoryRefreshKey] = useState(0);
 
   useEffect(() => {
-    shopApi.getVendors().then((v) => setVendors(Array.isArray(v) ? v : []));
+    shopApi.getVendors().then((v) => setVendors(Array.isArray(v) ? v : [])).catch(()=>setVendors([]));
   }, []);
 
   useEffect(() => {
-    if (tab === 'ledger') {
-      setLoading(true);
-      const tenantId = getTenantId();
-      const isOnline = typeof navigator !== 'undefined' && navigator.onLine;
-      if (isOnline) {
-        procurementApi.getSupplierLedger(supplierFilter || undefined)
-          .then((data) => {
-            setLedger(data);
-            if (tenantId) setProcurementCache(tenantId, { supplierLedger: data }, `ledger_${supplierFilter || 'all'}`).catch(() => {});
-          })
-          .catch(() => {
-            if (tenantId) getProcurementCache(tenantId, `ledger_${supplierFilter || 'all'}`).then((c) => { if (c?.data?.supplierLedger) setLedger(c.data.supplierLedger); });
-          })
-          .finally(() => setLoading(false));
-      } else if (tenantId) {
-        getProcurementCache(tenantId, `ledger_${supplierFilter || 'all'}`)
-          .then((c) => { if (c?.data?.supplierLedger) setLedger(c.data.supplierLedger); })
-          .finally(() => setLoading(false));
-      } else setLoading(false);
-    } else if (tab === 'ap-aging') {
-      setLoading(true);
-      const tenantId = getTenantId();
-      const isOnline = typeof navigator !== 'undefined' && navigator.onLine;
-      if (isOnline) {
-        procurementApi.reports.apAging()
-          .then((data) => {
-            setApAging(data);
-            if (tenantId) setProcurementCache(tenantId, { apAging: data }).catch(() => {});
-          })
-          .catch(() => {
-            if (tenantId) getProcurementCache(tenantId).then((c) => { if (c?.data?.apAging) setApAging(c.data.apAging); });
-          })
-          .finally(() => setLoading(false));
-      } else if (tenantId) {
-        getProcurementCache(tenantId)
-          .then((c) => { if (c?.data?.apAging) setApAging(c.data.apAging); })
-          .finally(() => setLoading(false));
-      } else setLoading(false);
-    } else if (tab === 'inventory') {
-      setLoading(true);
-      const tenantId = getTenantId();
-      const isOnline = typeof navigator !== 'undefined' && navigator.onLine;
-      if (isOnline) {
-        procurementApi.reports.inventoryValuation()
-          .then((data) => {
-            setInventoryVal(data);
-            if (tenantId) setProcurementCache(tenantId, { inventoryValuation: data }).catch(() => {});
-          })
-          .catch(() => {
-            if (tenantId) getProcurementCache(tenantId).then((c) => { if (c?.data?.inventoryValuation) setInventoryVal(c.data.inventoryValuation); });
-          })
-          .finally(() => setLoading(false));
-      } else if (tenantId) {
-        getProcurementCache(tenantId)
-          .then((c) => { if (c?.data?.inventoryValuation) setInventoryVal(c.data.inventoryValuation); })
-          .finally(() => setLoading(false));
-      } else setLoading(false);
-    }
-  }, [tab, supplierFilter, inventoryRefreshKey]);
+    let current = true;
+    const tenant = getTenantId();
+    const key = tab === 'ledger' ? 'supplierLedger' : tab === 'inventory' ? 'inventoryValuation' : 'apAging';
+    const subKey = tab === 'ledger' ? 'ledger_'+(supplierFilter || 'all') : 'report_'+key;
+    const show = tab === 'ledger' ? setLedger : tab === 'inventory' ? setInventoryVal : setApAging;
+    setMessage('');
+    show(null);
+    setLoading(true);
+    const read = async () => {
+      try {
+        if (!canReachServer()) throw new Error('Offline');
+        const data = await (tab === 'ledger' ? procurementApi.getSupplierLedger(supplierFilter || undefined)
+          : tab === 'inventory' ? procurementApi.reports.inventoryValuation() : procurementApi.reports.apAging());
+        if (!current || getTenantId() !== tenant) return;
+        if (!data) throw new Error('No report');
+        denied.current.delete(tab);
+        show(data);
+        if (tenant) void setProcurementCache(tenant, {[key]:data}, subKey).catch(()=>{});
+      } catch (e:any) {
+        if (!current) return;
+        if (e?.status === 403 || e?.status === 401 || denied.current.has(tab)) {
+          denied.current.add(tab);
+          setMessage('Report access denied.');
+          return;
+        }
+        const cached = tenant ? await getProcurementCache(tenant,subKey).catch(()=>null) : null;
+        const shared = tenant && tab !== 'ledger' ? await getProcurementCache(tenant).catch(()=>null) : null;
+        if (!current || getTenantId() !== tenant) return;
+        const record = [cached, shared].filter(x=>x?.data?.[key]!=null)
+          .sort((a,b)=>String(b?.cachedAt).localeCompare(String(a?.cachedAt)))[0];
+        if (record) {
+          show(record.data[key]);
+          setMessage('Saved report from '+record.cachedAt+'. Current data unavailable.');
+        } else setMessage('Could not load current report.');
+      } finally {
+        if (current) setLoading(false);
+      }
+    };
+    void read();
+    return ()=>{current=false};
+  }, [tab, supplierFilter, inventoryRefreshKey, rollover]);
 
   const refetchInventoryValuation = useCallback(() => {
     setInventoryRefreshKey((k) => k + 1);
   }, []);
 
-  const exportInventoryCsv = useCallback(() => {
-    const items = inventoryVal?.items;
+  const exportInventoryCsv = useCallback((items:any[]) => {
     if (!Array.isArray(items) || items.length === 0) return;
-    const escape = (s: string) => `"${String(s).replace(/"/g, '""')}"`;
+    const escape = (s: string) => `"${String(/^\s*[=+@-]/.test(s)?"'"+s:s).replace(/"/g, '""')}"`;
     const lines: string[] = [
       ['Product name', 'SKU', 'Quantity', 'Unit cost', 'Total value', 'Stock status'].join(','),
     ];
     for (const r of items as any[]) {
-      const rp = Math.max(1, Number(r.reorder_point ?? 10) || 10);
-      const q = Number(r.quantity_on_hand) || 0;
-      let status = 'HEALTHY';
-      if (q <= rp) status = 'LOW STOCK';
-      else if (q <= rp * 3) status = 'MEDIUM';
+      const status = stockStatusLabel(r).label;
+      const q = r.quantity_on_hand ?? '';
       lines.push(
         [
           escape(String(r.name ?? '')),
@@ -123,36 +107,37 @@ export default function ProcurementReports({ onNewBill }: ProcurementReportsProp
     a.download = `inventory-valuation-${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(a.href);
-  }, [inventoryVal]);
+  }, []);
 
   const exportApAgingCsv = useCallback(() => {
     if (!apAging?.rows?.length) return;
-    const now = new Date();
+    const now = new Date(apAging.asOf || calendarDay);
     const escape = (s: string) => `"${String(s).replace(/"/g, '""')}"`;
     const lines: string[] = [
       ['Supplier', 'Invoice', 'Due date', 'Days overdue', 'Amount', 'Aging bucket'].join(','),
     ];
     for (const r of apAging.rows as any[]) {
-      const rawDue = r.due_date || r.bill_date;
+      const rawDue = r.due_date;
       const due = rawDue ? new Date(rawDue) : null;
       let days = 0;
       if (due && !Number.isNaN(due.getTime())) {
         days = Math.floor((now.getTime() - due.getTime()) / (24 * 60 * 60 * 1000));
       }
-      const d = Math.max(0, days);
+      const d = Math.max(0, r.days_overdue??days);
       let bucket = 'CURRENT';
       if (d <= 0) bucket = 'CURRENT';
       else if (d <= 30) bucket = '1-30 DAYS';
       else if (d <= 60) bucket = '31-60 DAYS';
       else bucket = '61+ DAYS';
       const inv = `#${r.bill_number || ''}`;
-      const dueStr = rawDue ? new Date(rawDue).toISOString().slice(0, 10) : '';
+      const dueStr = rawDue ? String(rawDue).slice(0,10) : 'Due date not set';
+      if(!rawDue)bucket='Undated';
       lines.push(
         [
           escape(String(r.supplier_name || '')),
           escape(inv),
           escape(dueStr),
-          String(d),
+          rawDue?String(d):'',
           String(Number(r.balance_due) || 0),
           escape(bucket),
         ].join(',')
@@ -161,10 +146,10 @@ export default function ProcurementReports({ onNewBill }: ProcurementReportsProp
     const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `ap-aging-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `ap-aging-${apAging.asOf || calendarDay}.csv`;
     a.click();
     URL.revokeObjectURL(a.href);
-  }, [apAging]);
+  }, [apAging,calendarDay]);
 
   return (
     <div className="space-y-6">
@@ -215,31 +200,10 @@ export default function ProcurementReports({ onNewBill }: ProcurementReportsProp
 
             {tab === 'ap-aging' && (
               <>
-                <div className="mr-1 flex items-center gap-0.5 text-slate-500 dark:text-slate-400">
-                  <button
-                    type="button"
-                    className="rounded-xl p-2 hover:bg-slate-100 dark:hover:bg-slate-800"
-                    aria-label="Calendar"
-                  >
-                    <Calendar className="h-5 w-5" strokeWidth={1.75} />
-                  </button>
-                  <button
-                    type="button"
-                    className="rounded-xl p-2 hover:bg-slate-100 dark:hover:bg-slate-800"
-                    aria-label="Notifications"
-                  >
-                    <Bell className="h-5 w-5" strokeWidth={1.75} />
-                  </button>
-                  <button
-                    type="button"
-                    className="rounded-xl p-2 hover:bg-slate-100 dark:hover:bg-slate-800"
-                    aria-label="Settings"
-                  >
-                    <Settings className="h-5 w-5" strokeWidth={1.75} />
-                  </button>
-                </div>
+                <span className="text-caption text-fg-muted">Current balances · undated bills are excluded from overdue amounts</span>
                 <button
                   type="button"
+                  disabled={loading || !apAging?.rows?.length}
                   onClick={exportApAgingCsv}
                   className="text-sm font-semibold text-slate-700 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white"
                 >
@@ -260,13 +224,14 @@ export default function ProcurementReports({ onNewBill }: ProcurementReportsProp
         </div>
       </div>
 
+      {message && <div role="alert">{message} <button type="button" className="underline" onClick={refetchInventoryValuation}>Retry</button></div>}
       {loading && (
         <div className="rounded-2xl border border-slate-200/80 bg-white p-12 text-center text-slate-500 shadow-sm dark:border-slate-700 dark:bg-slate-900">
           Loading report…
         </div>
       )}
 
-      {tab === 'ledger' && ledger && !loading && <SupplierLedgerReport data={ledger} />}
+      {tab === 'ledger' && ledger && !loading && <SupplierLedgerReport key={supplierFilter} data={ledger} onSuppliers={onSuppliers} />}
 
       {tab === 'ap-aging' && !loading && apAging && <APAgingReport data={apAging} />}
       {tab === 'ap-aging' && !loading && !apAging && (

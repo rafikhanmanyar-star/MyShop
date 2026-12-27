@@ -1,3 +1,4 @@
+import {hybrid} from '../../services/channel';
 import { memo } from 'react';
 import { Link } from 'react-router-dom';
 
@@ -22,6 +23,7 @@ function HomeLoyaltyCard({ shopSlug, brandName, loyalty }: Props) {
         </span>
         <div className="home-loyalty-card__text">
           <p className="home-loyalty-card__brand-line">{brandName}</p>
+          {hybrid(shopSlug) && <p className="home-loyalty-card__hint">Online account balance only. Standalone purchases are not included.</p>}
           {loyalty.fetchFailed && loyalty.totalPoints == null ? (
             <p className="home-loyalty-card__points">Points unavailable</p>
           ) : loyalty.totalPoints == null && !loyalty.fetchFailed ? (

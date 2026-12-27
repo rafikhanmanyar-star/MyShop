@@ -1,6 +1,8 @@
 import React from 'react';
 import { motion } from 'framer-motion';
-import { ChevronRight, Pencil, Trash2 } from 'lucide-react';
+import { ChevronRight, Lock, Pencil, Trash2 } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { sourceDocumentLink } from '../../../corrections/sourceDocument';
 import type { LedgerJournalEntry } from './types';
 import { SourceBadge } from './SourceBadge';
 import { ledgerLineTotals } from './LedgerToolbar';
@@ -32,7 +34,7 @@ export const LedgerTransactionCard: React.FC<LedgerTransactionCardProps> = ({
   const dateStr = typeof entry.date === 'string' ? entry.date.slice(0, 10) : new Date(entry.date).toISOString().slice(0, 10);
   const readable = () => {
     try {
-      return new Date(dateStr).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+      return new Date(dateStr+'T12:00:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
     } catch {
       return dateStr;
     }
@@ -43,7 +45,7 @@ export const LedgerTransactionCard: React.FC<LedgerTransactionCardProps> = ({
       layout
       role="button"
       tabIndex={0}
-      onClick={onOpen}
+      onClick={e=>{e.currentTarget.focus({preventScroll:true});onOpen()}}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
@@ -97,7 +99,18 @@ export const LedgerTransactionCard: React.FC<LedgerTransactionCardProps> = ({
             <p className="text-sm font-bold text-muted-foreground dark:text-[#94A3B8]">{formatAmt(tc)}</p>
           </div>
         </div>
-        {isAdmin ? (
+        {sourceDocumentLink(entry.sourceModule, entry.orderRef??entry.sourceId) ? (
+          // WP-17: posted by a document — read-only here; the document is corrected instead.
+          <Link
+            to={sourceDocumentLink(entry.sourceModule, entry.orderRef??entry.sourceId)!.to}
+            onClick={(e) => e.stopPropagation()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-caption font-medium text-fg-muted hover:border-border-strong hover:text-brand"
+            title="Posted automatically — correct the source document instead"
+          >
+            <Lock className="h-3.5 w-3.5" aria-hidden />
+            {sourceDocumentLink(entry.sourceModule, entry.orderRef??entry.sourceId)!.label}
+          </Link>
+        ) : isAdmin ? (
           <div className="flex items-center gap-1 rounded-xl border border-[#E5E7EB] bg-muted/40 p-1 dark:border-[#1F2937]" onClick={(e) => e.stopPropagation()} role="presentation">
             <button
               type="button"

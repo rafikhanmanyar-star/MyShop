@@ -3,6 +3,7 @@
  * Uses the same database as posOfflineDb (myshop_pos_offline v3+).
  */
 
+import { apiClient } from '../services/apiClient';
 import { openPosOfflineDb } from '../services/posOfflineDb';
 
 export type ConflictPolicy = 'latest_wins' | 'server_wins';
@@ -19,13 +20,17 @@ export type SyncQueueEntity =
 export type SyncQueueOperation = 'CREATE' | 'UPDATE' | 'DELETE';
 
 export interface SyncQueueItem {
+  /** Absent on legacy rows. Never infer their ownership from the current login. */
+  tenantId?: string;
   localId: string;
   entityType: SyncQueueEntity;
   operation: SyncQueueOperation;
   payloadJson: string;
   createdAt: string;
   retryCount: number;
-  syncStatus: 'PENDING' | 'SYNCING' | 'SYNCED' | 'FAILED';
+  /** HELD: the server keeps it for the owner's review (a queued sale whose shift closed); re-checked once per sync run.
+   *  DECLINED: the owner declined it on the server; never sent again. */
+  syncStatus: 'PENDING' | 'SYNCING' | 'SYNCED' | 'FAILED' | 'HELD' | 'DECLINED' | 'BLOCKED';
   lastError?: string;
   dependsOnLocalId?: string;
   serverId?: string;
@@ -366,9 +371,16 @@ export async function applyLocalStockDeduction(
   );
 }
 
+function mine(job: SyncQueueItem): boolean {
+  return !!job.tenantId && job.tenantId === apiClient.getTenantId();
+}
+
 export async function enqueueSyncJob(item: Omit<SyncQueueItem, 'retryCount' | 'syncStatus'> & Partial<Pick<SyncQueueItem, 'retryCount' | 'syncStatus'>>): Promise<void> {
+  const tenantId = apiClient.getTenantId();
+  if (!tenantId || item.tenantId !== tenantId) throw new Error('Shop changed. Sale was not queued.');
   const full: SyncQueueItem = {
     ...item,
+    tenantId,
     retryCount: item.retryCount ?? 0,
     syncStatus: item.syncStatus ?? 'PENDING',
   };
@@ -376,7 +388,7 @@ export async function enqueueSyncJob(item: Omit<SyncQueueItem, 'retryCount' | 's
     (db) =>
       new Promise<void>((resolve, reject) => {
         const t = db.transaction('sync_queue', 'readwrite');
-        t.objectStore('sync_queue').put(full);
+        t.objectStore('sync_queue').add(full);
         txDone(t)
           .then(() => {
             if (typeof window !== 'undefined') {
@@ -398,11 +410,11 @@ export async function updateSyncJob(localId: string, patch: Partial<SyncQueueIte
         const r = s.get(localId);
         r.onsuccess = () => {
           const cur = r.result as SyncQueueItem | undefined;
-          if (!cur) {
+          if (!cur || !mine(cur)) {
             txDone(t).then(resolve).catch(reject);
             return;
           }
-          s.put({ ...cur, ...patch });
+          s.put({ ...cur, ...patch, localId, tenantId: cur.tenantId });
           txDone(t).then(resolve).catch(reject);
         };
         r.onerror = () => reject(r.error);
@@ -422,7 +434,7 @@ export async function resetAbandonedSyncingJobs(): Promise<void> {
         r.onsuccess = () => {
           const all = (r.result as SyncQueueItem[]) || [];
           for (const j of all) {
-            if (j.syncStatus === 'SYNCING') {
+            if (mine(j) && j.syncStatus === 'SYNCING') {
               s.put({ ...j, syncStatus: 'PENDING' as const });
               changed = true;
             }
@@ -447,7 +459,7 @@ export async function getPendingSyncJobs(): Promise<SyncQueueItem[]> {
           const all = (r.result as SyncQueueItem[]) || [];
           resolve(
             all
-              .filter((j) => j.syncStatus === 'PENDING' || j.syncStatus === 'FAILED')
+              .filter(mine).filter((j) => j.syncStatus === 'PENDING' || j.syncStatus === 'FAILED' || j.syncStatus === 'HELD')
               .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
           );
         };
@@ -461,12 +473,29 @@ export async function countPendingSyncJobs(): Promise<number> {
   return j.length;
 }
 
+/** Queued sales the server held for the owner or the owner declined (shown under "Changes not saved"). */
+export async function getHeldOrDeclinedSyncJobs(): Promise<SyncQueueItem[]> {
+  return withDb(
+    (db) =>
+      new Promise((resolve, reject) => {
+        const r = db.transaction('sync_queue', 'readonly').objectStore('sync_queue').getAll();
+        r.onsuccess = () =>
+          resolve(((r.result as SyncQueueItem[]) || []).filter(mine).filter((j) => j.syncStatus === 'HELD' || j.syncStatus === 'DECLINED' || j.syncStatus === 'BLOCKED'));
+        r.onerror = () => reject(r.error);
+      })
+  );
+}
+
 export async function removeSyncJob(localId: string): Promise<void> {
   return withDb(
     (db) =>
       new Promise((resolve, reject) => {
         const t = db.transaction('sync_queue', 'readwrite');
-        t.objectStore('sync_queue').delete(localId);
+        const s = t.objectStore('sync_queue');
+        const r = s.get(localId);
+        r.onsuccess = () => {
+          if (r.result && mine(r.result)) s.delete(localId);
+        };
         txDone(t)
           .then(() => {
             if (typeof window !== 'undefined') {

@@ -122,7 +122,7 @@ export default function ShoppingListPage({ embedded = false, listIdOverride, con
             }
 
             if (cartItems.length > 0) {
-                dispatch({ type: 'MERGE_RECIPE_CART_ITEMS', lines: cartItems });
+                dispatch({ type: 'MERGE_RECIPE_CART_ITEMS', lines: await (await import('../../services/bridge')).publishedLines(shopSlug,cartItems) });
             }
 
             if (externalCnt > 0) {

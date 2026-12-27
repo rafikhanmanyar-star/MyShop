@@ -67,7 +67,7 @@ function parsePeriodStatsFromSalesBySource(data: unknown): PeriodStats | null {
   return {
     totalSales: posOrders + mobileOrders,
     totalRevenue: posGross + mobileGross,
-    netRevenue: posNet + mobileGross,
+    netRevenue: posNet + Number(mobile.netRevenue ?? mobileGross),
   };
 }
 
@@ -165,7 +165,7 @@ function dashboardTiles(data: MobileOverviewData, period: MobilePeriod): MobileS
         featured: true,
       },
       { label: 'Net sales today', value: formatMoney(data.dailyNetSales) },
-      { label: 'Net profit today', value: formatMoney(data.dailyNetProfit) },
+      { label: 'Gross profit today', value: formatMoney(data.dailyNetProfit) },
       { label: 'Low stock SKUs', value: String(s?.lowStockItems ?? 0) },
       { label: 'Mobile pending', value: String(s?.mobileOrdersPending ?? 0) },
     ];
@@ -175,8 +175,8 @@ function dashboardTiles(data: MobileOverviewData, period: MobilePeriod): MobileS
     Exclude<MobilePeriod, 'today'>,
     { stats: PeriodStats | null; profit: ProfitStats | null; days: number; profitLabel: string }
   > = {
-    weekly: { stats: data.periodWeekly, profit: data.profit7d, days: 7, profitLabel: '7-day profit' },
-    monthly: { stats: data.periodMonthly, profit: data.profit30d, days: 30, profitLabel: '30-day profit' },
+    weekly: { stats: data.periodWeekly, profit: data.profit7d, days: 7, profitLabel: '7-day gross profit' },
+    monthly: { stats: data.periodMonthly, profit: data.profit30d, days: 30, profitLabel: '30-day gross profit' },
   };
 
   const cfg = periodConfig[period];

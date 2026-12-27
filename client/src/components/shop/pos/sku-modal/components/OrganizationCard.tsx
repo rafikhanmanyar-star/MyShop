@@ -1,16 +1,17 @@
 import React, { useMemo } from 'react';
 import type { UseFormSetValue, UseFormWatch } from 'react-hook-form';
 import { SkuCard, SkuLabel } from './SkuCard';
-import SkuSearchableCombo from '../SkuSearchableCombo';
+import CategoryPicker from '../../../../categories/CategoryPicker';
+import { valueFromProduct } from '../../../../categories/categoryTree';
 import type { SkuFormSchema } from '../schema';
 import type { ShopBrand, ShopProductCategory } from '../../../../../services/shopApi';
-import type { SkuComboOption } from '../types';
 import { UNIT_OPTIONS } from '../utils';
 
 interface Props {
     watch: UseFormWatch<SkuFormSchema>;
     setValue: UseFormSetValue<SkuFormSchema>;
-    shopCategories: ShopProductCategory[];
+    /** Unused since WP-20 (the shared CategoryPicker loads the tree); kept for callers. */
+    shopCategories?: ShopProductCategory[];
     shopBrands: ShopBrand[];
     brandCreating: boolean;
     onBrandChange: (value: string) => void;
@@ -22,7 +23,6 @@ interface Props {
 export function OrganizationCard({
     watch,
     setValue,
-    shopCategories,
     shopBrands,
     brandCreating,
     onBrandChange,
@@ -37,47 +37,6 @@ export function OrganizationCard({
     const unit = watch('unit');
     const tags = watch('tags');
     const collection = watch('collection');
-
-    const rootCategories = useMemo(
-        () =>
-            [...shopCategories.filter((c) => !c.parent_id)].sort((a, b) =>
-                a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
-            ),
-        [shopCategories]
-    );
-
-    const subcategoriesForParent = useMemo(() => {
-        if (category === 'General') return [];
-        return [...shopCategories.filter((c) => c.parent_id === category)].sort((a, b) =>
-            a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
-        );
-    }, [shopCategories, category]);
-
-    const mainCategoryComboOptions: SkuComboOption[] = useMemo(
-        () => [
-            { value: 'General', label: 'General (uncategorized)' },
-            ...rootCategories.map((c) => ({ value: c.id, label: c.name }))
-        ],
-        [rootCategories]
-    );
-
-    const subCategoryComboOptions: SkuComboOption[] = useMemo(() => {
-        if (subcategoriesForParent.length === 0) return [];
-        return [
-            { value: '', label: 'Main category only' },
-            ...subcategoriesForParent.map((c) => ({ value: c.id, label: c.name }))
-        ];
-    }, [subcategoriesForParent]);
-
-    const subcategorySelectDisabled =
-        category === 'General' || subcategoriesForParent.length === 0;
-
-    const subcategoryDisabledDisplay =
-        category === 'General'
-            ? 'Select a main category first…'
-            : subcategoriesForParent.length === 0
-              ? '— No subcategories'
-              : '';
 
     const brandSuggestions = useMemo(() => {
         const q = brand.trim().toLowerCase();
@@ -97,32 +56,18 @@ export function OrganizationCard({
     return (
         <SkuCard id="section-organization" title="Organization" subtitle="Categories, brand, and catalog grouping">
             <div className="space-y-4">
-                <div className="grid gap-4 sm:grid-cols-2">
-                    <div>
-                        <SkuLabel htmlFor="sku-main-category">Category</SkuLabel>
-                        <SkuSearchableCombo
-                            id="sku-main-category"
-                            value={category}
-                            options={mainCategoryComboOptions}
-                            searchPlaceholder="Search categories…"
-                            onValueChange={(next) => {
-                                setValue('category', next, { shouldDirty: true });
-                                setValue('subcategoryId', '', { shouldDirty: true });
-                            }}
-                        />
-                    </div>
-                    <div>
-                        <SkuLabel htmlFor="sku-subcategory">Subcategory</SkuLabel>
-                        <SkuSearchableCombo
-                            id="sku-subcategory"
-                            disabled={subcategorySelectDisabled}
-                            disabledDisplay={subcategoryDisabledDisplay}
-                            value={subcategoryId}
-                            options={subCategoryComboOptions}
-                            searchPlaceholder="Search subcategories…"
-                            onValueChange={(next) => setValue('subcategoryId', next, { shouldDirty: true })}
-                        />
-                    </div>
+                <div>
+                    {/* WP-20: the shared category picker (main + sub in one control, "+ New category…" returns here). */}
+                    <SkuLabel htmlFor="sku-category">Category</SkuLabel>
+                    <CategoryPicker
+                        id="sku-category"
+                        mode="form"
+                        value={valueFromProduct(category, subcategoryId)}
+                        onChange={(_v, a) => {
+                            setValue('category', a.categoryId ?? 'General', { shouldDirty: true });
+                            setValue('subcategoryId', a.subcategoryId ?? '', { shouldDirty: true });
+                        }}
+                    />
                 </div>
 
                 <div>

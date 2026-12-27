@@ -1,13 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { MessageCircle, Send } from 'lucide-react';
+import {staffOperation} from '../../../services/hybridOrderCenter';
 import { orderCenterApi } from '../../../services/orderCenterApi';
 import { useOrderCenter } from '../../../context/OrderCenterContext';
 
 const DISPATCH_QUICK = [
   'Please confirm pickup',
-  'Customer called — update address',
+  'Please confirm the updated address',
   'Delay at store — 10 min',
-  'Reassign if needed',
+  'Please confirm any rider change',
 ];
 
 type ChatMsg = {
@@ -17,23 +18,25 @@ type ChatMsg = {
   created_at: string;
 };
 
-export function OrderCenterChat({ orderId, riderName }: { orderId: string; riderName?: string | null }) {
+export function OrderCenterChat({ orderId, riderName, assignment }: { assignment?:string; orderId: string; riderName?: string | null }) {
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [text, setText] = useState('');
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
-  const { subscribeDetailRefresh } = useOrderCenter();
+  const [failed,setFailed]=useState(false);
+  const { hybrid,subscribeDetailRefresh } = useOrderCenter();
 
   const load = useCallback(async () => {
     try {
-      const res = await orderCenterApi.getChatMessages(orderId);
+      const res = hybrid?await staffOperation('chat',undefined,orderId,assignment):await orderCenterApi.getChatMessages(orderId);
+      setFailed(false);
       setMessages(res.messages);
     } catch {
-      setMessages([]);
+      setFailed(true);setMessages([]);
     } finally {
       setLoading(false);
     }
-  }, [orderId]);
+  }, [orderId,hybrid,assignment]);
 
   useEffect(() => {
     setLoading(true);
@@ -41,6 +44,7 @@ export function OrderCenterChat({ orderId, riderName }: { orderId: string; rider
   }, [load]);
 
   useEffect(() => {
+    if(hybrid){const t=setInterval(()=>void load(),8000);return ()=>clearInterval(t)}
     return subscribeDetailRefresh((p) => {
       if (p.source === 'chat_message' && p.orderId === orderId) void load();
     });
@@ -50,10 +54,11 @@ export function OrderCenterChat({ orderId, riderName }: { orderId: string; rider
     if (!body.trim()) return;
     setSending(true);
     try {
-      await orderCenterApi.sendChatMessage(orderId, body.trim());
+      if(hybrid)await staffOperation("send",body.trim(),orderId,assignment);
+      else await orderCenterApi.sendChatMessage(orderId, body.trim());
       setText('');
       await load();
-    } finally {
+    } catch {setFailed(true)} finally {
       setSending(false);
     }
   };
@@ -62,7 +67,8 @@ export function OrderCenterChat({ orderId, riderName }: { orderId: string; rider
     <div className="rounded-2xl border border-slate-200 dark:border-slate-700 overflow-hidden">
       <div className="flex items-center gap-2 px-4 py-3 bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700">
         <MessageCircle className="w-4 h-4 text-primary-600" />
-        <span className="text-sm font-bold">Rider chat</span>
+        <span className="text-sm font-bold">{hybrid ? 'Shared chat · Customer, assigned rider and shop staff see every message' : 'Shared chat · The customer sees every message'}</span>
+        {failed&&<span role="alert">Chat unavailable. Check messages before retrying.</span>}
         {riderName ? <span className="text-xs text-muted-foreground">· {riderName}</span> : null}
       </div>
       <div className="max-h-48 overflow-y-auto p-3 space-y-2 bg-white dark:bg-slate-950">
@@ -105,7 +111,7 @@ export function OrderCenterChat({ orderId, riderName }: { orderId: string; rider
           className="flex-1 text-sm rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 bg-white dark:bg-slate-900"
           value={text}
           onChange={(e) => setText(e.target.value)}
-          placeholder="Message rider…"
+          placeholder="Message customer and rider…"
           onKeyDown={(e) => e.key === 'Enter' && void send(text)}
         />
         <button

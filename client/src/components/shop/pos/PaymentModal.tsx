@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { useSaveBlocked } from '../../shell/reachability';
 import Modal from '../../ui/Modal';
 import { usePOS } from '../../../context/POSContext';
 import { POSPaymentMethod } from '../../../types/pos';
@@ -14,6 +15,7 @@ import {
 } from '../../../utils/payFromAccounts';
 
 const PaymentModal: React.FC = () => {
+    const saveBlocked = useSaveBlocked();
     const {
         isPaymentModalOpen,
         setIsPaymentModalOpen,
@@ -381,8 +383,10 @@ const PaymentModal: React.FC = () => {
 
                         {!lastCompletedSale && (
                             <button
-                                disabled={balanceDue > 0 || khataRequiresCustomer}
+                                disabled={!!saveBlocked || balanceDue > 0 || khataRequiresCustomer}
+                                title={saveBlocked ?? undefined}
                                 onClick={async () => {
+                                    if (saveBlocked) { showAppToast(saveBlocked, 'error'); return; }
                                     try {
                                         const sale = await completeSale();
                                         setTimeout(() => printReceipt(sale), 500);

@@ -4,6 +4,7 @@
  */
 
 import { shopApi, type ShopProductCategory } from './shopApi';
+import { canReachServer } from '../config/connectivity';
 import { openPosOfflineDb, getTenantId } from './posOfflineDb';
 
 const STORE_NAME = 'categories';
@@ -60,7 +61,7 @@ export async function getShopCategoriesOfflineFirst(): Promise<ShopProductCatego
   const tenantId = getTenantId() || getTenantIdFromAuthToken();
   if (!tenantId) return [];
 
-  const isOnline = typeof navigator !== 'undefined' && navigator.onLine;
+  const isOnline = canReachServer();
   if (isOnline) {
     try {
       const list = await shopApi.getShopCategories();

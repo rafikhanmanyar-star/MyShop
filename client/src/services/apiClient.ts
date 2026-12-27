@@ -1,6 +1,15 @@
+import { shopCodeLogin } from '../config/shopCodeLogin';
 import { getApiBaseUrl } from '../config/apiUrl';
-import { getAppContext } from './appContext';
+import { isOffline } from '../config/edition';
+import { API_UNREACHABLE_EVENT, reachability } from '../components/shell/reachability';
+import { clearAppContextBranch, getAppContext } from './appContext';
+import { API_PROBLEM_EVENT, BRANCH_INVALID_EVENT, type ApiProblem } from './contextEvents';
 import { debugTrace, perfMark, perfMeasure } from '../utils/perfTrace';
+
+const CLIENT_ID = `app/${typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev'}`;
+
+/** The header every request from this app carries (streams too): the server stops out-of-date screens by it (CB-2). */
+export const CLIENT_HEADER = { 'X-MyShop-Client': CLIENT_ID } as const;
 
 export interface ApiError {
   error: string;
@@ -8,6 +17,8 @@ export interface ApiError {
   status?: number;
   /** True when the failure is likely unreachable server / restart / bad gateway (not app-level validation). */
   connectivity?: boolean;
+  code?: string;
+  data?: Record<string, unknown>;
 }
 
 class ApiClient {
@@ -74,8 +85,41 @@ class ApiClient {
     }
   }
 
-  private async request<T>(endpoint: string, options: RequestInit = {}, data?: any): Promise<T> {
+  /**
+   * The service refused the saved branch (INVALID_BRANCH): it is not a branch of this shop any more (the shop's data was replaced). Forget it, in memory and
+   * in the profile, so no later request sends it.
+   */
+  private dropStaleBranch(): string | null {
+    const stale = this.branchId;
+    this.branchId = null;
+    clearAppContextBranch();
+    if (typeof window !== 'undefined' && stale) window.dispatchEvent(new CustomEvent(BRANCH_INVALID_EVENT, { detail: { stale } }));
+    return stale;
+  }
+
+  /** Only for the multi-store Executive selector. The server validates the branch and role on each read. */
+  getExecutiveReport<T>(query:string,branch:string|null):Promise<T>{
+    return this.request<T>('/shop/reports/executive-summary?'+query,
+      {method:'GET',headers:branch?{'x-branch-id':branch}:{}},undefined,true,true);
+  }
+
+  /** A GET that does not carry the saved branch (used to ask which branches exist, so the saved one can be checked). */
+  async getWithoutBranch<T>(endpoint: string): Promise<T> {
+    return this.request<T>(endpoint, { method: 'GET' }, undefined, true, true);
+  }
+
+  /** `healed`: the INVALID_BRANCH repair already ran for this call (it runs once, never in a loop). `skipBranch`: send no branch header. */
+  private async request<T>(endpoint: string, options: RequestInit = {}, data?: any, healed = false, skipBranch = false): Promise<T> {
     this.loadAuth();
+
+    // WP-06 (AD-8): Simple / Network never send a change while the MyShop service is known to be unreachable. It is
+    // checked once more first (it may just have come back); if it is still unreachable the change is not sent and
+    // the screen says it was not recorded. Cloud is not affected.
+    const method = String(options.method || 'GET').toUpperCase();
+    if (method !== 'GET' && isOffline() && reachability.state === 'unreachable' && (await reachability.recheck()) === 'unreachable') {
+      const msg = "Not recorded: can't reach the MyShop service. Nothing was sent; try again when it answers.";
+      throw { error: 'NetworkError', message: msg, status: 0, connectivity: true, notSent: true };
+    }
 
     const isFormData = data instanceof FormData;
     const url = `${this.baseUrl}${endpoint}`;
@@ -84,18 +128,25 @@ class ApiClient {
       ...options.headers,
     };
 
-    if (this.token) {
-      (headers as Record<string, string>)['Authorization'] = `Bearer ${this.token}`;
+    // Never attach a previous shop's bearer token or branch to a fresh web login.
+    if (!(shopCodeLogin && endpoint === '/auth/login')) {
+      if (this.token) {
+        (headers as Record<string, string>)['Authorization'] = `Bearer ${this.token}`;
+      }
+      if (this.tenantId) {
+        (headers as Record<string, string>)['x-org-id'] = this.tenantId;
+      }
+      if (this.branchId && !skipBranch) {
+        (headers as Record<string, string>)['x-branch-id'] = this.branchId;
+      }
     }
-    if (this.tenantId) {
-      (headers as Record<string, string>)['x-org-id'] = this.tenantId;
-    }
-    if (this.branchId) {
-      (headers as Record<string, string>)['x-branch-id'] = this.branchId;
-    }
+    // WP-17: tells the server this is the current app (it shows refusals itself); screens loaded before WP-17
+    // do not send it, so the server records their refused edits/deletes and this app lists them later.
+    (headers as Record<string, string>)['X-MyShop-Client'] = CLIENT_ID;
 
     try {
-      const body = isFormData ? data : (data ? JSON.stringify(data) : undefined);
+      // A Blob/File (e.g. the portable export .zip) is sent as-is; the caller sets its Content-Type.
+      const body = isFormData || (typeof Blob !== 'undefined' && data instanceof Blob) ? data : (data ? JSON.stringify(data) : undefined);
       const response = await fetch(url, { ...options, headers, body });
 
       const contentType = response.headers.get('content-type') || '';
@@ -157,8 +208,23 @@ class ApiClient {
       }
 
       if (!response.ok) {
+        // WP-12: a backup is being restored on the database PC; the maintenance overlay pauses every screen.
+        if (response.status === 503 && responseData.code === 'MAINTENANCE' && typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('myshop:maintenance', { detail: { since: responseData.since } }));
+        }
+        // The saved branch is not a branch of this shop any more: drop it and repeat the request ONCE without it (never in a loop).
+        if (response.status === 403 && responseData.code === 'INVALID_BRANCH' && this.branchId && !healed && !skipBranch) {
+          this.dropStaleBranch();
+          return this.request<T>(endpoint, options, data, true, false);
+        }
+        if (response.status === 403 && typeof window !== 'undefined' && !skipBranch) {
+          const kind = responseData.code === 'INVALID_BRANCH' ? 'invalid-branch' : responseData.code === 'TENANT_MISMATCH' ? 'wrong-shop' : null;
+          // a rejected request must never pass for "no data": say so on screen
+          if (kind) window.dispatchEvent(new CustomEvent<ApiProblem>(API_PROBLEM_EVENT, { detail: { kind, status: 403, code: String(responseData.code), path: endpoint } }));
+        }
         const connectivity =
           response.status === 502 || response.status === 503 || response.status === 504;
+        if (connectivity && typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(API_UNREACHABLE_EVENT));
         const errText =
           (responseData.message as string)
           || (responseData.error as string)
@@ -168,7 +234,11 @@ class ApiClient {
           message: errText,
           status: response.status,
           lockedBy: responseData.lockedBy,
+          code: responseData.code,
+          field: responseData.field,
           connectivity,
+          /** Full error body (e.g. WP-17 corrections: blocking reasons, a changed preview, entity/id). */
+          data: responseData,
         };
       }
 
@@ -188,6 +258,7 @@ class ApiClient {
         if (error.message.includes('Failed to fetch') || error.message.includes('NetworkError') || error.name === 'TypeError') {
           const msg =
             'Cannot reach the API server. It may be restarting or offline, or you may have no network connection.';
+          if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(API_UNREACHABLE_EVENT));
           throw {
             error: 'NetworkError',
             message: msg,
@@ -200,8 +271,8 @@ class ApiClient {
     }
   }
 
-  async get<T>(endpoint: string, headers?: HeadersInit): Promise<T> {
-    return this.request<T>(endpoint, { method: 'GET', headers });
+  async get<T>(endpoint: string, headers?: HeadersInit, signal?: AbortSignal): Promise<T> {
+    return this.request<T>(endpoint, { method: 'GET', headers, signal });
   }
 
   async post<T>(endpoint: string, data?: any, options: { headers?: HeadersInit } = {}): Promise<T> {
@@ -234,6 +305,9 @@ class ApiClient {
     if (this.branchId) {
       (headers as Record<string, string>)['x-branch-id'] = this.branchId;
     }
+    // WP-17: tells the server this is the current app (it shows refusals itself); screens loaded before WP-17
+    // do not send it, so the server records their refused edits/deletes and this app lists them later.
+    (headers as Record<string, string>)['X-MyShop-Client'] = CLIENT_ID;
     const response = await fetch(url, { method: 'GET', headers });
     const contentType = response.headers.get('content-type') || '';
     if (!response.ok) {

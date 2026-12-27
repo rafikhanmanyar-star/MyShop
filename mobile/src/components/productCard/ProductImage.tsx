@@ -49,7 +49,6 @@ function ProductImage({ path, alt, layout = 'grid' }: Props) {
                 path={path}
                 alt={alt}
                 loading="lazy"
-                fallbackLabel={alt}
                 className={`product-card__image ${fitClass(fitMode)} ${loaded ? 'product-card__image--loaded' : ''}`}
                 onLoad={handleLoad}
                 onReady={() => setLoaded(true)}

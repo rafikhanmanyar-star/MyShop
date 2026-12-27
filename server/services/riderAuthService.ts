@@ -1,3 +1,4 @@
+import { runWithTenantContext } from './tenantContext.js';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { getDatabaseService } from './databaseService.js';
@@ -29,11 +30,11 @@ export class RiderAuthService {
         const want = phoneDigits(phoneInput);
         if (!want) throw new Error('Invalid phone number or password');
 
-        const rows = await this.db.query(
+        const rows = await runWithTenantContext({ tenantId }, () => this.db.query(
             `SELECT id, name, phone_number, password_hash, is_active, status
        FROM riders WHERE tenant_id = $1`,
             [tenantId]
-        );
+        ));
         const rider = (rows as any[]).find((r) => phoneDigits(r.phone_number) === want);
         if (!rider) {
             throw new Error('Invalid phone number or password');

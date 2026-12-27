@@ -30,8 +30,12 @@ export class RiderRouteOptimizationService {
             limit: 20,
         });
 
+        return this.optimizeStops(active.orders, riderLat, riderLng);
+    }
+
+    async optimizeStops(orders: any[], riderLat: number, riderLng: number) {
         const stops: Stop[] = [];
-        for (const o of active.orders as any[]) {
+        for (const o of orders) {
             const lat = o.delivery_lat != null ? parseFloat(String(o.delivery_lat)) : NaN;
             const lng = o.delivery_lng != null ? parseFloat(String(o.delivery_lng)) : NaN;
             if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;

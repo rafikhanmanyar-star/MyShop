@@ -23,7 +23,7 @@ function parseSelection(params: URLSearchParams): { kind: 'cart' | 'voice'; id: 
 
 function OrderCenterPageInner() {
     const [searchParams, setSearchParams] = useSearchParams();
-    const { items, sseConnected, subscribeDetailRefresh } = useOrderCenter();
+    const { hybrid,snapshot,unavailable,refreshQueue, items, sseConnected, subscribeDetailRefresh } = useOrderCenter();
     const [detail, setDetail] = useState<OrderCenterDetail | null>(null);
     const [detailLoading, setDetailLoading] = useState(false);
     const [ridersOverview, setRidersOverview] = useState<PosRidersOverview | null>(null);
@@ -31,14 +31,24 @@ function OrderCenterPageInner() {
     const [opsTab, setOpsTab] = useState<OpsSlideTab>('map');
 
     const selection = parseSelection(searchParams);
+    const localOrder=hybrid&&selection?.kind==='cart'?snapshot?.orders.find(o=>o.id===selection.id):undefined;
     const selectedKey = selection ? `${selection.kind}:${selection.id}` : null;
-    const mapOrder: MobileOrder | null = detail?.kind === 'cart' ? detail.order : null;
+    const mapOrder: MobileOrder | null = hybrid ? localOrder ? {
+        id:localOrder.id,order_number:'H-'+localOrder.id.slice(0,8).toUpperCase(),customer_name:localOrder.contact?.name,
+        delivery_lat:localOrder.pin?.[0],delivery_lng:localOrder.pin?.[1],delivery_address:localOrder.destination,
+        rider_id:localOrder.dispatch?.stage==='transit'?localOrder.dispatch.rider:undefined,payment_method:'COD',
+        trip:{state:localOrder.state,stage:localOrder.dispatch?.stage,assignment:localOrder.dispatch?.assignment,
+          onWay:localOrder.dispatch?.ticket.onWay,arrived:localOrder.dispatch?.ticket.arrived,
+          picked:localOrder.dispatch?.ticket.picked,ended:!!localOrder.dispatch?.proof}
+    } as MobileOrder : null : detail?.kind === 'cart' ? detail.order : null;
 
     const loadRiders = useCallback(async () => {
+        if(hybrid)return;
         setRidersOverview(await fetchRidersOverview());
-    }, []);
+    }, [hybrid]);
 
     const loadDetail = useCallback(async (kind: 'cart' | 'voice', id: string) => {
+        if(hybrid)return refreshQueue();
         setDetailLoading(true);
         try {
             setDetail(await orderCenterApi.getDetail(kind, id));
@@ -47,7 +57,7 @@ function OrderCenterPageInner() {
         } finally {
             setDetailLoading(false);
         }
-    }, []);
+    }, [hybrid,refreshQueue]);
 
     const selectOrder = useCallback(
         (item: OrderCenterListItem) => {
@@ -70,8 +80,8 @@ function OrderCenterPageInner() {
             setDetail(null);
             return;
         }
-        void loadDetail(selection.kind, selection.id);
-    }, [selection?.kind, selection?.id, loadDetail]);
+        if(!hybrid)void loadDetail(selection.kind, selection.id);
+    }, [hybrid,selection?.kind, selection?.id, loadDetail]);
 
     useEffect(() => {
         if (!selection) return;
@@ -123,6 +133,7 @@ function OrderCenterPageInner() {
                 document.querySelector<HTMLInputElement>('input[type="search"]')?.focus();
             }
             if (opsOpen) return;
+            if(hybrid&&e.target instanceof HTMLElement&&e.target.closest('input,select,textarea,button'))return;
             if (!items.length) return;
             const idx = items.findIndex((i) => `${i.kind}:${i.id}` === selectedKey);
             if (e.key === 'ArrowDown') {
@@ -162,18 +173,20 @@ function OrderCenterPageInner() {
                     </h1>
                     <span className="text-xs flex items-center gap-1.5 text-muted-foreground font-medium">
                         <Wifi size={14} className={sseConnected ? 'text-emerald-500' : ''} />
-                        {sseConnected ? 'Live' : 'Sync'}
+                        {hybrid?(snapshot?'Polling':'Sync'):sseConnected?'Live':'Sync'}
                     </span>
                 </div>
                 <OrderCenterToolbar ridersOverview={ridersOverview} onOpen={openOps} />
             </header>
+            {unavailable&&<p role="alert" className="p-3">Queue unavailable. Check your permissions and connection.</p>}
+            {snapshot?.warning&&<p role="alert" className="p-3">{snapshot.warning}</p>}
 
             <div className="flex flex-1 min-h-0 flex-col lg:flex-row">
                 <div className="w-full lg:w-[32%] xl:w-[30%] shrink-0 min-h-[240px] lg:min-h-0 lg:max-h-full flex flex-col">
                     <OrderQueuePanel selectedKey={selectedKey} onSelect={selectOrder} />
                 </div>
                 <div className="flex-1 min-w-0 min-h-[320px] lg:min-h-0 flex flex-col bg-white/60 dark:bg-slate-900/40">
-                    <OrderDetailPanel
+                    <OrderDetailPanel localOrder={localOrder}
                         detail={detail}
                         loading={detailLoading}
                         onRefresh={() => selection && void loadDetail(selection.kind, selection.id)}
@@ -182,25 +195,29 @@ function OrderCenterPageInner() {
                     />
                 </div>
                 <div className="hidden md:flex w-full md:w-[28%] lg:w-[26%] shrink-0 min-h-0 flex-col">
-                    <OrderOperationsPanel detail={detail} />
+                    <OrderOperationsPanel localOrder={localOrder} detail={detail} />
                 </div>
             </div>
 
-            <OrderCenterOpsSlideOver
+            {<OrderCenterOpsSlideOver
                 open={opsOpen}
                 tab={opsTab}
                 onClose={() => setOpsOpen(false)}
                 onTabChange={setOpsTab}
                 mapOrder={mapOrder}
-                onMapOrderRefresh={() => selection?.kind === 'cart' && void loadDetail('cart', selection.id)}
-            />
+                onMapOrderRefresh={() => !hybrid&&selection?.kind === 'cart' && void loadDetail('cart', selection.id)}
+            />}
         </div>
     );
 }
 
+import {getSetupStatus} from '../../config/edition';
+import {useAuth} from '../../context/AuthContext';
+
 export default function OrderCenterPage() {
+    const {user}=useAuth();
     return (
-        <OrderCenterProvider>
+        <OrderCenterProvider key={JSON.stringify([user?.id,getSetupStatus()?.hybridOrders])}>
             <OrderCenterPageInner />
         </OrderCenterProvider>
     );

@@ -11,17 +11,21 @@ interface CoATemplateRow {
   parent_code: string | null;
 }
 
-/** Enterprise default Chart of Accounts – 5-digit hierarchical (IFRS-style). Only leaf accounts (level 4) are postable. */
-const DEFAULT_COA_TEMPLATE: CoATemplateRow[] = [
+/**
+ * Enterprise default Chart of Accounts – 5-digit hierarchical (IFRS-style). Only leaf accounts (level 4) are postable.
+ * Names must be unique case-insensitively (index `idx_accounts_tenant_name_unique`): group rows therefore carry
+ * their own names, and leaf rows keep the canonical names services look up (e.g. "Cost of Goods Sold").
+ */
+export const DEFAULT_COA_TEMPLATE: CoATemplateRow[] = [
   // Level 1 – Roots
   { code: '10000', name: 'Assets', type: 'Asset', normal_balance: 'debit', level: 1, parent_code: null },
   { code: '20000', name: 'Liabilities', type: 'Liability', normal_balance: 'credit', level: 1, parent_code: null },
   { code: '30000', name: 'Equity', type: 'Equity', normal_balance: 'credit', level: 1, parent_code: null },
   { code: '40000', name: 'Revenue', type: 'Income', normal_balance: 'credit', level: 1, parent_code: null },
-  { code: '50000', name: 'Cost of Goods Sold', type: 'Expense', normal_balance: 'debit', level: 1, parent_code: null },
+  { code: '50000', name: 'Cost of Sales', type: 'Expense', normal_balance: 'debit', level: 1, parent_code: null },
   { code: '60000', name: 'Operating Expenses', type: 'Expense', normal_balance: 'debit', level: 1, parent_code: null },
-  { code: '70000', name: 'Other Income', type: 'Income', normal_balance: 'credit', level: 1, parent_code: null },
-  { code: '80000', name: 'Other Expenses', type: 'Expense', normal_balance: 'debit', level: 1, parent_code: null },
+  { code: '70000', name: 'Non-Operating Income', type: 'Income', normal_balance: 'credit', level: 1, parent_code: null },
+  { code: '80000', name: 'Non-Operating Expenses', type: 'Expense', normal_balance: 'debit', level: 1, parent_code: null },
 
   // Level 2 – 11000 Current Assets, 11100 Cash, etc.
   { code: '11000', name: 'Current Assets', type: 'Asset', normal_balance: 'debit', level: 2, parent_code: '10000' },
@@ -45,14 +49,14 @@ const DEFAULT_COA_TEMPLATE: CoATemplateRow[] = [
   { code: '41000', name: 'Sales Revenue', type: 'Income', normal_balance: 'credit', level: 2, parent_code: '40000' },
   { code: '42000', name: 'Sales Adjustments', type: 'Income', normal_balance: 'debit', level: 2, parent_code: '40000' },
 
-  { code: '51000', name: 'Cost of Goods Sold', type: 'Expense', normal_balance: 'debit', level: 2, parent_code: '50000' },
+  { code: '51000', name: 'Direct Costs', type: 'Expense', normal_balance: 'debit', level: 2, parent_code: '50000' },
 
   { code: '61000', name: 'Administrative Expenses', type: 'Expense', normal_balance: 'debit', level: 2, parent_code: '60000' },
   { code: '62000', name: 'Selling & Marketing', type: 'Expense', normal_balance: 'debit', level: 2, parent_code: '60000' },
   { code: '63000', name: 'Maintenance & Repairs', type: 'Expense', normal_balance: 'debit', level: 2, parent_code: '60000' },
 
-  { code: '71000', name: 'Other Income', type: 'Income', normal_balance: 'credit', level: 2, parent_code: '70000' },
-  { code: '81000', name: 'Other Expenses', type: 'Expense', normal_balance: 'debit', level: 2, parent_code: '80000' },
+  { code: '71000', name: 'Other Income & Gains', type: 'Income', normal_balance: 'credit', level: 2, parent_code: '70000' },
+  { code: '81000', name: 'Finance & Other Charges', type: 'Expense', normal_balance: 'debit', level: 2, parent_code: '80000' },
 
   // Level 4 – Leaf (postable) accounts
   { code: COA.CASH_ON_HAND, name: 'Cash on Hand', type: 'Asset', normal_balance: 'debit', level: 4, parent_code: '11100' },
@@ -137,6 +141,48 @@ const DEFAULT_COA_TEMPLATE: CoATemplateRow[] = [
   { code: COA.OTHER_EXPENSES, name: 'Other Expenses', type: 'Expense', normal_balance: 'debit', level: 4, parent_code: '81000' },
 ];
 
+/** PostgreSQL requires distinct account names per shop. Preserve every posting
+ * name and code, qualifying only the parent groups with colliding labels. */
+export function cloudCompanyChart(): CoATemplateRow[] {
+  const counts = new Map<string, number>();
+  for (const row of DEFAULT_COA_TEMPLATE) {
+    const key = row.name.toLowerCase();
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return DEFAULT_COA_TEMPLATE.map(row => ({
+    ...row,
+    name: row.level < 4 && (counts.get(row.name.toLowerCase()) ?? 0) > 1
+      ? `${row.name} (${row.code})` : row.name,
+  }));
+}
+
+/**
+ * Which template rows to insert for a tenant: skip rows whose code already exists, and rows whose
+ * name (case-insensitive) is already taken by an account with another code — inserting those would
+ * violate the unique name index and roll back the whole seed. Parents resolve to existing accounts.
+ */
+export function planCoaSeed(existing: { id: string; code: string | null; name: string }[]) {
+  const existingIdByCode = new Map<string, string>();
+  const takenNames = new Set<string>();
+  for (const a of existing) {
+    if (a.code) existingIdByCode.set(a.code, a.id);
+    takenNames.add(a.name.trim().toLowerCase());
+  }
+  const toInsert: CoATemplateRow[] = [];
+  const nameClashes: string[] = [];
+  for (const row of DEFAULT_COA_TEMPLATE) {
+    if (existingIdByCode.has(row.code)) continue;
+    const lname = row.name.trim().toLowerCase();
+    if (takenNames.has(lname)) {
+      nameClashes.push(`${row.code} ${row.name}`);
+      continue;
+    }
+    takenNames.add(lname);
+    toInsert.push(row);
+  }
+  return { toInsert, nameClashes, existingIdByCode };
+}
+
 export class CoaSeedService {
   private db = getDatabaseService();
 
@@ -144,43 +190,37 @@ export class CoaSeedService {
    * Seed the default enterprise Chart of Accounts for a tenant.
    * Inserts only accounts that do not already exist (by code) for this tenant.
    * Safe to call on registration and for existing tenants (idempotent).
+   * With `tx`, runs inside the caller's transaction (first-run setup creates the shop all-or-nothing).
    */
-  async seedDefaultChartOfAccounts(tenantId: string): Promise<{ inserted: number; skipped: number }> {
-    const existing = await this.db.query<{ code: string }>(
-      'SELECT code FROM accounts WHERE tenant_id = $1 AND code IS NOT NULL AND code <> \'\'',
+  async seedDefaultChartOfAccounts(tenantId: string, tx?: any): Promise<{ inserted: number; skipped: number }> {
+    const existing = await (tx ?? this.db).query(
+      'SELECT id, code, name FROM accounts WHERE tenant_id = $1',
       [tenantId]
     );
-    const existingSet = new Set(existing.map((r) => r.code));
+    const plan = planCoaSeed(existing);
 
-    const idByCode = new Map<string, string>(); // code -> account id (for parent resolution)
     let inserted = 0;
-
-    await this.db.transaction(async (client: any) => {
-      for (const row of DEFAULT_COA_TEMPLATE) {
-        if (existingSet.has(row.code)) {
-          continue;
-        }
+    const run = async (client: any) => {
+      const idByCode = new Map(plan.existingIdByCode);
+      for (const row of plan.toInsert) {
         const parentId = row.parent_code ? idByCode.get(row.parent_code) ?? null : null;
         const res = await client.query(
           `INSERT INTO accounts (tenant_id, name, code, type, normal_balance, level, parent_account_id, is_active, balance)
            VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE, 0)
            RETURNING id`,
-          [
-            tenantId,
-            row.name,
-            row.code,
-            row.type,
-            row.normal_balance,
-            row.level,
-            parentId,
-          ]
+          [tenantId, row.name, row.code, row.type, row.normal_balance, row.level, parentId]
         );
         if (res.length > 0) {
           idByCode.set(row.code, res[0].id);
           inserted++;
         }
       }
-    });
+    };
+    if (tx) await run(tx);
+    else await this.db.transaction(run);
+    if (plan.nameClashes.length > 0) {
+      console.warn(`[coa] tenant ${tenantId}: skipped ${plan.nameClashes.length} template account(s) whose name is already used by another code: ${plan.nameClashes.join(', ')}`);
+    }
 
     return { inserted, skipped: DEFAULT_COA_TEMPLATE.length - inserted };
   }

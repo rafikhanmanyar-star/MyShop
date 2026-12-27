@@ -140,7 +140,7 @@ function parsePeriodStatsFromSalesBySource(data: unknown): PeriodStats | null {
   return {
     totalSales: posOrders + mobileOrders,
     totalRevenue: posGross + mobileGross,
-    netRevenue: posNet + mobileGross,
+    netRevenue: posNet + Number(mobile.netRevenue ?? mobileGross),
   };
 }
 
@@ -364,12 +364,12 @@ const YearlyOverviewReportPanel: React.FC = () => {
           sales365,
           yearlyInventoryRaw,
         ] = await Promise.all([
-          shopApi.getDashboardOverview().catch(() => null),
-          accountingApi.getDailyTrend({ from: yearlyChartRange.fromIso, to: yearlyChartRange.toIso }).catch(() => null),
-          accountingApi.getCategoryPerformance(yearlyChartRange.fromIso, yearlyChartRange.categoryToIso).catch(() => []),
-          accountingApi.dailyProfitRange(yearlyKpiRange.fromIso, yearlyKpiRange.toIso).catch(() => null),
-          accountingApi.getSalesBySource(yearlyKpiRange.fromIso, yearlyKpiRange.toIso).catch(() => null),
-          accountingApi.getInventoryValueTrend(yearlyChartRange.fromIso, yearlyChartRange.toIso).catch(() => null),
+          shopApi.getDashboardOverview(),
+          accountingApi.getDailyTrend({ from: yearlyChartRange.fromIso, to: yearlyChartRange.toIso }),
+          accountingApi.getCategoryPerformance(yearlyChartRange.fromIso, yearlyChartRange.categoryToIso),
+          accountingApi.dailyProfitRange(yearlyKpiRange.fromIso, yearlyKpiRange.toIso),
+          accountingApi.getSalesBySource(yearlyKpiRange.fromIso, yearlyKpiRange.toIso),
+          accountingApi.getInventoryValueTrend(yearlyChartRange.fromIso, yearlyChartRange.toIso),
         ]);
 
         if (cancelled) return;
@@ -455,7 +455,7 @@ const YearlyOverviewReportPanel: React.FC = () => {
       <div>
         <h2 className="text-xl font-bold tracking-tight text-[#0B2A5B] dark:text-slate-100">Year to date overview</h2>
         <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-          KPIs, monthly revenue trend, inventory valuation, and operational alerts for the current calendar year.
+          Shop-wide accounting from {yearlyKpiRange.dayKeys[0]} to {yearlyKpiRange.dayKeys[yearlyKpiRange.dayKeys.length - 1]} ({timezone}). Summary filters do not apply. Stock alerts and pending orders show the current position.
         </p>
       </div>
 

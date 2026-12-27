@@ -50,7 +50,7 @@ async function main() {
   switch (choice) {
     case '1':
       envContent = `# Render Cloud Database
-DATABASE_URL=postgresql://myshop_db_staging_user:1svMSUH15ssv1LA0AVYPVJSHaWy2lfEj@dpg-d6aqlkumcj7s73ekis60-a.oregon-postgres.render.com/myshop_db_staging
+DATABASE_URL=postgresql://myshop_db_staging_user:<password>@dpg-d6aqlkumcj7s73ekis60-a.oregon-postgres.render.com/myshop_db_staging
 JWT_SECRET=myshop-dev-secret-change-in-production
 PORT=3001
 CORS_ORIGIN=http://localhost:5173,http://localhost:5174,http://localhost:5175,http://localhost:5180

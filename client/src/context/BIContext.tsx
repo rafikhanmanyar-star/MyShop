@@ -252,14 +252,14 @@ export function BIProvider({ children }: { children: ReactNode }) {
 
       const totalPosRev = sourceData?.pos?.netRevenue ?? sourceData?.pos?.totalRevenue ?? 0;
       const totalReturnsPos = sourceData?.pos?.totalReturns ?? 0;
-      const totalMobileRev = sourceData?.mobile?.totalRevenue || 0;
+      const totalMobileRev = sourceData?.mobile?.netRevenue ?? sourceData?.mobile?.totalRevenue ?? 0;
       const totalRev = Number(totalPosRev) + Number(totalMobileRev);
       const totalOrders = (sourceData?.pos?.totalOrders || 0) + (sourceData?.mobile?.totalOrders || 0);
       const avgOrderVal = totalOrders > 0 ? totalRev / totalOrders : 0;
 
       const priorPosRev = priorSourceData?.pos?.netRevenue ?? priorSourceData?.pos?.totalRevenue ?? 0;
       const priorReturnsPos = priorSourceData?.pos?.totalReturns ?? 0;
-      const priorMobileRev = priorSourceData?.mobile?.totalRevenue || 0;
+      const priorMobileRev = priorSourceData?.mobile?.netRevenue ?? priorSourceData?.mobile?.totalRevenue ?? 0;
       const priorTotalRev = Number(priorPosRev) + Number(priorMobileRev);
       const priorOrders =
         (priorSourceData?.pos?.totalOrders || 0) + (priorSourceData?.mobile?.totalOrders || 0);

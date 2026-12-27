@@ -1,0 +1,51 @@
+{
+  "date": "2026-12-19",
+  "opening": 0,
+  "purchases": 2065,
+  "orders": [
+    {
+      "total": 610,
+      "milk": 2,
+      "tea": 1,
+      "result": "invoiced",
+      "receipts": [
+        200,
+        410
+      ]
+    },
+    {
+      "total": 180,
+      "milk": 1,
+      "tea": 0,
+      "result": "inspected",
+      "receipts": []
+    },
+    {
+      "total": 1040,
+      "milk": 3,
+      "tea": 2,
+      "result": "invoiced",
+      "receipts": [
+        500,
+        540
+      ]
+    }
+  ],
+  "partial": {
+    "sales": 1650,
+    "drawer": 1110,
+    "rider": 540
+  },
+  "final": {
+    "sales": 1650,
+    "count": 2,
+    "units": 8,
+    "cogs": 690,
+    "profit": 960,
+    "drawer": 1650,
+    "rider": 0,
+    "inventory": 1375,
+    "payable": 2065,
+    "variance": 0
+  }
+}

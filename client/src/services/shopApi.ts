@@ -1,3 +1,4 @@
+import { idempotentPost } from './idempotency';
 import { apiClient } from './apiClient';
 import type { DashboardStats } from './dashboardOfflineCache';
 
@@ -40,6 +41,36 @@ export interface ShopProductCategory {
   /** Resized WebP path for mobile app category rail; set in Inventory → Categories */
   mobile_icon_url?: string | null;
   created_at?: string;
+  /** WP-20 */
+  sort_order?: number;
+  archived_at?: string | null;
+  merged_into_id?: string | null;
+  show_on_pos?: boolean;
+  show_on_reports?: boolean;
+  show_on_mobile?: boolean;
+  item_count?: number;
+}
+
+export interface CategoryShowOn {
+  pos?: boolean;
+  reports?: boolean;
+  mobile?: boolean;
+}
+
+export interface CategoryOverview {
+  categories: ShopProductCategory[];
+  totalItems: number;
+  uncategorisedCount: number;
+}
+
+export interface CategoryStats {
+  items: number;
+  sales30d: number;
+  itemSharePct: number;
+  stockValue: number;
+  lowCount: number;
+  outCount: number;
+  days: number;
 }
 
 /** Tenant catalog brand (Inventory → Brands); linked on SKU + mobile filter */
@@ -170,11 +201,28 @@ export const shopApi = {
   deleteTerminal: (id: string) => apiClient.delete(`/shop/terminals/${id}`),
 
   getShopCategories: () => apiClient.get<ShopProductCategory[]>('/shop/categories'),
-  createShopCategory: (data: { name: string; parentId?: string | null }) =>
+  createShopCategory: (data: { name: string; parentId?: string | null; mobileIconUrl?: string | null; showOn?: CategoryShowOn }) =>
     apiClient.post<{ id: string }>('/shop/categories', data),
-  updateShopCategory: (id: string, data: { name: string; parentId?: string | null; mobileIconUrl?: string | null }) =>
-    apiClient.put(`/shop/categories/${id}`, data),
+  updateShopCategory: (
+    id: string,
+    data: { name?: string; parentId?: string | null; mobileIconUrl?: string | null; showOn?: CategoryShowOn }
+  ) => apiClient.put(`/shop/categories/${id}`, data),
   deleteShopCategory: (id: string) => apiClient.delete(`/shop/categories/${id}`),
+  /** WP-20: Categories tab — tree with item counts + Uncategorised count. */
+  getCategoryOverview: (includeArchived = false) =>
+    apiClient.get<CategoryOverview>(`/shop/categories/overview${includeArchived ? '?includeArchived=1' : ''}`),
+  getCategoryStats: (id: string, days = 30) =>
+    apiClient.get<CategoryStats>(`/shop/categories/${encodeURIComponent(id)}/stats?days=${days}`),
+  mergeCategory: (id: string, intoId: string) =>
+    apiClient.post<{ moved: number; archived: string[] }>(`/shop/categories/${encodeURIComponent(id)}/merge`, { intoId }),
+  archiveCategory: (id: string, moveItemsTo?: string | null) =>
+    apiClient.post<{ moved: number; archived: string[] }>(
+      `/shop/categories/${encodeURIComponent(id)}/archive`,
+      moveItemsTo === undefined ? {} : { moveItemsTo }
+    ),
+  restoreCategory: (id: string) => apiClient.post(`/shop/categories/${encodeURIComponent(id)}/restore`, {}),
+  assignCategory: (productIds: string[], categoryId: string | null) =>
+    apiClient.post<{ assigned: number }>('/shop/categories/assign', { productIds, categoryId }),
 
   getShopBrands: () => apiClient.get<ShopBrand[]>('/shop/brands'),
   createShopBrand: (data: { name: string }) =>
@@ -234,6 +282,8 @@ export const shopApi = {
       routeMs?: number;
     }>(`/shop/inventory/skus${qs ? `?${qs}` : ''}`);
   },
+  getAdjustmentLots:(productId:string,warehouseId:string)=>apiClient.get<{rows:{id:string;batch_no:string;expiry:string|null;quantity_remaining:string;eligible:boolean}[]}>(
+    '/shop/inventory/expiry-summary?'+new URLSearchParams({productId,warehouseId})),
   getInventoryExpirySummary: () => apiClient.get<any>('/shop/inventory/expiry-summary'),
   updateInventoryBatchExpiry: (batchId: string, data: { expiryDate: string }) =>
     apiClient.patch<{ id: string; expiry_date: string }>(`/shop/inventory/batches/${batchId}/expiry`, data),
@@ -261,6 +311,19 @@ export const shopApi = {
   getPolicies: () => apiClient.get('/shop/policies'),
   updatePolicies: (data: any) => apiClient.post('/shop/policies', data),
 
+  /** WP-08-Q6: the shop's sales-tax settings (off unless registered). */
+  getSalesTax: () => apiClient.get<SalesTaxSettings>('/shop/sales-tax'),
+  /** Owner: change the sales-tax settings (audited on the server). */
+  updateSalesTax: (body: { registered: boolean; registrationNo?: string; inclusive: boolean; defaultRate: number; reason?: string }) => apiClient.put<SalesTaxSettings>('/shop/sales-tax', body),
+  /** Cash in the books: the drawer and safe balances, the one-time opening balance and past reconciliations. */
+  getCashBooks: () => apiClient.get<CashBooks>('/shop/cash/books'),
+  /** Owner, a new shop only (nothing posted to cash yet): Dr Cash on Hand / Cash in Safe, Cr Opening Balance Equity. */
+  recordOpeningCash: (body: { drawer: number; safe: number; note?: string }) => idempotentPost<{ openingBalance: { id: string } }>('cash.opening_balance', '/shop/cash/opening-balance', body),
+  /** Owner: what a reconciliation to this count would post (posts nothing). */
+  previewCashReconciliation: (body: { countedDrawer: number; countedSafe: number; offset?: 'opening_equity' | 'over_short' }) => apiClient.post<CashReconciliationPreview>('/shop/cash/reconciliation/preview', body),
+  /** Owner: post exactly the previewed reconciliation (refused if the books changed since). */
+  confirmCashReconciliation: (body: { countedDrawer: number; countedSafe: number; offset?: 'opening_equity' | 'over_short'; previewHash: string; reason: string; backupReference?: string }) =>
+    idempotentPost<{ reconciliation: { id: string; journalEntryId: string } }>('cash.reconciliation', '/shop/cash/reconciliation', body),
   getBankAccounts: (activeOnly = true) =>
     apiClient.get<ShopBankAccount[]>(`/shop/bank-accounts${activeOnly ? '' : '?activeOnly=false'}`),
   createBankAccount: (data: { name: string; code?: string; account_type?: string; currency?: string }) =>
@@ -290,20 +353,6 @@ export const shopApi = {
   getReceiptSettings: () => apiClient.get<any>('/shop/receipt-settings'),
   updateReceiptSettings: (data: any) => apiClient.post<any>('/shop/receipt-settings', data),
 
-  getSettingsEditLock: () =>
-    apiClient.get<{ locked: boolean; lockedBy?: { userId: string; userName: string }; expiresAt?: string }>(
-      '/shop/settings/edit-lock'
-    ),
-  acquireSettingsEditLock: (userName: string) =>
-    apiClient.post<{ acquired: boolean; expiresAt: string }>('/shop/settings/edit-lock', {
-      action: 'acquire',
-      userName,
-    }),
-  heartbeatSettingsEditLock: () =>
-    apiClient.post<{ ok: boolean; expiresAt: string }>('/shop/settings/edit-lock', { action: 'heartbeat' }),
-  releaseSettingsEditLock: () =>
-    apiClient.post<{ released: boolean }>('/shop/settings/edit-lock', { action: 'release' }),
-
   incrementReprintCount: (saleId: string) => apiClient.post<any>(`/shop/sales/${saleId}/reprint`),
   getSaleByInvoiceNumber: (saleNumber: string) => apiClient.get<any>(`/shop/sales/by-invoice/${encodeURIComponent(saleNumber)}`),
 
@@ -316,7 +365,7 @@ export const shopApi = {
   getSalesReturns: () => apiClient.get<any[]>('/shop/sales/returns'),
   getSalesReturn: (id: string) => apiClient.get<any>(`/shop/sales/returns/${encodeURIComponent(id)}`),
   createSalesReturn: (data: Record<string, unknown>) =>
-    apiClient.post<{ id: string; returnNumber: string; totalReturnAmount: number }>('/shop/sales/returns', data),
+    idempotentPost<{ id: string; returnNumber: string; totalReturnAmount: number }>('sales_return.create', '/shop/sales/returns', data),
 
   getOffers: () => apiClient.get<any[]>('/shop/offers'),
   getOffer: (id: string) => apiClient.get<any>(`/shop/offers/${id}`),
@@ -366,6 +415,10 @@ export interface KhataLedgerEntry {
   /** Debit rows: amount still owed on this line (linked credits + unlinked credits FIFO) */
   remaining_debit?: number;
   linked_debit_id?: string | null;
+  /** WP-17: 'reversed' | 'corrected' | 'reversal' | 'correction' when the row is part of a correction */
+  correction_status?: string | null;
+  reverses_id?: string | null;
+  payment_group_id?: string | null;
 }
 
 export interface KhataSummaryRow {
@@ -392,7 +445,9 @@ export const khataApi = {
     applyToLedgerId?: string;
     /** Settle multiple invoices; amounts must sum to `amount` */
     allocations?: Array<{ debitLedgerId: string; amount: number }>;
-  }) => apiClient.post<{ id: string }>('/shop/khata/receive-payment', data),
+    /** Cash into a Cash account: the drawer, or the safe with a note (owner). Checked on the server (UAT F11). */
+    cashSource?: { shiftId?: string; safe?: boolean; note?: string } | null;
+  }) => idempotentPost<{ id: string }>('khata_payment.create', '/shop/khata/receive-payment', data),
   getCustomers: (params?: { q?: string }) =>
     apiClient.get<{ id: string; name: string; contact_no: string | null; company_name?: string | null; address?: string | null }[]>(
       `/shop/khata/customers${params?.q != null && String(params.q).trim() !== '' ? `?q=${encodeURIComponent(String(params.q).trim())}` : ''}`
@@ -477,15 +532,21 @@ export const shopRiderApi = {
 // --- Accounting API ---
 export const accountingApi = {
   getAccounts: () => apiClient.get<any[]>('/shop/accounting/accounts'),
+  /** Asset accounts (no balances) for pay-from pickers — readable by cashiers too. */
+  getPayFromAccounts: () => apiClient.get<any[]>('/shop/accounting/pay-from-accounts'),
   createAccount: (data: any) => apiClient.post('/shop/accounting/accounts', data),
   updateAccount: (id: string, data: any) => apiClient.put(`/shop/accounting/accounts/${id}`, data),
+  /** UAT25 MD-03: owner or accountant approves (or withdraws) an expense head; a note is required and audited. */
+  setExpenseApproval: (id: string, approve: boolean, note: string) =>
+    apiClient.post<any>(`/shop/accounting/accounts/${encodeURIComponent(id)}/expense-approval`, { approve, note }),
   deleteAccount: (id: string) => apiClient.delete(`/shop/accounting/accounts/${id}`),
   getJournalEntries: (limit = 200) => apiClient.get<any[]>(`/shop/accounting/journal-entries?limit=${limit}`),
   getJournalEntriesPage: (params: {
     page: number;
     limit?: number;
     search?: string;
-    sourceModule?: 'all' | 'POS' | 'MobileApp' | 'Manual';
+    accountId?: string;
+    sourceModule?: 'all' | 'POS' | 'MobileApp' | 'Manual' | 'Hybrid';
     /** Inclusive YYYY-MM-DD — sent to API for filtered paging */
     dateFrom?: string;
     dateTo?: string;
@@ -494,6 +555,7 @@ export const accountingApi = {
     q.set('page', String(params.page));
     q.set('limit', String(params.limit ?? 50));
     if (params.search?.trim()) q.set('search', params.search.trim());
+    if (params.accountId) q.set('accountId',params.accountId);
     if (params.sourceModule && params.sourceModule !== 'all') {
       q.set('sourceModule', params.sourceModule);
     }
@@ -503,7 +565,7 @@ export const accountingApi = {
       `/shop/accounting/journal-entries?${q.toString()}`
     );
   },
-  postJournalEntry: (data: any) => apiClient.post('/shop/accounting/journal-entries', data),
+  postJournalEntry: (data: any) => idempotentPost('journal_entry.create', '/shop/accounting/journal-entries', data),
   updateJournalEntry: (id: string, data: any) => apiClient.put(`/shop/accounting/journal-entries/${id}`, data),
   deleteJournalEntry: (id: string) => apiClient.delete(`/shop/accounting/journal-entries/${id}`),
   getFinancialSummary: () => apiClient.get<any>('/shop/accounting/summary'),
@@ -590,6 +652,8 @@ export const accountingApi = {
       days: number;
       totalProfit: number;
       avgProfitPerDay: number;
+      /** Delivered online orders, gross, on their delivery day (uat.28 retest R-3; returns are in the executive summary). */
+      onlineSales?: number;
     }>(`/shop/accounting/reports/daily/profit-summary?${q.toString()}`);
   },
   dailyProfitRange: (from: string, to: string, branchId?: string | null) => {
@@ -601,6 +665,8 @@ export const accountingApi = {
       days: number;
       totalProfit: number;
       avgProfitPerDay: number;
+      /** uat.32: posted stock losses less gains (51002) in the range, shop-wide; null for one branch. */
+      stockLosses?: number | null;
     }>(`/shop/accounting/reports/daily/profit-summary?${q.toString()}`);
   },
   dailyReportSummary: (date: string, branchId?: string | null) => {
@@ -707,12 +773,13 @@ export const expensesApi = {
     return apiClient.get<{ rows: any[]; total: number }>(`/shop/expenses${query ? `?${query}` : ''}`);
   },
   getById: (id: string) => apiClient.get<any>(`/shop/expenses/${id}`),
-  create: (data: any) => apiClient.post<{ id: string; journalEntryId: string }>('/shop/expenses', data),
+  create: (data: any) => idempotentPost<{ id: string; journalEntryId: string }>('expense.create', '/shop/expenses', data),
   delete: (id: string) => apiClient.delete(`/shop/expenses/${id}`),
-  uploadAttachment: (file: File) => {
+  receipt: (id:string) => apiClient.getBlob('/shop/expenses/'+encodeURIComponent(id)+'?receipt=1'),
+  uploadAttachment: (file: File, receipt=false) => {
     const formData = new FormData();
     formData.append('attachment', file);
-    return apiClient.post<{ attachmentUrl: string }>('/shop/expenses/upload-attachment', formData);
+    return apiClient.post<{ attachmentUrl: string }>('/shop/expenses/upload-attachment'+(receipt?'?receipt=1':''), formData);
   },
   reports: {
     summary: (fromDate: string, toDate: string, filters?: { categoryId?: string; accountId?: string }) => {
@@ -748,7 +815,7 @@ export const procurementApi = {
   getPurchaseBills: (supplierId?: string) =>
     apiClient.get<any[]>(`/shop/procurement/purchase-bills${supplierId ? `?supplierId=${supplierId}` : ''}`),
   getPurchaseBillById: (id: string) => apiClient.get<any>(`/shop/procurement/purchase-bills/${id}`),
-  createPurchaseBill: (data: any) => apiClient.post<{ id: string }>('/shop/procurement/purchase-bills', data),
+  createPurchaseBill: (data: any) => idempotentPost<{ id: string }>('purchase_bill.create', '/shop/procurement/purchase-bills', data),
   updatePurchaseBill: (
     id: string,
     data: {
@@ -768,7 +835,7 @@ export const procurementApi = {
   getSupplierPayments: (supplierId?: string) =>
     apiClient.get<any[]>(`/shop/procurement/supplier-payments${supplierId ? `?supplierId=${supplierId}` : ''}`),
   getSupplierPaymentById: (id: string) => apiClient.get<any>(`/shop/procurement/supplier-payments/${id}`),
-  recordSupplierPayment: (data: any) => apiClient.post<{ id: string }>('/shop/procurement/supplier-payments', data),
+  recordSupplierPayment: (data: any) => idempotentPost<{ id: string }>('supplier_payment.create', '/shop/procurement/supplier-payments', data),
   updateSupplierPayment: (id: string, data: any) => apiClient.put(`/shop/procurement/supplier-payments/${id}`, data),
   deleteSupplierPayment: (id: string) => apiClient.delete(`/shop/procurement/supplier-payments/${id}`),
   getSupplierLedger: (supplierId?: string) =>
@@ -816,6 +883,10 @@ export interface ImportResult {
   success: boolean;
   errors: ImportRowError[];
   imported?: number;
+  /** WP-20: rows imported with a caveat (category not found / not created). */
+  warnings?: ImportRowError[];
+  /** WP-20: categories the import created ("Main" or "Main › Sub"). */
+  categoriesCreated?: string[];
 }
 
 export interface BackupEntry {
@@ -823,6 +894,32 @@ export interface BackupEntry {
   filename: string;
   createdAt: string;
   sizeInBytes: number;
+  /** WP-12: auto (schedule), manual (Back up now), pre-upgrade, pre-restore; legacy = an older plain-SQL backup. */
+  kind: 'auto' | 'manual' | 'pre-upgrade' | 'pre-restore' | 'legacy';
+  appVersion: string | null;
+  schemaVersion: number | null;
+  verified: boolean;
+  rowCounts: Record<string, number> | null;
+  location: 'this-pc';
+  secondCopy: boolean;
+}
+
+export interface BackupSettings {
+  dailyTime: string;
+  secondFolder: string | null;
+  keepSecond: number;
+}
+
+export interface BackupStatus {
+  last: { filename: string; createdAt: string; sizeInBytes: number; kind: string; secondCopy: boolean } | null;
+  ageHours: number | null;
+  state: 'ok' | 'warn' | 'bad' | 'none';
+  settings: BackupSettings;
+  secondFolderPresent: boolean | null;
+  secondCopyWarning: string | null;
+  folder: string;
+  appSchemaVersion: number;
+  shopName: string | null;
 }
 
 export const dataApi = {
@@ -836,10 +933,153 @@ export const dataApi = {
     apiClient.post<ImportResult>('/shop/data/import/payments', { rows }),
   backups: {
     list: () => apiClient.get<BackupEntry[]>('/shop/data/backups'),
-    create: () => apiClient.post<{ filename: string; createdAt: string; sizeInBytes: number }>('/shop/data/backups'),
-    restore: (filename: string) =>
-      apiClient.post<{ success: boolean; message: string }>('/shop/data/backups/restore', { filename }),
+    status: () => apiClient.get<BackupStatus>('/shop/data/backups/status'),
+    create: () => apiClient.post<{ filename: string; createdAt: string; sizeInBytes: number; secondCopy: string | null }>('/shop/data/backups'),
+    settings: () => apiClient.get<BackupSettings>('/shop/data/backups/settings'),
+    saveSettings: (s: Partial<BackupSettings>) => apiClient.put<BackupSettings>('/shop/data/backups/settings', s),
+    /** Owner only: the shop name typed exactly and the owner's password (both checked by the server). */
+    restore: (filename: string, shopName: string, password: string) =>
+      apiClient.post<{ success: boolean; message: string; preRestore: string | null }>('/shop/data/backups/restore', { filename, shopName, password }),
   },
+};
+
+// --- Held offline sales (owner): sales rung offline whose shift closed before they synced ---
+export interface HeldSale {
+  id: string; saleNumber: string; status: 'held' | 'posted' | 'declined'; rungAt: string | null; firstSeenAt: string; lastSeenAt: string; attempts: number;
+  cashier: string | null; grandTotal: number; cashAmount: number; reason: string; reasonCode: string;
+  items: { productId: string; name: string; quantity: number; unitPrice: number; subtotal: number }[];
+  tenders: { method: string; amount: number }[];
+  requestedShift: null | { id: string; status: string; cashier: string; terminal: string | null; openedAt: string; closedAt: string | null; openingCash: number;
+    expectedAtClose: number | null; countedAtClose: number | null; varianceAtClose: number | null; overageAvailable: number;
+    /** The till sent no shift; this is the shift that was open for that cashier on that counter when it was rung. */
+    inferred?: boolean };
+  everPosted: null | { saleId: string; postedAt: string };
+  resolution?: any;
+  resolvedAt?: string | null;
+}
+export type HeldSaleMode = 'closed_shift' | 'drawer' | 'safe' | 'no_cash';
+/** What a post would book (the server runs it and rolls it back). */
+export interface HeldSalePreview {
+  mode: HeldSaleMode;
+  lines: { source: string; code: string; account: string; debit: number; credit: number }[];
+  cashOnHand: { before: number; after: number };
+  /** WP-21-D5: Cash in Safe (a post into the safe moves it instead of Cash on Hand). */
+  cashInSafe?: { before: number; after: number };
+  storedCash: { before: number | null; after: number | null };
+  stock: { productId: string; name: string; before: number; after: number }[];
+  drawer: null | { shiftId: string; cashier: string | null; terminal: string | null; cashIn: number };
+  closedShift: null | { shiftId: string; overageBefore: number; overageAfter: number; zUnchanged: boolean };
+}
+export type HeldDeclineAnswer = 'yes' | 'no' | 'unknown';
+export const heldSalesApi = {
+  list: (status: 'held' | 'all' = 'held') => apiClient.get<HeldSale[]>(`/shop/held-sales${status === 'all' ? '?status=all' : ''}`),
+  preview: (id: string, body: { mode: HeldSaleMode; shiftId?: string; note?: string }) =>
+    apiClient.post<HeldSalePreview>(`/shop/held-sales/${encodeURIComponent(id)}/preview`, body),
+  post: (id: string, body: { mode: HeldSaleMode; shiftId?: string; note?: string; reason: string }) =>
+    apiClient.post<{ heldId: string; saleId: string }>(`/shop/held-sales/${encodeURIComponent(id)}/post`, body),
+  decline: (id: string, body: { reason: string; goodsTaken: HeldDeclineAnswer; cashKept: HeldDeclineAnswer; overageNotThisSale: boolean }) =>
+    apiClient.post(`/shop/held-sales/${encodeURIComponent(id)}/decline`, body),
+};
+
+// --- Day Summary (Simple, WP-21) ---
+export interface ShopDay {
+  terminal?:string|null; branch?:string|null; linkedCount?:number|null;
+  id: string;
+  businessDate: string | null;
+  status: 'open' | 'closed';
+  openedBy: string;
+  openedByName: string | null;
+  openedAt: string;
+  openingCash: number;
+  openingSuggested: number | null;
+  openingReason: string | null;
+  closedAt: string | null;
+  closingExpected: number | null;
+  closingCounted: number | null;
+  variance: number | null;
+  varianceReason: string | null;
+  terminalId: string;
+}
+export interface CashBooksAccount { accountId: string; code: string; name: string; balance: number }
+export interface CashBooks {
+  openingBalance: { recorded: boolean; drawer?: number; safe?: number; note?: string | null; journalEntryId?: string; at?: string };
+  openingBalanceAvailable: boolean;
+  cashLinesPosted: number;
+  books: { drawer: CashBooksAccount[]; safe: CashBooksAccount };
+  reconciliations: { id: string; countedDrawer: number; countedSafe: number; booksDrawer: number; booksSafe: number; drawerDifference: number; safeDifference: number; reason: string; journalEntryId: string | null; at: string; by: string | null }[];
+}
+export interface CashReconciliationPreview {
+  counted: { drawer: number; safe: number };
+  books: { drawer: number; drawerAccounts: CashBooksAccount[]; safe: number };
+  difference: { drawer: number; safe: number };
+  after: { drawer: number; safe: number };
+  offset: { kind: 'opening_equity' | 'over_short'; accounts: { code: string; name: string }[] };
+  lines: { accountId: string; code: string; name: string; debit: number; credit: number }[];
+  source: { countedBy: 'owner'; lastClose: { shiftId: string; terminalId: string | null; closedAt: string; counted: number; countCorrected: boolean; takenOut: number; putBack: number; leftInDrawer: number }[]; lastCloseLeftInDrawer: number; cashLinesPosted: number; lastCashPostingAt: string | null };
+  nothingToPost: boolean;
+  previewHash: string;
+  openDrawers: number;
+}
+export interface SalesTaxSettings {
+  registered: boolean;
+  inclusive: boolean;
+  registrationNo: string | null;
+  defaultRate: number;
+  needsReview: boolean;
+  itemsWithRate?: number;
+}
+export type DayMoveKind = 'to_safe' | 'from_safe' | 'deposit';
+export interface DaySuggestion {
+  amount: number;
+  fromShiftId: string;
+  fromDate: string | null;
+  fromIsDay: boolean;
+  counted: number;
+  takenOut: number;
+  putBack: number;
+  transfers: number;
+}
+export interface DayCurrent {
+  today: string;
+  day: ShopDay | null;
+  missedClose: boolean;
+  suggestion: DaySuggestion | null;
+  canControl: boolean;
+  openShifts: { id: string; openedAt: string; cashierName: string | null }[];
+}
+export interface DayStep { ok: boolean; detail: string | null; at: string }
+export interface DaySummaryEntry {
+  day: ShopDay;
+  stats: any;
+  topItems: { name: string; qty: number; amount: number }[];
+  cashOut: { amount: number; description: string | null; at: string; reference: string | null }[];
+  khataCustomers: number | null;
+  khataPayments: number | null;
+  steps: { print: DayStep | null; backup: DayStep | null } | null;
+  /** Cash moved after closing (WP-21-D5): kind, where it came from, the bank for a deposit, and its journal. */
+  transfersAfterClose: { id: string; direction: 'out' | 'in' | 'none'; kind: DayMoveKind; source: 'drawer' | 'safe' | null; bankName: string | null; journalEntryId: string | null; amount: number; note: string; at: string }[];
+  /** WP-21: what changed after the close without changing the Z (count corrections, later corrections of its documents). */
+  afterClose: {
+    countCorrections: { id: string; previous: number; corrected: number; difference: number; reason: string; at: string; by: string | null }[];
+    corrections: { kind: string; id: string; number: string; amount: number; postedAt: string; postedToShiftId: string | null; reverses: string; reason: string | null }[];
+  } | null;
+}
+export const dayApi = {
+  current: () => apiClient.get<DayCurrent>('/shop/day/current'),
+  summary: (date?: string) => apiClient.get<{ date: string; today: string; days: DaySummaryEntry[]; cashInSafe?: number }>(`/shop/day/summary${date ? `?date=${encodeURIComponent(date)}` : ''}`),
+  /** Money saves: one key per save, so a repeat after a lost answer is never a second day, close or transfer. */
+  open: (body: { openingCash: number; reason?: string }) => idempotentPost<{ day: ShopDay; suggestion: DaySuggestion | null }>('day.open', '/shop/day/open', body),
+  close: (body: { dayId: string; countedCash: number; varianceReason?: string }) => idempotentPost<{ day: ShopDay; z: any }>('day.close', '/shop/day/close', body),
+  /** Owner, after closing (WP-21-D5): drawer → safe, safe → drawer, or a bank deposit from the drawer or the safe; each posts its own journal. */
+  transfer: (body: { amount: number; kind: DayMoveKind; from?: 'drawer' | 'safe'; bankAccountId?: string; note: string }) =>
+    idempotentPost<{ suggestion: DaySuggestion; safe: { before: number; after: number } }>('day.transfer', '/shop/day/transfers', body),
+  z: (dayId: string) => apiClient.get<any>(`/shop/day/${encodeURIComponent(dayId)}/z`),
+  recordPrint: (dayId: string, ok: boolean, detail?: string | null) =>
+    apiClient.post<{ ok: boolean; steps: DaySummaryEntry['steps'] }>(`/shop/day/${encodeURIComponent(dayId)}/print`, { ok, detail: detail ?? null }),
+  /** Owner: correct a closed day's count (reason required); the day stays closed, its Z unchanged. */
+  correctCount: (dayId: string, body: { countedCash: number; reason: string }) =>
+    idempotentPost<{ correction: { previous: number; corrected: number; difference: number } }>('day.count_correction', `/shop/day/${encodeURIComponent(dayId)}/count-correction`, body),
+  backup: (dayId: string) => apiClient.post<{ ok: boolean; detail: string | null; steps: DaySummaryEntry['steps'] }>(`/shop/day/${encodeURIComponent(dayId)}/backup`, {}),
 };
 
 // --- Shifts (Cashier & Admin) API ---
@@ -873,4 +1113,18 @@ export const shiftsApi = {
   },
   reopen: (shiftId: string) => apiClient.post<any>(`/shop/shifts/${shiftId}/reopen`, {}),
   getHandoverRecipients: () => apiClient.get<{ id: string; name: string; role: string }[]>('/shop/shifts/handover-recipients'),
+};
+
+// --- WP-08 counter: approvals, Quick PIN, shift requirement ---
+export interface PosApprovalReason { kind: 'priceOverride' | 'discount'; productId?: string; name?: string; listPrice?: number; price?: number; pct?: number; limit?: number }
+export type PosLine = { productId: string; quantity: number; unitPrice: number; discountAmount: number };
+export const posApi = {
+  approve: (body: { approver: string; secret: string; items: PosLine[]; discountTotal?: number }) =>
+    apiClient.post<{ approvalToken: string; reasons: PosApprovalReason[]; approver: string }>('/shop/pos/approvals', body),
+  pinUsers: () => apiClient.get<{ enabled: boolean; users: { id: string; name: string; role: string; locked: boolean }[] }>('/shop/pos/pin-users'),
+  setPin: (pin: string, currentPassword: string) => apiClient.post<{ ok: boolean }>('/shop/pos/pin', { pin, currentPassword }),
+  resetPin: (userId: string) => apiClient.post<{ ok: boolean }>(`/shop/pos/pin-reset/${encodeURIComponent(userId)}`, {}),
+  pinSwitch: (userId: string, pin: string) => apiClient.post<any>('/shop/pos/pin-switch', { userId, pin }),
+  shiftRequirement: () => apiClient.get<{ terminals: { id: string; name: string; setting: boolean | null; effective: boolean }[] }>('/shop/pos/shift-requirement'),
+  setShiftRequirement: (required: boolean | null, terminalIds?: string[]) => apiClient.put<{ ok: boolean }>('/shop/pos/shift-requirement', { required, ...(terminalIds ? { terminalIds } : {}) }),
 };

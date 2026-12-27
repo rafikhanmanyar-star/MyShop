@@ -1,3 +1,5 @@
+import {staffOperation} from '../../../services/hybridOrderCenter';
+import {getSetupStatus} from '../../../config/edition';
 import React, { useCallback, useEffect, useState } from 'react';
 import { RefreshCw, User } from 'lucide-react';
 import {
@@ -43,7 +45,7 @@ function timeAgo(dateStr: string): string {
 
 /** Live mobile app users — same data as legacy Mobile Orders → Mobile Users tab. */
 export function OrderCenterMobileUsers({ active }: { active: boolean }) {
-    const { userActivityTick } = useMobileOrders();
+    const userActivityTick=useMobileOrders()?.userActivityTick;
     const [users, setUsers] = useState<MobileOnlineUser[]>([]);
     const [stats, setStats] = useState<MobileUsersStats | null>(null);
     const [loading, setLoading] = useState(false);
@@ -55,7 +57,7 @@ export function OrderCenterMobileUsers({ active }: { active: boolean }) {
     const loadOnlineUsers = useCallback(async () => {
         setLoading(true);
         try {
-            const data = await mobileOrdersApi.getOnlineUsers(5);
+            const data = getSetupStatus()?.hybridOrders?await staffOperation('online'):await mobileOrdersApi.getOnlineUsers(5);
             setUsers(data.users);
             setStats(data.stats);
         } catch {
@@ -71,7 +73,7 @@ export function OrderCenterMobileUsers({ active }: { active: boolean }) {
         setActiveTodayLoading(true);
         setActiveTodayError(null);
         try {
-            const data = await mobileOrdersApi.getActiveTodayUsers(5);
+            const data = getSetupStatus()?.hybridOrders?await staffOperation('today'):await mobileOrdersApi.getActiveTodayUsers(5);
             setActiveTodayUsers(data.users);
         } catch (err: unknown) {
             setActiveTodayUsers([]);

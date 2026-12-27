@@ -1,42 +1,16 @@
+import {postedInvoices} from './services/postedInvoices'
+import {getMobileSession} from './services/mobileSession'
+import {hybrid} from './services/channel'
+import {budgetHistory} from './services/budgetHistory'
+import {browse,orders,history,catalogue,products} from './services/bridge'
+import {rememberShop,pageShop} from './services/channel';
 import {
     getAuthTokenForShop,
     MOBILE_SHOP_SLUG_HEADER,
 } from './services/mobileSession';
 
-/** Keep in sync with client/src/config/apiUrl.ts so API + image URLs resolve the same way. */
-const API_PORT = 3001;
-
-export function getApiBaseUrl(): string {
-    const env = import.meta.env.VITE_API_URL as string | undefined;
-
-    if (typeof window !== 'undefined') {
-        const { protocol, hostname } = window.location;
-        const isElectron = protocol === 'file:' || !hostname;
-        const isDevServer = import.meta.env.DEV && !isElectron;
-
-        // Dev: relative /api so Vite proxies /api and /uploads to the backend
-        if (isDevServer) {
-            return '/api';
-        }
-
-        if (env) {
-            return env.endsWith('/api') ? env : env.replace(/\/?$/, '') + '/api';
-        }
-
-        if (isElectron) {
-            return `http://localhost:${API_PORT}/api`;
-        }
-
-        // Production without env: assume API on same host (or localhost:3001 in dev-like setups)
-        return `${protocol}//${hostname}${hostname === 'localhost' ? `:${API_PORT}` : ''}/api`;
-    }
-
-    if (env) {
-        return env.endsWith('/api') ? env : env.replace(/\/?$/, '') + '/api';
-    }
-
-    return `http://localhost:${API_PORT}/api`;
-}
+import {getApiBaseUrl} from './services/apiOrigin';
+export {getApiBaseUrl} from './services/apiOrigin';
 
 export function getBaseUrl(): string {
     const url = getApiBaseUrl();
@@ -73,12 +47,12 @@ export function getProductImagePath(product: { image_url?: string | null; imageU
 }
 
 const API_BASE = `${getApiBaseUrl()}/mobile`;
-const LAST_SHOP_SLUG_KEY = 'myshop_last_shop_slug';
+
 
 function currentShopSlug(): string | null {
     if (typeof window === 'undefined') return null;
     try {
-        return localStorage.getItem(LAST_SHOP_SLUG_KEY);
+        return pageShop();
     } catch {
         return null;
     }
@@ -86,6 +60,14 @@ function currentShopSlug(): string | null {
 
 async function request(url: string, options: RequestInit = {}, shopSlug?: string | null) {
     const slug = shopSlug ?? currentShopSlug();
+    if (slug && hybrid(slug)) {
+        const path=url.slice(API_BASE.length)
+        if(path.startsWith('/'+slug+'/')&&/^(products|categories|offers|brands|search)(\/|\?|$)/.test(path.slice(slug.length+2))){
+            if(options.method==='POST')return {}
+            return browse(slug,path)
+        }
+        if(/^\/orders(\/|\?|$)/.test(path))return orders(slug,path.split('?')[0],options.body?JSON.parse(String(options.body)):undefined)
+    }
     const token = getAuthTokenForShop(slug);
     const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -96,6 +78,7 @@ async function request(url: string, options: RequestInit = {}, shopSlug?: string
 
     const res = await fetch(url, { ...options, headers });
     const data = await res.json();
+    if (token && token !== getAuthTokenForShop(slug)) throw Error('Account changed');
 
     if (!res.ok) {
         throw new Error(data.error || `Request failed (${res.status})`);
@@ -106,7 +89,12 @@ async function request(url: string, options: RequestInit = {}, shopSlug?: string
 // ─── Public (shop slug) ─────────────────────────────
 export const publicApi = {
     discover: () => request(`${API_BASE}/discover`),
-    getShopInfo: (slug: string) => request(`${API_BASE}/${slug}/info`),
+    getShopInfo: async (slug:string) => {
+        const info=await request(`${API_BASE}/${slug}/info`,{cache:'no-store'},slug)
+        if(pageShop()!==slug.toLowerCase())throw Error('Shop changed')
+        rememberShop(slug,info.shop)
+        return info
+    },
     getCategories: (slug: string) => request(`${API_BASE}/${slug}/categories`),
     getProducts: (slug: string, params: Record<string, any> = {}) => {
         const query = new URLSearchParams();
@@ -213,6 +201,19 @@ export const authApi = {
 };
 
 // ─── Customer (authenticated) ────────────────────────
+async function budgetRead(path:string) {
+    const shop=pageShop(), who=shop&&getMobileSession(shop)?.token
+    const result=await request(path)
+    if (shop && hybrid(shop) && result?.actualSource==='hybrid') {
+        try {
+            const mine=await history(shop)
+            result.partialActual=postedInvoices(mine,Number(result.month),Number(result.year))
+        } catch { result.partialActual=null }
+    }
+    if(shop && (shop!==pageShop() || who!==getMobileSession(shop)?.token)) throw Error('Account changed')
+    return result
+}
+
 export const customerApi = {
     getBranches: () => request(`${API_BASE}/branches`),
     getProfile: () => request(`${API_BASE}/profile`),
@@ -279,13 +280,13 @@ export const customerApi = {
             body: JSON.stringify({ reason }),
         }),
     getBudgets: () => request(`${API_BASE}/budgets`),
-    getBudget: (id: string) => request(`${API_BASE}/budgets/${id}`),
+    getBudget: (id: string) => budgetRead(`${API_BASE}/budgets/${id}`),
     getBudgetSummary: (month?: number, year?: number) => {
         const params = new URLSearchParams();
         if (month) params.append('month', month.toString());
         if (year) params.append('year', year.toString());
         const qs = params.toString();
-        return request(`${API_BASE}/budget-summary${qs ? `?${qs}` : ''}`);
+        return budgetRead(`${API_BASE}/budget-summary${qs ? `?${qs}` : ''}`);
     },
     createBudget: (data: any) =>
         request(`${API_BASE}/budgets`, { method: 'POST', body: JSON.stringify(data) }),
@@ -295,6 +296,11 @@ export const customerApi = {
             body: JSON.stringify({ targetMonth, targetYear })
         }),
     getBudgetSuggestions: (month?: number, year?: number) => {
+        const shop = pageShop()
+        if (shop && hybrid(shop) && month && year) {
+            return Promise.all([history(shop),catalogue(shop)]).then(([mine,snapshot]) =>
+                budgetHistory(mine, products(shop,snapshot.products),month,year))
+        }
         const params = new URLSearchParams();
         if (month) params.append('month', month.toString());
         if (year) params.append('year', year.toString());

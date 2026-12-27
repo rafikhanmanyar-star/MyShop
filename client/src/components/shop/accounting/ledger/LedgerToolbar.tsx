@@ -1,5 +1,6 @@
-import React, { useId, useState } from 'react';
-import { Search, ChevronDown, ChevronUp, Building2 } from 'lucide-react';
+import {RegisterSearch} from '../../../reports/RegisterControls'
+import React, { useState } from 'react';
+import { ChevronDown, ChevronUp, Building2 } from 'lucide-react';
 import type { LedgerJournalEntry } from './types';
 import type { LedgerSortId } from './types';
 import type { LedgerSourceFilter } from './types';
@@ -7,6 +8,7 @@ import type { LedgerSourceFilter } from './types';
 const SOURCE_CHIPS: { id: LedgerSourceFilter; label: string }[] = [
   { id: 'all', label: 'ALL' },
   { id: 'POS', label: 'POS' },
+  ...(import.meta.env.MODE==='cloud'?[]:[{id:'Hybrid' as const,label:'HYBRID'}]),
   { id: 'MobileApp', label: 'MOBILE' },
   { id: 'Manual', label: 'MANUAL' },
 ];
@@ -61,7 +63,7 @@ export const LedgerToolbar: React.FC<LedgerToolbarProps> = ({
   selectedBranchId,
   onBranchChange,
 }) => {
-  const searchId = useId();
+
   const [filtersOpen, setFiltersOpen] = useState(false);
 
   return (
@@ -70,22 +72,7 @@ export const LedgerToolbar: React.FC<LedgerToolbarProps> = ({
         <div className="flex min-w-0 flex-1 flex-col gap-3">
           <div className="flex flex-wrap items-center gap-3">
             <div className="relative min-w-0 flex-1 sm:min-w-[220px] sm:max-w-sm">
-              <label htmlFor={searchId} className="sr-only">
-                Search ledger
-              </label>
-              <Search
-                className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground dark:text-[#94A3B8]"
-                aria-hidden
-              />
-              <input
-                id={searchId}
-                type="search"
-                placeholder="Search reference, description…"
-                autoComplete="off"
-                value={searchTerm}
-                onChange={(e) => onSearchChange(e.target.value)}
-                className="w-full rounded-xl border border-[#E5E7EB] bg-white py-2.5 pl-10 pr-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/25 dark:border-[#1F2937] dark:bg-[#0F172A] dark:text-[#E5E7EB]"
-              />
+              <RegisterSearch name="ledger" value={searchTerm} hint="Search reference, description…" change={onSearchChange}/>
             </div>
             <button
               type="button"

@@ -3,6 +3,10 @@ import { orderCenterApi } from '../services/orderCenterApi';
 import type { OrderCenterCounts, OrderCenterListItem, OrderCenterQueueFilter } from '../types/orderCenter';
 import { getApiBaseUrl } from '../config/apiUrl';
 import { useAuth } from './AuthContext';
+import { CLIENT_HEADER } from '../services/apiClient';
+
+import {getSetupStatus} from '../config/edition';
+import {projectQueue,readOrders,type Queue} from '../services/hybridOrderCenter';
 
 export interface OrderCenterBellAlert {
     orderId: string;
@@ -24,6 +28,9 @@ export type OrderCenterSsePayload = {
 };
 
 interface OrderCenterContextType {
+    hybrid: boolean;
+    snapshot?: Queue;
+    unavailable: boolean;
     items: OrderCenterListItem[];
     counts: OrderCenterCounts;
     loading: boolean;
@@ -57,6 +64,12 @@ const ROLES = ['admin', 'pos_cashier'];
 
 export function OrderCenterProvider({ children }: { children: React.ReactNode }) {
     const { user } = useAuth();
+    const hybrid=!!getSetupStatus()?.hybridOrders;
+    const [snapshot,setSnapshot]=useState<Queue>();
+    const [unavailable,setUnavailable]=useState(false);
+    const previous=useRef<Set<string>>();
+    const sequence=useRef(0);
+    const polling=useRef(false);
     const [items, setItems] = useState<OrderCenterListItem[]>([]);
     const [counts, setCounts] = useState<OrderCenterCounts>(defaultCounts);
     const [loading, setLoading] = useState(false);
@@ -89,6 +102,23 @@ export function OrderCenterProvider({ children }: { children: React.ReactNode })
     }, []);
 
     const refreshQueue = useCallback(async () => {
+        if(hybrid){
+            const request=++sequence.current;
+            polling.current=true;
+            try{
+                const next=await readOrders();
+                if(request!==sequence.current)return;
+                const needs=next.orders.filter(o=>o.state==='awaiting'||o.state==='review');
+                const fresh=needs.filter(o=>previous.current&&!previous.current.has(o.id+':'+o.state));
+                previous.current=new Set(needs.map(o=>o.id+':'+o.state));
+                if(fresh.length)playNotificationSound();
+                setSnapshot(next);
+                setUnavailable(false);
+            }catch{
+                if(request===sequence.current){setUnavailable(true);setSnapshot(undefined)}
+            }finally{if(request===sequence.current)polling.current=false}
+            return;
+        }
         setLoading(true);
         try {
             const data = await orderCenterApi.getQueue({
@@ -104,7 +134,7 @@ export function OrderCenterProvider({ children }: { children: React.ReactNode })
         } finally {
             setLoading(false);
         }
-    }, []);
+    }, [hybrid,playNotificationSound]);
 
     const dismissBellAlert = useCallback((id: string) => {
         setBellAlerts((prev) => prev.filter((a) => a.orderId !== id));
@@ -128,30 +158,37 @@ export function OrderCenterProvider({ children }: { children: React.ReactNode })
     }, []);
 
     useEffect(() => {
+        if(hybrid)return;
         if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current);
         searchDebounceRef.current = setTimeout(() => void refreshQueue(), 300);
         return () => {
             if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current);
         };
-    }, [search, filter, refreshQueue]);
+    }, [search, filter, refreshQueue, hybrid]);
 
     useEffect(() => {
         const role = user?.role;
         if (!role || !ROLES.includes(role)) return;
+        if(hybrid){
+            void refreshQueue();
+            const poll=setInterval(()=>{if(!polling.current)void refreshQueue()},2000);
+            return ()=>{clearInterval(poll);sequence.current++;polling.current=false};
+        }
         const poll = setInterval(() => void refreshQueue(), 15000);
         return () => clearInterval(poll);
-    }, [user?.role, refreshQueue]);
+    }, [user?.role, refreshQueue, hybrid]);
 
     useEffect(() => {
         const role = user?.role;
         if (!role || !ROLES.includes(role)) return;
+        if(hybrid)return;
         const token = localStorage.getItem('auth_token');
         if (!token) return;
         const url = `${getApiBaseUrl()}/shop/order-center/stream`;
         const controller = new AbortController();
 
         fetch(url, {
-            headers: { Authorization: `Bearer ${token}`, Accept: 'text/event-stream' },
+            headers: { Authorization: `Bearer ${token}`, Accept: 'text/event-stream', ...CLIENT_HEADER },
             signal: controller.signal,
         })
             .then((response) => {
@@ -211,11 +248,13 @@ export function OrderCenterProvider({ children }: { children: React.ReactNode })
         };
     }, [user?.role, refreshQueue, playNotificationSound, notifyDetailRefresh]);
 
+    const local=snapshot&&hybrid?projectQueue(snapshot,filter,search):undefined;
     return (
         <OrderCenterContext.Provider
             value={{
-                items,
-                counts,
+                hybrid,snapshot,unavailable,
+                items:local?.items??items,
+                counts:local?.counts??counts,
                 loading,
                 filter,
                 search,

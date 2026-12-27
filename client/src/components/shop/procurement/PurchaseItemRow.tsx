@@ -1,5 +1,5 @@
 import React from 'react';
-import { Minus, Plus, Trash2 } from 'lucide-react';
+import { Minus, Plus, X } from 'lucide-react';
 
 /** Gross margin on retail: (retail − cost) / retail × 100. Read-only display for purchase lines. */
 export function formatLineProfitMarginPct(unitCost: number, retailPrice: number): string {
@@ -26,6 +26,8 @@ export interface LineItem {
   batchNo?: string;
   /** True for lines just added in the form: default expiry may need correction; cleared when user edits expiry */
   expiryHighlight?: boolean;
+  /** Item created from the bill page (inline new-item card). */
+  isNew?: boolean;
 }
 
 export interface PurchaseItemRowProps {
@@ -33,9 +35,13 @@ export interface PurchaseItemRowProps {
   /** 1-based line number for cross-checking with supplier invoices */
   serialNumber: number;
   productName: string;
+  /** Barcode or SKU shown under the name. */
+  code?: string;
   currencyLabel: string;
   stock: number | null;
   reorderPoint?: number;
+  selected?: boolean;
+  onSelect?: () => void;
   onQuantityChange: (qty: number) => void;
   onUnitCostChange: (cost: number) => void;
   onRetailPriceChange: (price: number) => void;
@@ -47,13 +53,40 @@ export interface PurchaseItemRowProps {
   zebra?: boolean;
 }
 
+const cell = 'input h-8 rounded-sm px-2 text-right font-mono tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none';
+
+function Qty({ qty, onChange }: { qty: number; onChange: (n: number) => void }) {
+  return (
+    <span className="inline-flex items-center overflow-hidden rounded-sm border border-border-strong bg-surface-1">
+      <button type="button" onClick={() => onChange(Math.max(1, qty - 1))} className="px-2 py-1.5 text-fg-muted hover:bg-surface-3 hover:text-fg" aria-label="Decrease quantity">
+        <Minus className="size-3.5" />
+      </button>
+      <input
+        type="number"
+        min={1}
+        step={1}
+        value={qty}
+        aria-label="Quantity"
+        onChange={(e) => onChange(Math.max(1, Math.floor(parseFloat(e.target.value) || 0)))}
+        className="w-12 border-x border-border bg-transparent py-1 text-center font-mono tabular-nums text-fg [appearance:textfield] focus:outline-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+      />
+      <button type="button" onClick={() => onChange(qty + 1)} className="px-2 py-1.5 text-fg-muted hover:bg-surface-3 hover:text-fg" aria-label="Increase quantity">
+        <Plus className="size-3.5" />
+      </button>
+    </span>
+  );
+}
+
 export default function PurchaseItemRow({
   line,
   serialNumber,
   productName,
+  code,
   currencyLabel,
   stock,
   reorderPoint = 0,
+  selected,
+  onSelect,
   onQuantityChange,
   onUnitCostChange,
   onRetailPriceChange,
@@ -61,251 +94,97 @@ export default function PurchaseItemRow({
   onExpiryChange,
   onBatchNoChange,
   onRemove,
-  zebra,
 }: PurchaseItemRowProps) {
   const qty = Math.max(1, Math.floor(Number.isFinite(line.quantity) ? line.quantity : 0));
   const unitCostSafe = Number.isFinite(line.unitCost) ? line.unitCost : 0;
   const retailSafe = Number.isFinite(line.retailPrice) ? line.retailPrice : 0;
   const low = stock != null && stock <= reorderPoint;
-  const good = stock != null && stock > reorderPoint;
+  const commit = () => onSkuPricesCommit(line.productId, unitCostSafe, retailSafe);
+  const sub = (
+    <span className="text-caption text-fg-subtle">
+      {code && <span className="font-mono">{code}</span>}
+      {stock != null && <span className={low ? 'text-warning' : ''}>{code ? ' · ' : ''}{Number(stock).toLocaleString()} on hand{low ? ' (low)' : ''}</span>}
+      {line.isNew && <span className="ml-1 rounded-full bg-info-soft px-1.5 text-info">new item</span>}
+    </span>
+  );
 
   return (
     <>
       <tr
         data-procurement-barcode-ignore
-        className={`hidden border-b border-border transition-all duration-200 md:table-row ${
-          zebra ? 'bg-table-zebra' : ''
-        } hover:bg-table-row-hover`}
+        data-testid="bill-line"
+        onClick={onSelect}
+        className={`hidden md:table-row [&_td]:border-b [&_td]:border-border [&_td]:px-2.5 [&_td]:py-2 ${selected ? '[&_td]:bg-brand-soft' : 'hover:[&_td]:bg-surface-2'}`}
       >
-        <td className="numeric-data w-12 px-3 py-3 text-center tabular-nums text-muted-foreground">
-          {serialNumber}
+        <td className="w-10 text-center font-mono text-caption text-fg-subtle">{serialNumber}</td>
+        <td className="min-w-[200px]">
+          <div className="font-semibold text-fg">{productName}</div>
+          {sub}
         </td>
-        <td className="body-text px-4 py-3 font-medium">{productName}</td>
-        <td className="px-4 py-3">
-          {stock != null ? (
-            <span
-              className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-bold ${
-                good ? 'bg-emerald-500/15 text-success' : 'bg-muted/800/15 text-muted-foreground'
-              }`}
-            >
-              {low ? 'Low ' : ''}
-              <span className="tabular-nums">{Number(stock).toLocaleString()}</span>
-            </span>
-          ) : (
-            <span className="text-xs text-muted-foreground">—</span>
-          )}
+        <td className="text-right"><Qty qty={qty} onChange={onQuantityChange} /></td>
+        <td className="text-right">
+          <input type="number" min={0} step={0.01} value={unitCostSafe} aria-label="Unit cost" onChange={(e) => onUnitCostChange(parseFloat(e.target.value) || 0)} onBlur={commit} className={`${cell} w-24`} />
         </td>
-        <td className="px-4 py-3">
-          <div className="inline-flex items-center rounded-lg border border-border bg-card">
-            <button
-              type="button"
-              onClick={() => onQuantityChange(Math.max(1, qty - 1))}
-              className="rounded-l-lg p-2 text-muted-foreground transition-all duration-200 hover:bg-accent hover:text-primary active:scale-[0.98]"
-              aria-label="Decrease quantity"
-            >
-              <Minus className="h-4 w-4" />
-            </button>
-            <input
-              type="number"
-              min={1}
-              step={1}
-              value={qty}
-              onChange={(e) => onQuantityChange(Math.max(1, Math.floor(parseFloat(e.target.value) || 0)))}
-              className="input-text w-14 border-x border-border bg-transparent py-1.5 text-center font-medium tabular-nums text-foreground [appearance:textfield] focus:outline-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
-            />
-            <button
-              type="button"
-              onClick={() => onQuantityChange(qty + 1)}
-              className="rounded-r-lg p-2 text-muted-foreground transition-all duration-200 hover:bg-accent hover:text-primary active:scale-[0.98]"
-              aria-label="Increase quantity"
-            >
-              <Plus className="h-4 w-4" />
-            </button>
-          </div>
+        <td className="text-right">
+          <input type="number" min={0} step={0.01} value={retailSafe} aria-label="Sell price" onChange={(e) => onRetailPriceChange(parseFloat(e.target.value) || 0)} onBlur={commit} className={`${cell} w-24`} />
         </td>
-        <td className="px-4 py-3">
-          <input
-            type="number"
-            min={0}
-            step={0.01}
-            value={unitCostSafe}
-            onChange={(e) => onUnitCostChange(parseFloat(e.target.value) || 0)}
-            onBlur={() => onSkuPricesCommit(line.productId, unitCostSafe, retailSafe)}
-            className="input input-text w-28 rounded-lg px-2 py-1.5 text-right tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
-          />
-        </td>
-        <td className="px-4 py-3">
-          <input
-            type="number"
-            min={0}
-            step={0.01}
-            value={retailSafe}
-            onChange={(e) => onRetailPriceChange(parseFloat(e.target.value) || 0)}
-            onBlur={() => onSkuPricesCommit(line.productId, unitCostSafe, retailSafe)}
-            aria-label="Retail price"
-            className="input input-text w-28 rounded-lg px-2 py-1.5 text-right tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
-          />
-        </td>
-        <td
-          className="numeric-data px-4 py-3 text-right text-sm tabular-nums text-foreground"
-          title="Gross margin on retail: (retail price − unit cost) ÷ retail price"
-        >
+        <td className="text-right font-mono text-caption tabular-nums text-fg-muted" title="Gross margin on the sell price">
           {formatLineProfitMarginPct(unitCostSafe, retailSafe)}
         </td>
-        <td className="px-4 py-3">
+        <td>
           <input
             type="date"
             value={(line.expiryDate || '').slice(0, 10)}
             onChange={(e) => onExpiryChange(e.target.value)}
-            className={`input input-text w-[9.5rem] rounded-lg px-2 py-1.5 text-sm ${
-              line.expiryHighlight ? 'text-destructive font-semibold' : ''
-            }`}
+            className={`input h-8 w-[9.5rem] rounded-sm px-2 text-sm ${line.expiryHighlight ? 'font-semibold text-danger' : ''}`}
             required
             aria-label="Expiry date"
+            title={line.expiryHighlight ? 'Default expiry (a year from today): check it against the pack' : undefined}
           />
         </td>
-        <td className="px-4 py-3">
-          <input
-            type="text"
-            value={line.batchNo ?? ''}
-            onChange={(e) => onBatchNoChange(e.target.value)}
-            placeholder="Auto"
-            className="input input-text w-28 rounded-lg px-2 py-1.5 text-sm"
-            aria-label="Batch number"
-          />
+        <td>
+          <input type="text" value={line.batchNo ?? ''} onChange={(e) => onBatchNoChange(e.target.value)} placeholder="auto" className="input h-8 w-24 rounded-sm px-2 text-sm" aria-label="Batch number" />
         </td>
-        <td className="numeric-data px-4 py-3 text-right text-sm font-semibold">
-          {currencyLabel} {line.subtotal.toLocaleString()}
-        </td>
-        <td className="px-4 py-3 text-right">
-          <button
-            type="button"
-            onClick={onRemove}
-            className="rounded-lg p-2 text-destructive transition-all duration-200 hover:bg-red-500/10 active:scale-[0.98]"
-            aria-label="Remove line"
-          >
-            <Trash2 className="h-4 w-4" />
+        <td className="whitespace-nowrap text-right font-mono font-semibold tabular-nums">{currencyLabel} {line.subtotal.toLocaleString()}</td>
+        <td className="text-right">
+          <button type="button" onClick={onRemove} className="rounded-sm p-1.5 text-fg-muted hover:bg-danger-soft hover:text-danger" aria-label="Remove line">
+            <X className="size-4" />
           </button>
         </td>
       </tr>
 
       <tr data-procurement-barcode-ignore className="md:hidden">
-        <td colSpan={11} className="border-b border-border p-0">
-          <div
-            className={`rounded-xl border border-border bg-card p-4 shadow-erp ${zebra ? 'bg-table-zebra' : ''}`}
-          >
+        <td colSpan={10} className="border-b border-border p-3">
+          <div className={`rounded-lg border p-3 ${selected ? 'border-brand bg-brand-soft' : 'border-border bg-surface-1'}`}>
             <div className="flex items-start justify-between gap-2">
               <div>
-                <p className="body-text font-semibold">
-                  <span className="mr-2 inline-block min-w-[1.75rem] tabular-nums text-muted-foreground">
-                    {serialNumber}.
-                  </span>
+                <p className="font-semibold text-fg">
+                  <span className="mr-1.5 font-mono text-fg-subtle">{serialNumber}.</span>
                   {productName}
                 </p>
-                {stock != null && (
-                  <span
-                    className={`mt-1 inline-flex rounded-full px-2 py-0.5 text-xs font-bold ${
-                      good ? 'bg-emerald-500/15 text-success' : 'bg-muted/800/15 text-muted-foreground'
-                    }`}
-                  >
-                    Stock <span className="tabular-nums">{Number(stock).toLocaleString()}</span>
-                  </span>
-                )}
+                {sub}
               </div>
-              <button
-                type="button"
-                onClick={onRemove}
-                className="rounded-lg p-1.5 text-destructive hover:bg-red-500/10"
-                aria-label="Remove"
-              >
-                <Trash2 className="h-4 w-4" />
+              <button type="button" onClick={onRemove} className="rounded-sm p-1.5 text-fg-muted hover:text-danger" aria-label="Remove">
+                <X className="size-4" />
               </button>
             </div>
             <div className="mt-3 grid grid-cols-2 gap-3 text-sm">
-              <div>
-                <span className="text-xs text-muted-foreground">Quantity</span>
-                <div className="mt-1 inline-flex items-center rounded-lg border border-border">
-                  <button
-                    type="button"
-                    onClick={() => onQuantityChange(Math.max(1, qty - 1))}
-                    className="rounded-l-lg p-2 hover:bg-accent"
-                  >
-                    <Minus className="h-4 w-4" />
-                  </button>
-                <input
-                  type="number"
-                  min={1}
-                  onChange={(e) => onQuantityChange(Math.max(1, Math.floor(parseFloat(e.target.value) || 0)))}
-                />
-                  <button
-                    type="button"
-                    onClick={() => onQuantityChange(qty + 1)}
-                    className="rounded-r-lg p-2 hover:bg-accent"
-                  >
-                    <Plus className="h-4 w-4" />
-                  </button>
-                </div>
-              </div>
-              <div>
-                <span className="text-xs text-muted-foreground">Unit cost</span>
-                <input
-                  type="number"
-                  min={0}
-                  step={0.01}
-                  value={unitCostSafe}
-                  onChange={(e) => onUnitCostChange(parseFloat(e.target.value) || 0)}
-                  onBlur={() => onSkuPricesCommit(line.productId, unitCostSafe, retailSafe)}
-                  className="input input-text mt-1 w-full rounded-lg px-2 py-1.5 tabular-nums"
-                />
-              </div>
-              <div>
-                <span className="text-xs text-muted-foreground">Retail price</span>
-                <input
-                  type="number"
-                  min={0}
-                  step={0.01}
-                  value={retailSafe}
-                  onChange={(e) => onRetailPriceChange(parseFloat(e.target.value) || 0)}
-                  onBlur={() => onSkuPricesCommit(line.productId, unitCostSafe, retailSafe)}
-                  aria-label="Retail price"
-                  className="input input-text mt-1 w-full rounded-lg px-2 py-1.5 tabular-nums"
-                />
-              </div>
-              <div>
-                <span className="text-xs text-muted-foreground">Profit margin</span>
-                <p
-                  className="mt-1 rounded-lg border border-transparent bg-muted/40 px-2 py-1.5 text-right text-sm font-medium tabular-nums text-foreground"
-                  title="Gross margin on retail: (retail price − unit cost) ÷ retail price"
-                >
-                  {formatLineProfitMarginPct(unitCostSafe, retailSafe)}
-                </p>
-              </div>
-              <div className="col-span-2">
-                <span className="text-xs text-muted-foreground">Expiry date *</span>
-                <input
-                  type="date"
-                  value={(line.expiryDate || '').slice(0, 10)}
-                  onChange={(e) => onExpiryChange(e.target.value)}
-                  className={`input input-text mt-1 w-full rounded-lg px-2 py-1.5 ${
-                    line.expiryHighlight ? 'text-destructive font-semibold' : ''
-                  }`}
-                  required
-                />
-              </div>
-              <div className="col-span-2">
-                <span className="text-xs text-muted-foreground">Batch (optional)</span>
-                <input
-                  type="text"
-                  value={line.batchNo ?? ''}
-                  onChange={(e) => onBatchNoChange(e.target.value)}
-                  placeholder="Auto if empty"
-                  className="input input-text mt-1 w-full rounded-lg px-2 py-1.5"
-                />
-              </div>
+              <label className="text-caption text-fg-muted">Qty<div className="mt-1"><Qty qty={qty} onChange={onQuantityChange} /></div></label>
+              <label className="text-caption text-fg-muted">Margin<div className="mt-1 font-mono text-sm text-fg">{formatLineProfitMarginPct(unitCostSafe, retailSafe)}</div></label>
+              <label className="text-caption text-fg-muted">Unit cost
+                <input type="number" min={0} step={0.01} value={unitCostSafe} onChange={(e) => onUnitCostChange(parseFloat(e.target.value) || 0)} onBlur={commit} className={`${cell} mt-1 w-full`} />
+              </label>
+              <label className="text-caption text-fg-muted">Sell price
+                <input type="number" min={0} step={0.01} value={retailSafe} onChange={(e) => onRetailPriceChange(parseFloat(e.target.value) || 0)} onBlur={commit} className={`${cell} mt-1 w-full`} />
+              </label>
+              <label className="text-caption text-fg-muted">Expiry *
+                <input type="date" value={(line.expiryDate || '').slice(0, 10)} onChange={(e) => onExpiryChange(e.target.value)} className={`input mt-1 h-9 w-full ${line.expiryHighlight ? 'font-semibold text-danger' : ''}`} required />
+              </label>
+              <label className="text-caption text-fg-muted">Batch
+                <input type="text" value={line.batchNo ?? ''} onChange={(e) => onBatchNoChange(e.target.value)} placeholder="auto" className="input mt-1 h-9 w-full" />
+              </label>
             </div>
-            <p className="numeric-data mt-3 text-right text-sm font-bold">
-              Subtotal {currencyLabel} {line.subtotal.toLocaleString()}
-            </p>
+            <p className="mt-3 text-right font-mono text-sm font-semibold">Total {currencyLabel} {line.subtotal.toLocaleString()}</p>
           </div>
         </td>
       </tr>

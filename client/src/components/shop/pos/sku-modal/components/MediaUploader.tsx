@@ -8,14 +8,23 @@ interface Props {
 }
 
 export function MediaUploader({ imagePreview, onImageSelect }: Props) {
+    const [error, setError] = React.useState('');
+    const select = (files: FileList | null) => {
+        if (!files?.length) return;
+        if (files.length !== 1 || !files[0].type.startsWith('image/')) {
+            setError('Choose one image. Video and PDF attachments are unavailable.');
+            return;
+        }
+        setError('');
+        onImageSelect(files[0]);
+    };
     return (
-        <SkuCard id="section-media" title="Media" subtitle="Product gallery and attachments">
+        <SkuCard id="section-media" title="Media" subtitle="One primary product image">
             <div
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={(e) => {
                     e.preventDefault();
-                    const file = e.dataTransfer.files?.[0];
-                    if (file?.type.startsWith('image/')) onImageSelect(file);
+                    select(e.dataTransfer.files);
                 }}
                 className="rounded-2xl border-2 border-dashed border-slate-200 bg-slate-50/50 p-8 text-center transition-colors hover:border-violet-300"
             >
@@ -28,20 +37,20 @@ export function MediaUploader({ imagePreview, onImageSelect }: Props) {
                 ) : (
                     <div className="text-slate-400">
                         {React.cloneElement(ICONS.image as React.ReactElement, { size: 40 })}
-                        <p className="mt-2 text-sm font-medium">Drag images here</p>
+                        <p className="mt-2 text-sm font-medium">Drag one image here</p>
                     </div>
                 )}
                 <input
                     type="file"
                     accept="image/*"
-                    multiple
                     className="hidden"
                     id="sku-media-gallery"
                     onChange={(e) => {
-                        const f = e.target.files?.[0];
-                        if (f) onImageSelect(f);
+                        select(e.target.files);
+                        e.target.value = '';
                     }}
                 />
+                {error && <p role="alert">{error}</p>}
                 <label
                     htmlFor="sku-media-gallery"
                     className="mt-4 inline-flex cursor-pointer items-center gap-2 rounded-xl bg-violet-600 px-4 py-2 text-sm font-medium text-white hover:bg-violet-700"
@@ -50,7 +59,7 @@ export function MediaUploader({ imagePreview, onImageSelect }: Props) {
                     Add media
                 </label>
                 <p className="mt-3 text-xs text-slate-400">
-                    Video and PDF attachments — coming soon. Primary image syncs to catalog.
+                    Video and PDF attachments are unavailable. Primary image syncs to catalog.
                 </p>
             </div>
         </SkuCard>

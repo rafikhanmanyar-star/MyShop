@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { difference } from '../services/budgetDifference'
+import { useEffect, useState, useRef } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import { customerApi } from '../api';
 import { useApp } from '../context/AppContext';
@@ -13,8 +14,8 @@ export default function BudgetDashboard() {
     const [budgets, setBudgets] = useState<any[]>([]);
     const [alerts, setAlerts] = useState<any[]>([]);
     const [loading, setLoading] = useState(true);
-    const [selectedMonth, setSelectedMonth] = useState(new Date().getMonth() + 1);
-    const [selectedYear, setSelectedYear] = useState(new Date().getFullYear());
+    const [selectedMonth, setSelectedMonth] = useState(Number(new URLSearchParams(location.search).get("month")) || new Date().getMonth()+1);
+    const [selectedYear, setSelectedYear] = useState(Number(new URLSearchParams(location.search).get("year")) || new Date().getFullYear());
     const [showMonthPicker, setShowMonthPicker] = useState(false);
     const [hasSuggestions, setHasSuggestions] = useState(false);
 
@@ -23,10 +24,16 @@ export default function BudgetDashboard() {
             navigate(`/${shopSlug}/login`);
             return;
         }
+        const next = '?month='+selectedMonth+'&year='+selectedYear
+        if(location.search!==next) navigate(next,{replace:true})
         loadData();
     }, [state.isLoggedIn, shopSlug, selectedMonth, selectedYear]);
 
+    const generation=useRef(0)
     const loadData = async () => {
+        const current=++generation.current
+        setSummary(null);setBudgets([]);setAlerts([]);setHasSuggestions(false);
+        setLoading(true);
         setLoading(true);
         try {
             const [summaryData, listData, alertsData, suggestionsData] = await Promise.all([
@@ -35,18 +42,20 @@ export default function BudgetDashboard() {
                 customerApi.getBudgetAlerts().catch(() => ({ alerts: [] })),
                 customerApi.getBudgetSuggestions(selectedMonth, selectedYear).catch(() => ({ hasData: false })),
             ]);
+            if(current!==generation.current)return;
             setSummary(summaryData?.budgetId ? summaryData : null);
             setBudgets(listData);
-            setAlerts(alertsData.alerts || []);
+            setAlerts(alertsData.month===selectedMonth && alertsData.year===selectedYear ? alertsData.alerts || [] : []);
             setHasSuggestions(suggestionsData.hasData || false);
         } catch (err) {
+            if(current!==generation.current)return;
             console.error(err);
         } finally {
-            setLoading(false);
+            if(current===generation.current)setLoading(false);
         }
     };
 
-    const formatPrice = (n: number) => `Rs. ${Math.round(n).toLocaleString()}`;
+    const formatPrice = (n: number) => `Rs. ${Number(n).toLocaleString('en-US',{maximumFractionDigits:2})}`;
 
     const navigateMonth = (dir: number) => {
         let m = selectedMonth + dir;
@@ -176,7 +185,7 @@ export default function BudgetDashboard() {
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 20 }}>
                         <div>
                             <div style={{ fontSize: 12, fontWeight: 600, opacity: 0.8, textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: 4 }}>
-                                Total Budget
+                                Monthly target
                             </div>
                             <div style={{ fontSize: 30, fontWeight: 800 }}>{formatPrice(summary.totalBudget)}</div>
                         </div>
@@ -184,15 +193,15 @@ export default function BudgetDashboard() {
                             background: 'rgba(255,255,255,0.2)', backdropFilter: 'blur(10px)',
                             padding: '6px 14px', borderRadius: 'var(--radius-full)', fontSize: 12, fontWeight: 700,
                         }}>
-                            {summary.totalOverspent > 0 ? `Over: ${formatPrice(summary.totalOverspent)}` : `Saved: ${formatPrice(summary.totalSaved)}`}
+                            Plan PKR {summary.totalPlanned} · {difference(summary.totalPlanned,summary.totalBudget)}
                         </div>
                     </div>
 
                     {/* Progress Bar */}
                     <div style={{ marginBottom: 20 }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, marginBottom: 8, opacity: 0.9 }}>
-                            <span>Spent: {formatPrice(summary.totalActual)}</span>
-                            <span style={{ fontWeight: 700 }}>{Math.round(summary.progress)}%</span>
+                            <span>Actual {difference(summary.actualAvailable ? summary.totalActual : null,summary.totalBudget)}</span>
+                            <span style={{ fontWeight: 700 }}>{summary.actualAvailable && summary.totalBudget>0 ? Math.round(summary.progress)+'%' : ''}</span>
                         </div>
                         <div style={{ height: 8, background: 'rgba(255,255,255,0.2)', borderRadius: 4, overflow: 'hidden' }}>
                             <div style={{
@@ -203,11 +212,12 @@ export default function BudgetDashboard() {
                         </div>
                     </div>
 
+                    {summary.partialActual!=null && <p>Posted online invoices only · {formatPrice(summary.partialActual)} · Excludes local purchases and unsynced returns</p>}
                     {/* Stats Row */}
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
                         <div style={{ background: 'rgba(255,255,255,0.15)', padding: '10px 8px', borderRadius: 'var(--radius-lg)', textAlign: 'center' }}>
-                            <div style={{ fontSize: 10, opacity: 0.8, marginBottom: 2 }}>Remaining</div>
-                            <div style={{ fontSize: 14, fontWeight: 800 }}>{formatPrice(Math.max(0, summary.remainingBudget))}</div>
+                            <div style={{ fontSize: 10, opacity: 0.8, marginBottom: 2 }}>Actual spend</div>
+                            <div style={{ fontSize: 14, fontWeight: 800 }}>{summary.actualAvailable ? formatPrice(summary.totalActual) : 'Unavailable'}</div>
                         </div>
                         <div style={{ background: 'rgba(255,255,255,0.15)', padding: '10px 8px', borderRadius: 'var(--radius-lg)', textAlign: 'center' }}>
                             <div style={{ fontSize: 10, opacity: 0.8, marginBottom: 2 }}>Items</div>

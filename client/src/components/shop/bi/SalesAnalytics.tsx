@@ -134,7 +134,7 @@ const SalesAnalytics: React.FC = () => {
     }, []);
 
     const posRevenue = salesBySource?.pos?.netRevenue ?? salesBySource?.pos?.totalRevenue ?? 0;
-    const mobileRevenue = salesBySource?.mobile?.totalRevenue || 0;
+    const mobileRevenue = salesBySource?.mobile?.netRevenue ?? salesBySource?.mobile?.totalRevenue ?? 0;
     const posOrders = salesBySource?.pos?.totalOrders || 0;
     const mobileOrders = salesBySource?.mobile?.totalOrders || 0;
     const totalOrders = posOrders + mobileOrders;

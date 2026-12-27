@@ -1,0 +1,11 @@
+{
+  "version": "1.2.16",
+  "note": "Applied once to a sealed 1.2.15 Cloud database by migrate.cjs, with a preview and an approval digest. Keep identical to the files.",
+  "steps": {
+    "../migrations/114-posting-safeguards.sql": "247ea93abdc6e692c7eeeb88a1ccc63bbcba41728afdc504268d6e0a9256b5df",
+    "../migrations/116-request-demand.sql": "e332a2e0a683c51b2ad49c545a1dd1a9a12fc4d924e30b675d340f8b511684fe",
+    "../migrations/117-standard-posting-defaults.sql": "fdd5d5a88b95692a817b1cc290629bc3419d50102bc6be2cc89a06d42ab64433",
+    "../migrations/118-delivery-code-invoice.sql": "4137b2cdc69699bc0fa7ac30b14815e38b8a5f4acf47032a01a3cba4c7d226b9",
+    "121-uat25-cloud.sql": "8e65e4027e2e17840d0c72a867d72889881bd89188a13112f2e23fe8764b6b73"
+  }
+}

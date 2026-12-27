@@ -6,6 +6,7 @@ import { POSProduct, POSProductVariant } from '../../../types/pos';
 import { InventoryItem } from '../../../types/inventory';
 import { shopApi, ShopProductCategory } from '../../../services/shopApi';
 import { getShopCategoriesOfflineFirst } from '../../../services/categoriesOfflineCache';
+import { visibleOnPos } from '../../categories/categoryTree';
 import { getFullImageUrl } from '../../../config/apiUrl';
 import { FixedSizeList } from 'react-window';
 import Fuse from 'fuse.js';
@@ -427,7 +428,8 @@ const ProductSearch: React.FC = () => {
     const loadShopCategories = useCallback(async () => {
         try {
             const list = await getShopCategoriesOfflineFirst();
-            setShopCategories(Array.isArray(list) ? list : []);
+            // WP-20: "Show on · POS tiles" off hides a category (and its subs) here; its items still scan and search.
+            setShopCategories(Array.isArray(list) ? visibleOnPos(list) : []);
         } catch {
             setShopCategories([]);
         }

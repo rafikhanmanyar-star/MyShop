@@ -41,6 +41,23 @@ export async function getSellableBatchSum(
 }
 
 /**
+ * The branch's own stock location: the warehouse with the branch's id (Simple, Network), else the warehouse with the
+ * branch's code (a Cloud company's first branch and its "Main warehouse" share the code MAIN but not the id). Review G-8.
+ */
+export async function branchWarehouseId(client: any, tenantId: string, branchId: string): Promise<string | null> {
+  const r = await client.query(
+    `SELECT w.id FROM shop_warehouses w
+     WHERE w.tenant_id = $1
+       AND (w.id = $2 OR (w.code = (SELECT b.code FROM shop_branches b WHERE b.tenant_id = $1 AND b.id = $2)
+         AND NOT EXISTS (SELECT 1 FROM shop_branches ob WHERE ob.tenant_id = $1 AND ob.id = w.id AND ob.id <> $2))) -- review H-4
+     ORDER BY (w.id = $2) DESC
+     LIMIT 1`,
+    [tenantId, branchId]
+  );
+  return r.length > 0 ? String(r[0].id) : null;
+}
+
+/**
  * Sellable units for reservation / POS: batch-based when batches exist, else legacy shop_inventory.
  */
 /**
@@ -65,16 +82,14 @@ export async function resolveWarehouseForSaleDeduction(
     return sellable >= quantity ? whId : null;
   };
 
-  if (branchId) {
-    const preferred = warehouses.find((w: { id: string }) => w.id === branchId);
-    if (preferred) {
-      const hit = await tryId(branchId);
-      if (hit) return hit;
-    }
+  const preferred = branchId ? await branchWarehouseId(client, tenantId, branchId) : null;
+  if (preferred) {
+    const hit = await tryId(preferred);
+    if (hit) return hit;
   }
 
   for (const w of warehouses as { id: string }[]) {
-    if (branchId && w.id === branchId) continue;
+    if (preferred && w.id === preferred) continue;
     const hit = await tryId(w.id);
     if (hit) return hit;
   }
@@ -292,7 +307,12 @@ export async function reverseBatchesForPurchaseBill(
   ]);
 }
 
-/** Restock from sales return: batch row only (caller updates shop_inventory). */
+/**
+ * Restock from sales return: batch row only (caller updates shop_inventory). Only for stock kept in batches: an item
+ * whose stock here has no batch rows (stocked by adjustment or opening stock) stays on the on-hand count alone —
+ * a first batch of just the returned units would make every other unit on hand unsellable (sellable = batches once
+ * any exist). Same rule as a correction's restock (corrections/saleLines.ts).
+ */
 export async function insertReturnRestockBatch(
   client: any,
   tenantId: string,
@@ -302,6 +322,7 @@ export async function insertReturnRestockBatch(
   unitCost: number | null,
   returnId: string
 ): Promise<void> {
+  if (!(await hasBatchRows(client, tenantId, productId, warehouseId))) return;
   const batchNo = `RET-${returnId.slice(0, 8)}`;
   const cost = unitCost != null && unitCost > 0 ? unitCost : 0;
   await client.query(

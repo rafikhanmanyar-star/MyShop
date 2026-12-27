@@ -13,7 +13,7 @@ export function RiderTopBar() {
       <span className="rider-top__brand">MyShop Rider</span>
       <div className="rider-top__online">
         <span className={`r-online-dot ${online ? 'is-on' : ''}`} aria-hidden />
-        {online ? (profile?.status === 'BUSY' ? 'On delivery' : 'Online') : 'Offline'}
+        {!profile ? 'Availability unknown' : online ? (profile?.status === 'BUSY' ? 'On delivery' : 'Online') : 'Offline'}
       </div>
     </header>
   );

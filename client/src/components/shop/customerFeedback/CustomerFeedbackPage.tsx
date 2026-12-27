@@ -204,15 +204,15 @@ export default function CustomerFeedbackPage() {
                         ) : (
                             <ul className="space-y-2 text-sm">
                                 {(analytics?.topProducts || []).map((p: any) => (
-                                    <li key={p.normalized_key} className="flex justify-between gap-2 border-b pb-2">
+                                    <li key={JSON.stringify([p.normalized_key,p.product_name,p.brand,p.barcode,p.unit,p.pack])} className="flex justify-between gap-2 border-b pb-2">
                                         <span>
-                                            {p.product_name}
+                                            {p.product_name} {p.pack} {p.barcode}
                                             {p.brand ? ` · ${p.brand}` : ''}
                                             {p.high_demand && (
                                                 <span className="ml-2 text-xs font-bold text-orange-700">High demand</span>
                                             )}
                                         </span>
-                                        <span className="text-muted-foreground whitespace-nowrap">{p.request_count} req · {p.customer_count} customers</span>
+                                        <span className="text-muted-foreground whitespace-nowrap">{p.request_count} req · {p.customer_count} customers<br />{p.quantity==null?'Quantity unspecified':p.quantity+' '+p.unit}</span>
                                     </li>
                                 ))}
                             </ul>
@@ -312,7 +312,8 @@ export default function CustomerFeedbackPage() {
                                 {detail.product_request?.product_name && (
                                     <div className="rounded-lg bg-muted/40 p-3 text-sm">
                                         <p className="font-semibold">Product request</p>
-                                        <p>{detail.product_request.product_name}</p>
+                                        <p>{detail.product_request.product_name} {detail.product_request.pack}</p>
+                                        <p>{detail.product_request.quantity==null?'Quantity unspecified':Number(detail.product_request.quantity)+' '+detail.product_request.unit}</p>
                                         {detail.product_request.brand && <p>Brand: {detail.product_request.brand}</p>}
                                         {detail.product_request.category && <p>Category: {detail.product_request.category}</p>}
                                         {(detail.demand_count || 0) >= 3 && (

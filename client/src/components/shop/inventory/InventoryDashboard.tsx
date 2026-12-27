@@ -11,6 +11,8 @@ import type { InventoryItem } from '../../../types/inventory';
 import WarehouseHeatmapModal from './WarehouseHeatmapModal';
 import { showAppToast } from '../../../utils/appToast';
 import { userMessageForApiError } from '../../../utils/apiConnectivity';
+import CategoryPicker from '../../categories/CategoryPicker';
+import { matchesCategory } from '../../categories/categoryTree';
 
 /** Warehouse utilization bar: primary blue palette + red when share is dominant (reference UI). */
 function utilizationBarStyle(pct: number, index: number): { bar: string; sub?: string } {
@@ -319,11 +321,8 @@ const InventoryDashboard: React.FC = () => {
 
     const filteredLowStockItems = useMemo(() => {
         if (!selectedCategoryId) return tableSourceItems;
-        const selectedCat = categories.find((c) => c.id === selectedCategoryId);
-        return tableSourceItems.filter(
-            (item) => item.category === selectedCategoryId || (selectedCat && selectedCat.name === item.category)
-        );
-    }, [tableSourceItems, selectedCategoryId, categories]);
+        return tableSourceItems.filter((item) => matchesCategory(item, selectedCategoryId));
+    }, [tableSourceItems, selectedCategoryId]);
 
     const getCategoryDisplayName = useCallback((itemCategory: string | undefined) => {
         if (!itemCategory) return 'General';
@@ -926,20 +925,13 @@ const InventoryDashboard: React.FC = () => {
                                     Category
                                 </label>
                                 <span className="hidden text-xs text-gray-500 sm:inline dark:text-gray-400">Category:</span>
-                                <select
+                                <CategoryPicker
                                     id="stock-alerts-cat"
+                                    mode="filter"
+                                    className="max-w-[12rem]"
                                     value={selectedCategoryId}
-                                    onChange={(e) => setSelectedCategoryId(e.target.value)}
-                                    className="max-w-[10rem] rounded-lg border border-[#E5E7EB] bg-white py-1.5 pl-2 pr-7 text-xs font-semibold text-gray-900 shadow-sm focus:border-[#0047AB] focus:ring-2 focus:ring-[#0047AB]/30 dark:border-slate-600 dark:bg-slate-900 dark:text-gray-100"
-                                >
-                                    <option value="">All</option>
-                                    <option value="General">General</option>
-                                    {categories.map((c) => (
-                                        <option key={c.id} value={c.id}>
-                                            {c.name}
-                                        </option>
-                                    ))}
-                                </select>
+                                    onChange={(v) => setSelectedCategoryId(v)}
+                                />
                             </div>
                         </div>
                         <div className="custom-scrollbar flex-1 space-y-3 overflow-y-auto px-4 py-3">

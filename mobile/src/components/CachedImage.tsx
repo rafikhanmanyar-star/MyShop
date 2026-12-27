@@ -70,7 +70,7 @@ export default function CachedImage({
     }
 
     if (showIconFallback) {
-        return <PlaceholderIcon />;
+        return <span role="img" aria-label={alt ? 'No photo for ' + alt : 'No photo'} style={{display:'grid',placeItems:'center',width:'100%',height:'100%',color:'var(--text-muted)'}}><PlaceholderIcon /></span>;
     }
 
     if (!path || !src) {

@@ -1,4 +1,5 @@
 import { haversineDistanceKm } from '../utils/haversine.js';
+import { newDeliveryCode } from './deliveryCode.js';
 
 export type DeliveryOrderStatus = 'ASSIGNED' | 'PICKED' | 'ON_THE_WAY' | 'DELIVERED';
 
@@ -89,9 +90,9 @@ export async function tryAutoAssignRiderForMobileOrder(
         await client.query(
             `INSERT INTO delivery_orders (
           id, tenant_id, order_id, rider_id, status,
-          assigned_at, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, 'ASSIGNED', NOW(), NOW(), NOW())`,
-            [deliveryOrderId, tenantId, mobileOrderId, candidate.id]
+          assigned_at, created_at, updated_at, delivery_code
+        ) VALUES ($1, $2, $3, $4, 'ASSIGNED', NOW(), NOW(), NOW(), $5)`,
+            [deliveryOrderId, tenantId, mobileOrderId, candidate.id, newDeliveryCode()]
         );
 
         return {
@@ -185,9 +186,9 @@ export async function manuallyAssignRiderForMobileOrder(
     await client.query(
         `INSERT INTO delivery_orders (
           id, tenant_id, order_id, rider_id, status,
-          assigned_at, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, 'ASSIGNED', NOW(), NOW(), NOW())`,
-        [deliveryOrderId, tenantId, mobileOrderId, riderId]
+          assigned_at, created_at, updated_at, delivery_code
+        ) VALUES ($1, $2, $3, $4, 'ASSIGNED', NOW(), NOW(), NOW(), $5)`,
+        [deliveryOrderId, tenantId, mobileOrderId, riderId, newDeliveryCode()]
     );
 
     return {

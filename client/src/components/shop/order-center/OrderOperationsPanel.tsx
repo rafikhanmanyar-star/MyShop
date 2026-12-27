@@ -1,3 +1,4 @@
+import {documentReference} from '../../../../../server/shared/documentReference';
 import React, { useEffect, useState } from 'react';
 import { Receipt, History, Clock, StickyNote } from 'lucide-react';
 import { orderCenterApi, type OrderCenterDetail } from '../../../services/orderCenterApi';
@@ -6,13 +7,17 @@ import type { VoiceOrder } from '../../../services/voiceOrdersApi';
 import { useShopTimezone } from '../../../context/ShopTimezoneContext';
 import { formatOrderTime } from '../../../utils/orderTimeFormat';
 
+import {cash,reference,stage,orderTimeline,type Ticket} from '../../../services/hybridOrderCenter';
+import {useOrderCenter} from '../../../context/OrderCenterContext';
+
 type Tab = 'bill' | 'history' | 'timeline' | 'notes';
 
 interface Props {
+    localOrder?:Ticket;
     detail: OrderCenterDetail | null;
 }
 
-export function OrderOperationsPanel({ detail }: Props) {
+export function OrderOperationsPanel({ localOrder,detail }: Props) {
     const [tab, setTab] = useState<Tab>('bill');
     const [history, setHistory] = useState<{
         previous_orders: { order_number: string; status: string; grand_total: number; created_at: string; kind: string }[];
@@ -63,7 +68,8 @@ export function OrderOperationsPanel({ detail }: Props) {
                 ))}
             </div>
             <div className="flex-1 overflow-y-auto p-4 text-sm">
-                {!detail && <p className="text-muted-foreground text-center py-8">Select an order</p>}
+                {localOrder&&<LocalOrderTab tab={tab} order={localOrder}/>}
+                {!localOrder&&!detail && <p className="text-muted-foreground text-center py-8">Select an order</p>}
                 {detail && tab === 'bill' && <BillTab detail={detail} />}
                 {detail && tab === 'history' && <HistoryTab history={history} />}
                 {detail && tab === 'timeline' && <TimelineTab detail={detail} />}
@@ -221,4 +227,38 @@ function Stat({ label, value }: { label: string; value: string }) {
             <p className="font-bold text-sm">{value}</p>
         </div>
     );
+}
+
+function LocalOrderTab({tab,order:o}:{tab:Tab;order:Ticket}){
+  const {snapshot}=useOrderCenter();
+  const {timezone:zone}=useShopTimezone();
+  const t=o.dispatch?.ticket;
+  if(tab==='history'){
+    const others=snapshot?.orders.filter(x=>x.id!==o.id&&o.buyer!=null&&x.buyer===o.buyer)??[];
+    return <div className="space-y-3">{!others.length&&<p>No other orders</p>}
+      {others.map(x=><p key={x.id}>{reference(x)} · {stage(x)} · {cash(x.subtotal)}<br/>{formatOrderTime(x.created,zone)}</p>)}
+    </div>;
+  }
+  if(tab==='notes')return <div className="space-y-3"><p>{o.destination||'—'}</p><p>{o.reason}</p><p>{o.dispatch?.proof?.reason}</p></div>;
+  if(tab==='timeline'){
+    const d=o.dispatch;
+    const clock=new Intl.DateTimeFormat('en-GB',{timeZone:zone,day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'});
+    return <div className="space-y-3">
+      {orderTimeline(o).map(({label,at},i)=><p key={i}>{label} · {clock.format(at)}</p>)}
+      {d&&<div className="text-sm text-fg-muted">Without recorded times
+        <p>Assigned · {o.contact?.riders.find(r=>r.id===d.rider)?.name||'Rider'}</p>
+        {d.stage!=='assigned' && <p>Accepted by rider</p>}
+        {d.stage==='inspected' && <p>Inspection complete</p>}
+      </div>}
+      <p>{stage(o)}</p></div>;
+  }
+  return <div className="space-y-2">
+    {o.items.map((line,i)=><div key={i} className="flex justify-between gap-2 border-b py-1">
+      <span>{line.name} × {line.qty}</span><span>{cash(line.amount)}</span></div>)}
+    <p>Tax · {cash(o.items.reduce((n,l)=>n+(l.tax??0),0))}</p>
+    <p className="font-bold">Order value · {cash(o.subtotal)}</p>
+    {o.dispatch?.proof && <p>Collected · {cash(o.dispatch.proof.collected)}</p>}
+    {t?.challan&&<p className="break-all">Challan <span tabIndex={0} title={t.challan} aria-label={t.challan}>{documentReference(t.challan)}</span></p>}
+    {t?.invoice&&<p className="break-all">Invoice <span tabIndex={0} title={t.invoice} aria-label={t.invoice}>{documentReference(t.invoice)}</span></p>}
+  </div>;
 }

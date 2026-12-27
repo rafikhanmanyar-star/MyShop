@@ -1,3 +1,5 @@
+import {hybrid} from '../services/channel'
+import {reference} from '../services/bridge'
 import { useEffect } from 'react';
 import { useParams, Link, useSearchParams } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
@@ -29,10 +31,10 @@ export default function OrderConfirm() {
             </div>
 
             <h1 style={{ fontSize: 26, fontWeight: 800, marginBottom: 8, color: '#065F46' }}>
-                Order Placed!
+                {hybrid()?'Order submitted':'Order Placed!'}
             </h1>
             <p style={{ fontSize: 15, color: 'var(--text-secondary)', marginBottom: 24 }}>
-                {isPickup
+                {hybrid()?'Waiting for the shop to confirm your order. Check My Orders for updates.':isPickup
                     ? 'We will prepare your items. Visit the branch to pay and collect when ready.'
                     : isOnlinePayment
                       ? 'Your order is received. The shop will share Easypaisa, Jazzcash, or online payment details — pay to confirm, then we deliver to your address.'
@@ -46,13 +48,13 @@ export default function OrderConfirm() {
             }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 12 }}>
                     <span style={{ fontSize: 13, color: 'var(--text-muted)' }}>Order ID</span>
-                    <span style={{ fontSize: 14, fontWeight: 700 }}>{orderId}</span>
+                    <span style={{ fontSize: 14, fontWeight: 700 }}>{orderId&&hybrid()?reference(orderId):orderId}</span>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 12 }}>
                     <span style={{ fontSize: 13, color: 'var(--text-muted)' }}>Status</span>
                     <span className="status-badge status-Pending">Pending</span>
                 </div>
-                {!isPickup && state.settings?.estimated_delivery_minutes && (
+                {!isPickup && !!state.settings?.estimated_delivery_minutes && (
                     <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                         <span style={{ fontSize: 13, color: 'var(--text-muted)' }}>Estimated Delivery</span>
                         <span style={{ fontSize: 14, fontWeight: 600 }}>

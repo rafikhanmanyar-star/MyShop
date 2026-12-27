@@ -78,7 +78,7 @@ export function stockLabel(
     if (p.is_pre_order && stock <= 0) return 'Pre-order';
     if (stock <= 0) return 'Out of stock';
     if (p.is_low_stock === true || (stock > 0 && stock <= 5)) {
-        return `Only ${Math.floor(stock)} left`;
+        return `Only ${p.hybridQuote?stock:Math.floor(stock)} left`;
     }
     return 'In Stock';
 }

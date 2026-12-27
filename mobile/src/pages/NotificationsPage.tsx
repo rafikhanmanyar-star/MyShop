@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
+import { workOwner } from '../services/mobileSession';
 import { useApp } from '../context/AppContext';
 import { customerApi } from '../api';
 import {
     getNotifications,
     mergeBudgetAlerts,
-    markAllRead,
+    removeNotification,
     markRead,
     clearAll,
     subscribeCustomerNotifications,
@@ -17,6 +18,7 @@ export default function NotificationsPage() {
     const navigate = useNavigate();
     const { state } = useApp();
     const slug = shopSlug || state.shopSlug || '';
+    const owner = workOwner(slug);
     const [listVersion, setListVersion] = useState(0);
     const [budgetLoading, setBudgetLoading] = useState(false);
 
@@ -33,17 +35,24 @@ export default function NotificationsPage() {
                 const alerts = data.alerts || [];
                 const month = data.month ?? new Date().getMonth() + 1;
                 const year = data.year ?? new Date().getFullYear();
+                if (!owner || owner !== workOwner(slug)) return
                 mergeBudgetAlerts(slug, alerts, month, year);
-                markAllRead(slug);
+
                 setListVersion((n) => n + 1);
             })
             .catch(() => {
                 setListVersion((n) => n + 1);
             })
             .finally(() => setBudgetLoading(false));
-    }, [state.isLoggedIn, slug]);
+    }, [state.isLoggedIn, slug, owner]);
 
-    const items = useMemo(() => (slug ? getNotifications(slug) : []), [slug, listVersion]);
+    const items = useMemo(() => (slug ? getNotifications(slug) : []), [slug, listVersion, owner]);
+    const groups = new Map<string,CustomerNotificationItem[]>()
+    for (const item of items) {
+        const key = item.orderId ? 'order:'+item.orderId : 'event:'+item.id
+        if (!groups.has(key)) groups.set(key,[])
+        groups.get(key)!.push(item)
+    }
 
     useEffect(() => {
         if (!state.isLoggedIn) {
@@ -82,7 +91,7 @@ export default function NotificationsPage() {
                 </Link>
                 <h1 className="notifications-title">Notifications</h1>
                 {items.length > 0 && (
-                    <button type="button" className="notifications-clear" onClick={() => { clearAll(slug); setListVersion((x) => x + 1); }}>
+                    <button type="button" className="notifications-clear" onClick={() => { if(!window.confirm('Clear notifications on this device? Your orders and invoices will stay available.'))return;clearAll(slug); setListVersion((x) => x + 1); }}>
                         Clear all
                     </button>
                 )}
@@ -103,58 +112,22 @@ export default function NotificationsPage() {
                 </div>
             ) : (
                 <ul className="notifications-list">
-                    {items.map((n) => (
-                        <li key={n.id}>
-                            {n.kind === 'order' && n.orderId ? (
-                                <button type="button" className="notifications-item notifications-item--order" onClick={() => onItemClick(n)}>
-                                    <span className={`notifications-dot ${!n.read ? 'notifications-dot--unread' : ''}`} aria-hidden />
-                                    <div className="notifications-item-body">
-                                        <span className="notifications-item-title">{n.title}</span>
-                                        <span className="notifications-item-text">{n.body}</span>
-                                        <time className="notifications-item-time" dateTime={n.createdAt}>
-                                            {new Date(n.createdAt).toLocaleString(undefined, {
-                                                dateStyle: 'medium',
-                                                timeStyle: 'short',
-                                            })}
-                                        </time>
-                                    </div>
-                                    <span className="notifications-item-chevron" aria-hidden>
-                                        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                                            <path d="M9 18l6-6-6-6" />
-                                        </svg>
-                                    </span>
-                                </button>
-                            ) : n.kind === 'feedback' ? (
-                                <button type="button" className="notifications-item notifications-item--order" onClick={() => onItemClick(n)}>
-                                    <span className={`notifications-dot ${!n.read ? 'notifications-dot--unread' : ''}`} aria-hidden />
-                                    <div className="notifications-item-body">
-                                        <span className="notifications-item-title">{n.title}</span>
-                                        <span className="notifications-item-text">{n.body}</span>
-                                        <time className="notifications-item-time" dateTime={n.createdAt}>
-                                            {new Date(n.createdAt).toLocaleString(undefined, {
-                                                dateStyle: 'medium',
-                                                timeStyle: 'short',
-                                            })}
-                                        </time>
-                                    </div>
-                                </button>
-                            ) : (
-                                <div className="notifications-item notifications-item--static">
-                                    <span className={`notifications-dot ${!n.read ? 'notifications-dot--unread' : ''}`} aria-hidden />
-                                    <div className="notifications-item-body">
-                                        <span className="notifications-item-title">{n.title}</span>
-                                        <span className="notifications-item-text">{n.body}</span>
-                                        <time className="notifications-item-time" dateTime={n.createdAt}>
-                                            {new Date(n.createdAt).toLocaleString(undefined, {
-                                                dateStyle: 'medium',
-                                                timeStyle: 'short',
-                                            })}
-                                        </time>
-                                    </div>
-                                </div>
-                            )}
-                        </li>
-                    ))}
+                    {Array.from(groups,([key,events])=>{
+                        const rows = events.map(n=><div key={n.id} style={{display:'flex',alignItems:'center'}}>
+                            <button type="button" className="notifications-item notifications-item--order" onClick={()=>onItemClick(n)}>
+                                <span className="notifications-item-body">
+                                    <strong className="notifications-item-title">{!n.read?'Unread · ':''}{n.title}</strong>
+                                    <span className="notifications-item-text">{n.body.replace(/\b[A-Z]+(_[A-Z]+)+\b/g,s=>s.replace(/_/g,' ').toLowerCase())}</span>
+                                    <time className="notifications-item-time" dateTime={n.createdAt}>{new Date(n.createdAt).toLocaleString()}</time>
+                                </span>
+                            </button>
+                            <button type="button" aria-label={'Remove '+n.title} onClick={()=>removeNotification(slug,n.id)} style={{minWidth:40,minHeight:44,color:'inherit'}}>×</button>
+                        </div>)
+                        return <li key={key}>{events.length===1?rows:<details>
+                            <summary>Order {events[0].orderId?.slice(0,8).toUpperCase()} · {events.length} updates · {events.filter(item=>!item.read).length} unread</summary>
+                            {rows}
+                        </details>}</li>
+                    })}
                 </ul>
             )}
         </div>

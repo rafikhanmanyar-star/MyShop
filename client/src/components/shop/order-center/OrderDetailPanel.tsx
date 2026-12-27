@@ -1,5 +1,7 @@
+import {documentReference} from '../../../../../server/shared/documentReference';
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useAuth } from '../../../context/AuthContext';
+import { Link, useNavigate } from 'react-router-dom';
 import {
     User, Phone, MapPin, Package, Check, ShoppingCart, XCircle, Printer,
     ExternalLink, Mic, FileText, Banknote, Truck,
@@ -14,7 +16,9 @@ import { nextCartStatus, isRiderFulfillmentLocked, shopCanAdvanceCartStatus } fr
 import { CartCollectPaymentModal } from './CartCollectPaymentModal';
 import { useOrderCenter } from '../../../context/OrderCenterContext';
 import { useMobileOrders } from '../../../context/MobileOrdersContext';
-import { CartRiderAssign } from './CartRiderAssign';
+import {applyDecision,actions,cash,reference,stage,type Ticket,type Queue} from '../../../services/hybridOrderCenter';
+import {printHybridDocument} from '../../../services/hybridDocuments';
+import { HybridRiderAssign, CartRiderAssign } from './CartRiderAssign';
 import { OrderCenterChat } from './OrderCenterChat';
 import type { PosRidersOverview } from '../../../services/mobileOrdersApi';
 
@@ -27,6 +31,7 @@ const VOICE_STATUS: Record<string, { label: string; color: string }> = {
 };
 
 interface Props {
+    localOrder?:Ticket;
     detail: OrderCenterDetail | null;
     loading: boolean;
     onRefresh: () => void;
@@ -34,12 +39,13 @@ interface Props {
     onRidersRefresh: () => void;
 }
 
-export function OrderDetailPanel({ detail, loading, onRefresh, ridersOverview, onRidersRefresh }: Props) {
+export function OrderDetailPanel({ localOrder, detail, loading, onRefresh, ridersOverview, onRidersRefresh }: Props) {
     const navigate = useNavigate();
-    const { refreshQueue } = useOrderCenter();
+    const { refreshQueue,snapshot } = useOrderCenter();
     const [cancelOpen, setCancelOpen] = useState(false);
     const [actionLoading, setActionLoading] = useState(false);
 
+    if(localOrder&&snapshot)return <LocalCartDetail key={localOrder.id} o={localOrder} data={snapshot}/>;
     if (loading) {
         return (
             <div className="flex-1 p-6 space-y-4">
@@ -311,24 +317,7 @@ function CartDetail({
                 branch={order.assigned_branch_name || undefined}
             />
             <div className="rounded-2xl border border-slate-200 dark:border-slate-700 overflow-hidden">
-                <table className="w-full text-sm">
-                    <thead className="bg-slate-50 dark:bg-slate-800/80">
-                        <tr>
-                            <th className="text-left p-2 font-semibold">Item</th>
-                            <th className="text-right p-2 font-semibold">Qty</th>
-                            <th className="text-right p-2 font-semibold">Subtotal</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        {(order.items || []).map((line) => (
-                            <tr key={line.id} className="border-t border-slate-100 dark:border-slate-800">
-                                <td className="p-2">{line.product_name}</td>
-                                <td className="p-2 text-right tabular-nums">{line.quantity}</td>
-                                <td className="p-2 text-right tabular-nums">Rs. {Number(line.subtotal).toLocaleString()}</td>
-                            </tr>
-                        ))}
-                    </tbody>
-                </table>
+                <CartLines lines={order.items || []} />
                 <div className="p-3 border-t bg-slate-50/80 dark:bg-slate-900/50 text-sm space-y-1">
                     <div className="flex justify-between"><span>Subtotal</span><span>Rs. {Number(order.subtotal).toLocaleString()}</span></div>
                     <div className="flex justify-between"><span>Tax</span><span>Rs. {Number(order.tax_total).toLocaleString()}</span></div>
@@ -431,4 +420,107 @@ function CustomerBlock({
             {address && <span className="w-full text-foreground/80">{address}</span>}
         </div>
     );
+}
+
+function CartLines({lines}:{lines:ReadonlyArray<{id:string|number;product_name:string;quantity:number|string;subtotal:number|string}>}){
+  return (                <table className="w-full text-sm">
+                    <thead className="bg-slate-50 dark:bg-slate-800/80">
+                        <tr>
+                            <th className="text-left p-2 font-semibold">Item</th>
+                            <th className="text-right p-2 font-semibold">Qty</th>
+                            <th className="text-right p-2 font-semibold">Subtotal</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {lines.map((line) => (
+                            <tr key={line.id} className="border-t border-slate-100 dark:border-slate-800">
+                                <td className="p-2">{line.product_name}</td>
+                                <td className="p-2 text-right tabular-nums">{line.quantity}</td>
+                                <td className="p-2 text-right tabular-nums">Rs. {Number(line.subtotal).toLocaleString()}</td>
+                            </tr>
+                        ))}
+                    </tbody>
+                </table>);
+}
+
+function LocalCartDetail({o,data}:{o:Ticket;data:Queue}){
+  const {refreshQueue}=useOrderCenter();
+  const [error,fail]=useState('');
+  const [busy,wait]=useState(false);
+  const guard=React.useRef(false);
+  async function decide(order:Ticket,action:string,details:object={}){
+    if(guard.current)return;
+    guard.current=true;
+    wait(true);
+    fail('');
+    const printing=action==='print'||action==='invoice';
+    try{
+      if(printing)await printHybridDocument(order,action==='invoice');
+      else await applyDecision(order,action,details);
+    }catch{
+      fail(printing?'Print failed. Check the printer and retry.':'Action unconfirmed. Check the latest status and shop settings.');
+    }finally{
+      if(!printing)await refreshQueue();
+      guard.current=false;
+      wait(false);
+    }
+  }
+  const left=Math.max(0,Math.ceil((Date.parse(o.expires)-data.now)/1000));
+  const {user}=useAuth();
+  const d=o.dispatch,t=d?.ticket;
+  const outstanding=(d?.proof?.collected??0)-(t?.handed??0);
+  const riderName=o.contact?.riders.find(r=>r.id===d?.rider)?.name??d?.rider;
+  const active=o.state==='awaiting';
+  return <section data-order={o.id} className="flex-1 overflow-y-auto p-5 space-y-4">
+    <div className="flex flex-wrap items-center gap-2">
+      <h2 className="text-2xl font-bold tracking-tight">{reference(o)}</h2>
+      <span className={'text-xs px-2.5 py-1 rounded-full font-bold '+(d?.stage==='failed'||d?.stage==='inspected'?'bg-red-100 text-red-900':d?.stage==='invoiced'?'bg-emerald-100 text-emerald-800':'bg-slate-100 text-slate-800')}>{stage(o)}</span>
+      {active&&<b className="tabular-nums">{Math.floor(left/60)}:{String(left%60).padStart(2,'0')} remaining</b>}
+    </div>
+    {error&&<p role="alert">{error}</p>}
+    <CustomerBlock name={o.contact?.name} phone={o.contact?.phone} address={o.destination}/>
+    <div className="rounded-2xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+      <CartLines lines={o.items.map((item,i)=>({id:i,product_name:item.name,
+        quantity:item.qty+' '+(item.ratio>1?'pack × '+item.ratio:item.unit==='bottle'&&Number(item.qty)!==1?'bottles':item.unit),subtotal:item.amount/100}))} />
+    </div>
+    <fieldset disabled={busy} className="space-y-4 min-w-0">
+        <div className="border-t pt-3 flex gap-2 items-center flex-wrap">
+          <strong className="mr-auto">Order value · PKR {(o.subtotal/100).toFixed(2)}</strong>
+          {o.reason&&<span>{o.reason}</span>}
+          {(active?['decline','accept']:o.state==='review'?['keep','release']:[]).map((a,i)=>
+            <button key={a} className={'rounded-lg px-4 py-2 font-semibold border '+(i?'bg-primary text-primary-foreground':'')}
+              disabled={busy||active&&(!left||a==='accept'&&!!data.warning)}
+              onClick={()=>decide(o,a)}>{actions[a]}</button>)}
+        </div>
+        {data.fulfillment&&o.state==='accepted'&&<div className="space-y-2">
+
+          {!d||d.stage==='assigned'&&o.reason==='Rider declined'?<HybridRiderAssign o={o} busy={busy} decide={decide}/>:<>
+            <p>Rider {riderName} · {stage(o)}</p>
+            {['authorized','transit'].includes(d.stage)&&!d.proof&&<OrderCenterChat key={d.assignment} orderId={o.id} assignment={d.assignment} riderName={riderName}/>}
+            {d.stage==='authorized'&&<button className="rounded-lg border px-3 py-2 text-sm font-semibold" disabled={busy} onClick={()=>confirm('Physically handing over the listed goods to '+riderName+'?')&&
+              decide(o,'pickup',{assignment:d.assignment,confirmed:true})}>Hand over to rider</button>}
+            {t?.challan&&<p className="break-all">Challan <span tabIndex={0} title={t.challan} aria-label={t.challan}>{documentReference(t.challan)}</span> <button className="text-primary-600 underline" onClick={()=>decide(o,'print')}>Print challan</button></p>}
+            {d.unverified&&<strong>Unverified delivery · Reported cash {cash(d.unverified.collected)} · Pending evidence</strong>}
+            {d.proof&&d.stage==='transit'&&<strong>Delivery pending posting review</strong>}
+            {t?.invoice&&<p className="break-all">Invoice <span tabIndex={0} title={t.invoice} aria-label={t.invoice}>{documentReference(t.invoice)}</span> <button className="text-primary-600 underline" onClick={()=>decide(o,'invoice')}>Print invoice</button></p>}
+            {d.proof&&<p>Collected {cash(d.proof.collected)} · Received by shop {cash(t?.handed??0)} · With rider {cash(outstanding)}</p>}
+            {d.proof?.reason && <p>Failure reason · {d.proof.reason}</p>}
+            {!!t?.difference&&<strong>Payment difference {cash(t.difference)} · Review required {user?.role==='admin'&&<Link className="underline" to={'/approvals?difference='+encodeURIComponent(o.id)}>Review difference</Link>}</strong>}
+            {d.stage==='failed'&&<form onSubmit={e=>{
+              e.preventDefault();if(confirm('Confirm physical inspection and listed exceptions?'))
+              decide(o,'inspect',{assignment:d.assignment,lots:Object.fromEntries(new FormData(e.currentTarget)),confirmed:true});
+            }}>{d.lots?.map(l=><label key={l.lot}>{o.items.find(i=>i.id===l.product)?.name||l.product} × {Number(l.quantity)} <small>{l.product} · {l.batch}</small>
+              <select name={l.lot} required defaultValue=""><option value="">Inspect goods</option>
+              {['sellable','damaged','missing','rejected'].map(v=><option key={v}>{v}</option>)}</select></label>)}
+              <button className="rounded-lg border px-3 py-2 text-sm font-semibold" disabled={busy}>Record inspection</button></form>}
+            {d.stage==='inspected'&&d.lots?.map(l=><p key={l.lot}>{o.items.find(i=>i.id===l.product)?.name||l.product} × {Number(l.quantity)} · {l.inspection.charAt(0).toUpperCase()+l.inspection.slice(1)} <small>SKU {l.product}</small></p>)}
+            {outstanding>0&&d.stage!=='transit'&&<form onSubmit={e=>{
+              e.preventDefault();const amount=Math.round(Number(new FormData(e.currentTarget).get('amount'))*100);
+              if(confirm('Cash physically received '+cash(amount)+'?')){e.currentTarget.reset();decide(o,'cash',{assignment:d.assignment,amount,prior:t?.handed??0,receipt:crypto.randomUUID()})}
+            }}><p>Maximum {cash(outstanding)} · Only enter cash physically received. Partial handovers leave the rest with the rider.</p><input name="amount" className="w-44 mr-2 border p-2 rounded-lg" type="number" required step="0.01" min="0.01" max={outstanding/100} placeholder="Cash received"/>
+              <button className="rounded-lg border px-3 py-2 text-sm font-semibold" disabled={busy}>Confirm handover</button></form>}
+          </>}
+        </div>}
+    </fieldset>
+  </section>;
 }

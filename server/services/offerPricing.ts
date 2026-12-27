@@ -60,3 +60,22 @@ export function allocateDiscountAcrossLines(
   }
   return rounded;
 }
+
+export type OfferChannel='pos'|'online'|'both';
+// An unclassified offer does not cross into the hybrid storefront.
+export function priceChannelBundle(
+  channel:OfferChannel, audience:'online'|'pos',
+  lines:{id:string; quantity:number;unitPrice:number}[],
+  stock:ReadonlyMap<string,number>,
+  rules:[OfferType,DiscountType|null,number|null,number|null]
+){
+  if((channel!=='both'&&channel!==audience)||!lines.length)return null;
+  const need=new Map<string,number>();
+  for(const line of lines){
+    if(!Number.isSafeInteger(line.quantity)||line.quantity<=0||!Number.isFinite(line.unitPrice)||line.unitPrice<=0)return null;
+    need.set(line.id,(need.get(line.id)??0)+line.quantity);
+  }
+  const available=Math.min(...Array.from(need,([id,n])=>Math.floor((stock.get(id)??0)/n)));
+  if(!(available>0))return null;
+  return {available,...computeOfferBundlePricing(rules[0],rules[1],rules[2],rules[3],computeBundleBasePrice(lines))};
+}

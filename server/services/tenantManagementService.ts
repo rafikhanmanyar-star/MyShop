@@ -64,7 +64,7 @@ export class TenantManagementService {
       `SELECT id, name, company_name, email, phone, address, slug, logo_url, brand_color, settings, timezone,
               created_at, updated_at
        FROM tenants
-       ORDER BY created_at ASC
+       ORDER BY created_at ASC, id ASC
        LIMIT $1 OFFSET $2`,
       [lim, off]
     )) as TenantRow[];

@@ -18,6 +18,7 @@ function formatOrderPaymentMethod(pm: string | undefined): string {
     return pm || '—';
 }
 
+import {canPlaceVoice} from '../services/channel';
 function ChannelBadge({ channel }: { channel: 'cart' | 'voice' }) {
     const isVoice = channel === 'voice';
     return (
@@ -84,7 +85,7 @@ export default function Orders() {
         const num = typeof p === 'string' ? parseFloat(p) : p;
         return `Rs. ${isNaN(num) ? '0' : num.toLocaleString()}`;
     };
-    const formatDate = (d: string) => new Date(d).toLocaleDateString('en-PK', {
+    const formatDate = (d: string) => !d || !Number.isFinite(Date.parse(d)) ? '' : new Date(d).toLocaleDateString('en-PK', {
         day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
     });
 
@@ -104,7 +105,7 @@ export default function Orders() {
             <div className="page-header">
                 <h1>My Orders</h1>
                 <p className="orders-page-subtitle">
-                    Cart and voice orders in one place
+                    Your order history
                 </p>
             </div>
 
@@ -112,10 +113,10 @@ export default function Orders() {
                 <div className="empty-state">
                     <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M16 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8Z" /><path d="M15 3v4a2 2 0 0 0 2 2h4" /></svg>
                     <h3>No orders yet</h3>
-                    <p>Place a cart order or record a voice order to see it here</p>
+                    <p>Place an order to see it here</p>
                     <div style={{ display: 'flex', gap: 10, justifyContent: 'center', flexWrap: 'wrap', marginTop: 12 }}>
                         <Link to={`/${shopSlug}/products`} className="btn btn-primary">Browse Products</Link>
-                        {state.settings?.voice_ordering_enabled !== false && (
+                        {canPlaceVoice(state.settings?.voice_ordering_enabled,shopSlug) && (
                             <Link to={`/${shopSlug}/voice-order`} className="btn btn-outline">Voice order</Link>
                         )}
                     </div>
@@ -135,10 +136,10 @@ export default function Orders() {
                                         <ChannelBadge channel={channel} />
                                         <span className="order-history-card__number">{order.order_number}</span>
                                     </div>
-                                    <div className="order-history-card__date">{formatDate(order.created_at)}</div>
+                                    <div className="order-history-card__date">{order.status==='DeliveryUnsuccessful' ? order.outcomeTime : formatDate(order.created_at)}</div>
                                 </div>
                                 <span className={`status-badge ${statusBadgeClass(order.status)}`}>
-                                    {orderStatusLabel(order)}
+                                    {order.status === 'DeliveryUnsuccessful' ? 'Delivery unsuccessful' : order.delivery_status === 'FAILED' && order.status !== 'Cancelled' ? 'Delivery failed' : orderStatusLabel(order)}
                                 </span>
                             </div>
                             {!isPickupRow && order.estimated_delivery_at && (
@@ -151,17 +152,18 @@ export default function Orders() {
                                     Tap to review and approve your invoice
                                 </div>
                             )}
+                            {order.collection != null && Number.isSafeInteger(order.collection) && <div>Collected {formatPrice(order.collection/100)}</div>}
                             <div className="order-history-card__footer">
                                 <span className="order-history-card__payment">{formatOrderPaymentMethod(order.payment_method)}</span>
                                 <span className="order-history-card__total">
                                     {order.grand_total != null
-                                        ? formatPrice(order.grand_total)
+                                        ? (order.status==='DeliveryUnsuccessful'?'Order value ':'')+formatPrice(order.grand_total)
                                         : channel === 'voice'
                                           ? 'Pending invoice'
                                           : formatPrice(0)}
                                 </span>
                             </div>
-                            {order.payment_method !== 'SelfCollection' && order.delivery_order_id && order.status === 'OutForDelivery' && (
+                            {order.payment_method !== 'SelfCollection' && order.delivery_order_id && order.delivery_status !== 'FAILED' && order.status === 'OutForDelivery' && (
                                 <div className="order-history-card__rider">
                                     🛵 {order.rider_name ? `${order.rider_name} · ` : ''}
                                     {String(order.delivery_status || '').toUpperCase() === 'ON_THE_WAY' ? 'On the way' : 'Out for delivery'}

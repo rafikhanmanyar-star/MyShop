@@ -1,3 +1,4 @@
+import { editionRouter } from '../editionRouter.js';
 import express from 'express';
 import { getPlatformAuthService } from '../../services/platformAuthService.js';
 import {
@@ -5,7 +6,7 @@ import {
   type PlatformRequest,
 } from '../../middleware/platformAdminMiddleware.js';
 
-const router = express.Router();
+const router = editionRouter('platform/auth');
 
 router.post('/login', async (req, res) => {
   try {

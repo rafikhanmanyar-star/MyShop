@@ -1,3 +1,4 @@
+import {hybrid,riderScope} from '../lib/hybrid';
 import { useEffect, useRef, useState } from 'react';
 import { riderApi } from '../api';
 import { useRiderWork } from '../context/RiderWorkContext';
@@ -37,6 +38,7 @@ export function useRiderGeolocation() {
       return;
     }
 
+    let heartbeat:number|undefined;
     let cancelled = false;
 
     const startWatch = () => {
@@ -44,27 +46,45 @@ export function useRiderGeolocation() {
       setGpsDisabled(false);
       lastSentAt.current = 0;
 
-      const send = (lat: number, lng: number) => {
+      const send = (lat: number, lng: number, at:number) => {
         const now = Date.now();
         if (lastSentAt.current !== 0 && now - lastSentAt.current < MIN_SEND_INTERVAL_MS) return;
         lastSentAt.current = now;
+        const scope=riderScope();
         riderApi
           .postLocation({ latitude: lat, longitude: lng })
           .then(() => {
+            if(cancelled||scope!==riderScope())return;
+            if(hybrid())void riderApi.liveFix({lat,lng,at}).catch(()=>{});
+            setGeoError(null);
             retryBackoff.current = MIN_SEND_INTERVAL_MS;
             void flushOfflineQueue();
           })
           .catch(() => {
+            if(cancelled)return;
+            setGeoError('Location update not confirmed. Check your connection.');
             retryBackoff.current = Math.min(retryBackoff.current * 2, MAX_RETRY_BACKOFF_MS);
           });
       };
 
+      // Stationary riders may receive no movement callbacks. Ask for a new fix, never
+      // republish a cached coordinate with a new timestamp.
+      if(hybrid())heartbeat=window.setInterval(()=>{
+        if(cancelled||document.hidden||!navigator.onLine)return;
+        navigator.geolocation.getCurrentPosition(p=>{
+          if(cancelled)return;
+          const {latitude:lat,longitude:lng}=p.coords,at=Math.trunc(p.timestamp);
+          window.dispatchEvent(new CustomEvent('rider:gps',{detail:{lat,lng,at}}));
+          send(lat,lng,at);
+        },()=>{}, {maximumAge:5000,timeout:12000,enableHighAccuracy:true})
+      },25000);
       watchId.current = navigator.geolocation.watchPosition(
         (pos) => {
           if (cancelled) return;
-          setGeoError(null);
           setGpsDisabled(false);
-          send(pos.coords.latitude, pos.coords.longitude);
+          const {latitude:lat,longitude:lng}=pos.coords,at=Math.trunc(pos.timestamp);
+          if(hybrid())window.dispatchEvent(new CustomEvent('rider:gps',{detail:{lat,lng,at}}));
+          send(lat,lng,at);
         },
         (err: GeolocationPositionError) => {
           if (cancelled) return;
@@ -90,12 +110,13 @@ export function useRiderGeolocation() {
 
     return () => {
       cancelled = true;
+      clearInterval(heartbeat);
       if (watchId.current != null) {
         navigator.geolocation.clearWatch(watchId.current);
         watchId.current = null;
       }
     };
-  }, [shouldTrack]);
+  }, [shouldTrack,profile?.id]);
 
   return { geoError, gpsDisabled };
 }

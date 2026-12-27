@@ -1,4 +1,6 @@
+import CopyInvoice from '../../ui/CopyInvoice';
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import CorrectionDialog from '../../corrections/CorrectionDialog';
 import { useNavigate } from 'react-router-dom';
 import Modal from '../../ui/Modal';
 import { usePOS } from '../../../context/POSContext';
@@ -77,6 +79,7 @@ const SalesHistoryModal: React.FC = () => {
     const [customerType, setCustomerType] = useState<CustomerTypeFilter>('all');
     const [page, setPage] = useState(0);
     const [menuSaleKey, setMenuSaleKey] = useState<string | null>(null);
+    const [correctSaleId, setCorrectSaleId] = useState<string | null>(null);
     const menuRef = useRef<HTMLDivElement | null>(null);
     const [archiveHintDays, setArchiveHintDays] = useState(30);
 
@@ -345,7 +348,7 @@ const SalesHistoryModal: React.FC = () => {
             <div className="flex h-full min-h-0 flex-1 flex-col gap-3 overflow-y-auto overflow-x-hidden overscroll-contain px-2 pb-2 pt-3 sm:px-3 sm:pb-3 sm:pt-3">
                 <p className="shrink-0 text-[11px] leading-normal text-muted-foreground break-words">
                     Showing records from the last <span className="font-semibold text-foreground">{archiveHintDays}</span>{' '}
-                    day{archiveHintDays === 1 ? '' : 's'}. Change this under Settings → POS Preferences → Sales archive.
+                    day{archiveHintDays === 1 ? '' : 's'}. Change this under Settings → POS &amp; receipts → Sales archive.
                 </p>
 
                 <div className="grid shrink-0 grid-cols-1 gap-2 md:grid-cols-[1fr_auto_auto_auto_auto]">
@@ -458,7 +461,7 @@ const SalesHistoryModal: React.FC = () => {
                                                     <input type="checkbox" className="rounded border-input opacity-40" disabled aria-hidden="true" tabIndex={-1} />
                                                 </td>
                                                 <td className="px-2 py-2 font-mono font-semibold text-primary-900 dark:text-primary-300">
-                                                    #{sale.saleNumber}
+                                                    #{sale.saleNumber}<CopyInvoice value={sale.saleNumber}/>
                                                 </td>
                                                 <td className="px-2 py-2 text-muted-foreground">
                                                     <div>
@@ -535,6 +538,16 @@ const SalesHistoryModal: React.FC = () => {
                                                                         <Undo2 className="h-3.5 w-3.5" />
                                                                         Sales return
                                                                     </button>
+                                                                    {/* WP-08 / G17b-3 interim: Reverse (or Edit where available) through the WP-17 corrections dialog. */}
+                                                                    {sale.id && !String(sale.id).startsWith('local-') && (
+                                                                        <button
+                                                                            type="button"
+                                                                            className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium hover:bg-muted"
+                                                                            onClick={() => { setMenuSaleKey(null); setCorrectSaleId(String(sale.id)); }}
+                                                                        >
+                                                                            Correct…
+                                                                        </button>
+                                                                    )}
                                                                 </div>
                                                             )}
                                                         </div>
@@ -681,6 +694,9 @@ const SalesHistoryModal: React.FC = () => {
                     </div>
                 )}
             </div>
+            {correctSaleId && (
+                <CorrectionDialog open entity="sale" id={correctSaleId} initialAction="reverse" onClose={() => setCorrectSaleId(null)} onDone={() => setCorrectSaleId(null)} />
+            )}
         </Modal>
     );
 };

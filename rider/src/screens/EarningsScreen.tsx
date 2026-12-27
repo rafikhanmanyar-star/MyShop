@@ -38,7 +38,7 @@ export default function EarningsScreen() {
             <div className="r-stat-card">
               <div className="r-stat-card__label">Distance (est.)</div>
               <div className="r-stat-card__value" style={{ fontSize: 18 }}>
-                {data.distance_km} km
+                {data.distance_km==null?'—':data.distance_km+' km'}
               </div>
             </div>
             <div className="r-stat-card">

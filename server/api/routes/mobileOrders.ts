@@ -1,24 +1,15 @@
+import { notificationStream } from '../notificationStream.js';
+import {onlineUsers,todayUsers} from '../../services/mobileActivity.js';
+import { editionRouter } from '../editionRouter.js';
 import express from 'express';
 import { getDatabaseService } from '../../services/databaseService.js';
 import { getMobileOrderService } from '../../services/mobileOrderService.js';
 import { getMobileCustomerService } from '../../services/mobileCustomerService.js';
 import { getCustomerIdentityService } from '../../services/customerIdentityService.js';
 import { checkRole } from '../../middleware/roleMiddleware.js';
-import {
-    calendarDayBoundsIso,
-    resolveTenantTimezone,
-    todayYmdInTimezone,
-} from '../../utils/shopTimezone.js';
-
-const router = express.Router();
-
-/** Calendar day bounds in the shop's configured timezone. */
-async function shopCalendarDayBoundsIso(tenantId: string): Promise<{ startIso: string; endIso: string }> {
-    const tz = await resolveTenantTimezone(tenantId);
-    const ymd = todayYmdInTimezone(tz);
-    const { start, end } = calendarDayBoundsIso(tz, ymd);
-    return { startIso: start, endIso: end };
-}
+import { isCloud } from '../../config/edition.js';
+import { sendPlainError } from '../../utils/plainErrors.js';
+const router = editionRouter('shop/mobile-orders');
 
 console.log('✅ Mobile-orders POS router initialized');
 
@@ -29,71 +20,30 @@ console.log('✅ Mobile-orders POS router initialized');
 
 // ─── SSE: Real-time order stream for POS (Stage 11: + order/delivery status updates) ───
 router.get('/stream', checkRole(['admin', 'pos_cashier']), async (req: any, res) => {
-    const tenantId = req.tenantId;
+  const tenantId = req.tenantId;
+  return notificationStream(req, res, {
+    pool: () => getDatabaseService().getPool(),
+    connected: { tenantId },
+    channels: ['new_mobile_order', 'mobile_order_updated', 'password_reset_request', 'mobile_user_activity'],
+    receive(msg, send) {
+      try {
+          const payload = JSON.parse(msg.payload ?? '');
+          if (payload.tenantId !== tenantId) return;
 
-    // Set SSE headers
-    res.writeHead(200, {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        Connection: 'keep-alive',
-        'X-Accel-Buffering': 'no', // Disable nginx buffering
-    });
-
-    // Send initial heartbeat
-    res.write(`data: ${JSON.stringify({ type: 'connected', tenantId })}\n\n`);
-
-    // Heartbeat every 30s to keep connection alive
-    const heartbeat = setInterval(() => {
-        res.write(`data: ${JSON.stringify({ type: 'heartbeat', timestamp: new Date().toISOString() })}\n\n`);
-    }, 30000);
-
-    // Listen for PostgreSQL NOTIFY events
-    const db = getDatabaseService();
-    const pool = db.getPool();
-    let pgClient: any = null;
-
-    if (pool) {
-        try {
-            pgClient = await pool.connect();
-            await pgClient.query('LISTEN new_mobile_order');
-            await pgClient.query('LISTEN mobile_order_updated');
-            await pgClient.query('LISTEN password_reset_request');
-            await pgClient.query('LISTEN mobile_user_activity');
-
-            pgClient.on('notification', (msg: any) => {
-                try {
-                    const payload = JSON.parse(msg.payload);
-                    if (payload.tenantId !== tenantId) return;
-
-                    if (msg.channel === 'new_mobile_order') {
-                        res.write(`data: ${JSON.stringify({ type: 'new_order', ...payload })}\n\n`);
-                    } else if (msg.channel === 'mobile_order_updated') {
-                        res.write(`data: ${JSON.stringify({ type: 'order_updated', ...payload })}\n\n`);
-                    } else if (msg.channel === 'password_reset_request') {
-                        res.write(`data: ${JSON.stringify({ type: 'password_reset_request', ...payload })}\n\n`);
-                    } else if (msg.channel === 'mobile_user_activity') {
-                        res.write(`data: ${JSON.stringify({ type: 'mobile_user_activity', ...payload })}\n\n`);
-                    }
-                } catch (err) {
-                    console.error('SSE notification parse error:', err);
-                }
-            });
-        } catch (err) {
-            console.error('SSE pg LISTEN error:', err);
-        }
-    }
-
-    // Cleanup on disconnect
-    req.on('close', () => {
-        clearInterval(heartbeat);
-        if (pgClient) {
-            pgClient.query('UNLISTEN new_mobile_order').catch(() => { });
-            pgClient.query('UNLISTEN mobile_order_updated').catch(() => { });
-            pgClient.query('UNLISTEN password_reset_request').catch(() => { });
-            pgClient.query('UNLISTEN mobile_user_activity').catch(() => { });
-            pgClient.release();
-        }
-    });
+          if (msg.channel === 'new_mobile_order') {
+              send({ type: 'new_order', ...payload });
+          } else if (msg.channel === 'mobile_order_updated') {
+              send({ type: 'order_updated', ...payload });
+          } else if (msg.channel === 'password_reset_request') {
+              send({ type: 'password_reset_request', ...payload });
+          } else if (msg.channel === 'mobile_user_activity') {
+              send({ type: 'mobile_user_activity', ...payload });
+          }
+      } catch (err) {
+          console.error('SSE notification parse error:', err);
+      }
+    },
+  });
 });
 
 // ─── Mobile Ordering Settings (Admin) ───────────────────────────────
@@ -111,9 +61,11 @@ router.get('/settings', checkRole(['admin']), async (req: any, res) => {
 router.put('/settings', checkRole(['admin']), async (req: any, res) => {
     try {
         const settings = await getMobileCustomerService().updateMobileSettings(req.tenantId, req.body);
-        res.json(settings);
+        // Review E-2: the save answer hides the SMS auth token exactly as loading does.
+        const { twilio_auth_token: tok, ...rest } = (settings || {}) as Record<string, unknown>;
+        res.json({ ...rest, twilio_auth_token_set: !!(tok != null && String(tok).trim() !== '') });
     } catch (error: any) {
-        res.status(500).json({ error: error.message });
+        res.status(error.statusCode || 500).json({ error: error.message });
     }
 });
 
@@ -167,8 +119,35 @@ router.put('/branding', checkRole(['admin']), async (req: any, res) => {
         const { getShopService } = await import('../../services/shopService.js');
         const branchId = req.body.branchId as string | undefined;
 
+        // uat.28 retest: a location out of range is refused in plain words (the database would say "numeric field overflow").
+        for (const [key, label, max] of [['lat', 'Latitude', 90], ['lng', 'Longitude', 180]] as const) {
+            const v = req.body[key];
+            if (v === undefined || v === null || v === '') continue;
+            const n = Number(v);
+            if (!Number.isFinite(n) || Math.abs(n) > max) {
+                return res.status(400).json({ error: `${label} must be a number between -${max} and ${max}. Nothing was saved.` });
+            }
+        }
+
+        // UAT26 CL-N5: in Cloud the shop code (slug) and company name are set by MyShop company setup and stay permanent
+        // (login and shop links depend on them). The owner saves the brand, colours, logo, location and home ads; a request
+        // that would change the code or the company name is refused with a plain reason, and nothing is written to tenants.
+        const cloud = isCloud();
+        if (cloud) {
+            const [t] = await db.query('SELECT slug, company_name FROM tenants WHERE id = $1', [req.tenantId]);
+            const [b] = branchId ? await db.query('SELECT slug FROM shop_branches WHERE id = $1 AND tenant_id = $2', [branchId, req.tenantId]) : [];
+            if (!t || (branchId && !b)) return res.status(404).json({ error: 'Shop or branch not found.' });
+            const currentSlug = String((branchId ? b.slug : t.slug) ?? '');
+            if (req.body.slug !== undefined && String(req.body.slug ?? '') !== currentSlug) {
+                return res.status(400).json({ error: 'In MyShop Cloud the shop link (shop code) is permanent. Ask MyShop support to change it.' });
+            }
+            if (req.body.company_name !== undefined && String(req.body.company_name ?? '').trim() !== String(t.company_name ?? '').trim()) {
+                return res.status(400).json({ error: 'In MyShop Cloud the company name is changed by MyShop support.' });
+            }
+        }
+
         // 1. Slug: if branchId provided, update branch slug; else update tenant slug (legacy)
-        if (req.body.slug !== undefined) {
+        if (!cloud && req.body.slug !== undefined) {
             if (branchId) {
                 await getShopService().updateBranch(req.tenantId, branchId, { slug: req.body.slug });
             } else {
@@ -179,7 +158,7 @@ router.put('/branding', checkRole(['admin']), async (req: any, res) => {
         }
 
         // 2. Update company_name if provided
-        if (req.body.company_name !== undefined) {
+        if (!cloud && req.body.company_name !== undefined) {
             await db.execute(
                 'UPDATE tenants SET company_name = $1 WHERE id = $2',
                 [req.body.company_name, req.tenantId]
@@ -195,10 +174,12 @@ router.put('/branding', checkRole(['admin']), async (req: any, res) => {
 
         const updatedBranding = await getShopService().updateTenantBranding(req.tenantId, brandingData);
 
-        await db.execute(
-            'UPDATE tenants SET logo_url = $1, brand_color = $2 WHERE id = $3',
-            [updatedBranding.logo_url, updatedBranding.primary_color, req.tenantId]
-        );
+        if (!cloud) {
+            await db.execute(
+                'UPDATE tenants SET logo_url = $1, brand_color = $2 WHERE id = $3',
+                [updatedBranding.logo_url, updatedBranding.primary_color, req.tenantId]
+            );
+        }
 
         const outSlug = req.body.slug !== undefined ? req.body.slug : (branchId
             ? (await db.query('SELECT slug FROM shop_branches WHERE id = $1 AND tenant_id = $2', [branchId, req.tenantId]))[0]?.slug
@@ -211,7 +192,7 @@ router.put('/branding', checkRole(['admin']), async (req: any, res) => {
             branchId: branchId || null,
         });
     } catch (error: any) {
-        res.status(400).json({ error: error.message });
+        sendPlainError(res, error, 'branding', 400); // uat.29 R-5: never the database's own words
     }
 });
 
@@ -254,60 +235,7 @@ router.get('/qr-code', checkRole(['admin']), async (req: any, res) => {
 // ─── Online Mobile Users (POS view) ─────────────────────────────────
 router.get('/online-users', checkRole(['admin', 'pos_cashier']), async (req: any, res) => {
     try {
-        const db = getDatabaseService();
-        const thresholdMinutes = parseInt(req.query.threshold as string) || 5;
-        const onlineAfterIso = new Date(Date.now() - thresholdMinutes * 60_000).toISOString();
-        const { startIso, endIso } = await shopCalendarDayBoundsIso(req.tenantId);
-
-        const users = await db.query(
-            `SELECT
-                h.customer_id,
-                h.last_seen_at,
-                h.current_page,
-                h.cart_item_count,
-                h.cart_total,
-                c.name AS customer_name,
-                c.phone AS customer_phone,
-                c.created_at AS registered_at,
-                c.last_login_at
-             FROM mobile_customer_heartbeats h
-             INNER JOIN mobile_customers c ON c.id = h.customer_id AND c.tenant_id = h.tenant_id
-             WHERE h.tenant_id = $1
-               AND h.last_seen_at > $2
-             ORDER BY h.last_seen_at DESC`,
-            [req.tenantId, onlineAfterIso]
-        );
-
-        const totalRegistered = await db.query(
-            'SELECT COUNT(*) AS count FROM mobile_customers WHERE tenant_id = $1',
-            [req.tenantId]
-        );
-
-        const todayActive = await db.query(
-            `SELECT COUNT(*) AS count FROM (
-                SELECT h.customer_id FROM mobile_customer_heartbeats h
-                WHERE h.tenant_id = $1 AND h.last_seen_at >= $2 AND h.last_seen_at < $3
-                UNION
-                SELECT c.id AS customer_id FROM mobile_customers c
-                WHERE c.tenant_id = $1 AND c.last_login_at IS NOT NULL
-                  AND c.last_login_at >= $2 AND c.last_login_at < $3
-            ) u`,
-            [req.tenantId, startIso, endIso]
-        );
-
-        const withCarts = users.filter((u: any) => (parseInt(u.cart_item_count) || 0) > 0);
-
-        res.json({
-            users,
-            stats: {
-                online_now: users.length,
-                active_today: parseInt(String(todayActive[0]?.count ?? '0'), 10) || 0,
-                total_registered: parseInt(totalRegistered[0]?.count) || 0,
-                browsing: users.filter((u: any) => (parseInt(u.cart_item_count) || 0) === 0).length,
-                shopping: withCarts.length,
-                total_cart_value: withCarts.reduce((s: number, u: any) => s + (parseFloat(u.cart_total) || 0), 0),
-            },
-        });
+        res.json(await onlineUsers(req.tenantId,parseInt(req.query.threshold as string)||5));
     } catch (error: any) {
         res.status(500).json({ error: error.message });
     }
@@ -316,76 +244,7 @@ router.get('/online-users', checkRole(['admin', 'pos_cashier']), async (req: any
 /** Everyone who opened the app or logged in at least once today (local calendar day), with online flag from heartbeat recency. */
 router.get('/active-today-users', checkRole(['admin', 'pos_cashier']), async (req: any, res) => {
     try {
-        const db = getDatabaseService();
-        const thresholdMinutes = parseInt(req.query.threshold as string) || 5;
-        const onlineAfterIso = new Date(Date.now() - thresholdMinutes * 60_000).toISOString();
-        const { startIso, endIso } = await shopCalendarDayBoundsIso(req.tenantId);
-
-        const users = await db.query(
-            `WITH active AS (
-                SELECT customer_id FROM (
-                    SELECT h.customer_id FROM mobile_customer_heartbeats h
-                    WHERE h.tenant_id = $1 AND h.last_seen_at >= $2 AND h.last_seen_at < $3
-                    UNION
-                    SELECT c.id AS customer_id FROM mobile_customers c
-                    WHERE c.tenant_id = $1 AND c.last_login_at IS NOT NULL
-                      AND c.last_login_at >= $2 AND c.last_login_at < $3
-                ) u
-            )
-            SELECT
-                c.id AS customer_id,
-                c.name AS customer_name,
-                c.phone AS customer_phone,
-                c.created_at AS registered_at,
-                c.last_login_at,
-                h.last_seen_at,
-                h.current_page,
-                h.cart_item_count,
-                h.cart_total,
-                CASE WHEN h.last_seen_at IS NOT NULL AND h.last_seen_at > $4 THEN 1 ELSE 0 END AS is_online
-            FROM mobile_customers c
-            INNER JOIN active a ON a.customer_id = c.id
-            LEFT JOIN mobile_customer_heartbeats h ON h.customer_id = c.id AND h.tenant_id = c.tenant_id
-            WHERE c.tenant_id = $1
-            ORDER BY
-                CASE
-                    WHEN h.last_seen_at IS NULL THEN c.last_login_at
-                    WHEN c.last_login_at IS NULL THEN h.last_seen_at
-                    WHEN h.last_seen_at >= c.last_login_at THEN h.last_seen_at
-                    ELSE c.last_login_at
-                END DESC`,
-            [req.tenantId, startIso, endIso, onlineAfterIso]
-        );
-
-        const countRow = await db.query(
-            `SELECT COUNT(*) AS count FROM (
-                SELECT h.customer_id FROM mobile_customer_heartbeats h
-                WHERE h.tenant_id = $1 AND h.last_seen_at >= $2 AND h.last_seen_at < $3
-                UNION
-                SELECT c.id AS customer_id FROM mobile_customers c
-                WHERE c.tenant_id = $1 AND c.last_login_at IS NOT NULL
-                  AND c.last_login_at >= $2 AND c.last_login_at < $3
-            ) u`,
-            [req.tenantId, startIso, endIso]
-        );
-
-        res.json({
-            users: users.map((u: any) => ({
-                customer_id: u.customer_id,
-                customer_name: u.customer_name,
-                customer_phone: u.customer_phone,
-                registered_at: u.registered_at,
-                last_login_at: u.last_login_at,
-                last_seen_at: u.last_seen_at,
-                current_page: u.current_page,
-                cart_item_count: parseInt(String(u.cart_item_count ?? '0'), 10) || 0,
-                cart_total: parseFloat(String(u.cart_total ?? '0')) || 0,
-                is_online: Boolean(parseInt(String(u.is_online ?? '0'), 10)),
-            })),
-            stats: {
-                active_today: parseInt(String(countRow[0]?.count ?? '0'), 10) || 0,
-            },
-        });
+        res.json(await todayUsers(req.tenantId,parseInt(req.query.threshold as string)||5));
     } catch (error: any) {
         res.status(500).json({ error: error.message });
     }

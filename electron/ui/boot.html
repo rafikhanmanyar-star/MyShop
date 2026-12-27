@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>MyShop POS</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --fg:#0f172a; --muted:#5f6b7a; --subtle:#687384; --line:#e6e9f0; --input:#8a94a6; --accent:#4f46e5; --accent-soft:#eef0ff; --bad:#b42318; --badbg:#fef3f2; --ok:#067647; --okbg:#ecfdf3; --info:#175cd3; --infobg:#eff8ff; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0b0e14; --card:#131823; --fg:#e8ecf3; --muted:#9aa5b5; --subtle:#8390a2; --line:#232a37; --input:#616d7f; --accent:#8b8cf8; --accent-soft:#1d1f3a; --bad:#ff8a80; --badbg:#2a1b1b; --ok:#6ce9a6; --okbg:#0f2a1d; --info:#84caff; --infobg:#0f2238; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font: 14px/1.5 "Segoe UI", system-ui, sans-serif; background:radial-gradient(1200px 500px at 50% -10%, var(--accent-soft), transparent 60%), var(--bg); color:var(--fg); min-height:100vh; display:grid; place-items:center; }
+  .card { width:min(560px, calc(100vw - 32px)); background:var(--card); border:1px solid var(--line); border-radius:12px; padding:24px; }
+  h1 { margin:0 0 4px; font-size:18px; } .sub { color:var(--muted); margin:0 0 16px; }
+  .spin { width:18px; height:18px; border:2px solid var(--line); border-top-color:var(--accent); border-radius:50%; animation:s 0.9s linear infinite; display:inline-block; vertical-align:-4px; margin-right:8px; }
+  @keyframes s { to { transform: rotate(360deg); } }
+  .panel { display:none; } .panel.on { display:block; }
+  .box { background:var(--badbg); color:var(--bad); border-radius:8px; padding:10px 12px; margin:0 0 14px; }
+  .detail { color:var(--muted); white-space:pre-wrap; word-break:break-word; margin:0 0 16px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  button { font:inherit; padding:7px 14px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--fg); cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; padding:10px 18px; }
+  button[disabled] { opacity:.55; cursor:default; }
+  button[hidden] { display:none; }
+  .key { font:11px Consolas, monospace; border:1px solid rgba(255,255,255,.5); border-radius:4px; padding:0 4px; margin-left:6px; opacity:.85; }
+  details { margin-top:14px; color:var(--muted); } pre { font:12px/1.4 Consolas, monospace; max-height:220px; overflow:auto; background:var(--bg); padding:8px; border-radius:6px; white-space:pre-wrap; }
+  .note { color:var(--muted); font-size:12px; margin-top:14px; }
+  /* Mode picker (prototype §5.1: "How will you use MyShop?") */
+  .wide { width:min(1000px, calc(100vw - 32px)); }
+  .modes { display:grid; grid-template-columns:repeat(3, 1fr); gap:14px; margin-top:18px; }
+  @media (max-width: 760px) { .modes { grid-template-columns:1fr; } }
+  .mode { text-align:left; position:relative; padding:18px; border-radius:12px; border:1.5px solid var(--line); background:var(--card); display:flex; flex-direction:column; gap:6px; }
+  .mode.sel { border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft); }
+  button:focus-visible, .opt:focus-within { outline:2px solid var(--accent); outline-offset:2px; }
+  .mode .ic { width:30px; height:30px; border-radius:8px; background:var(--accent-soft); color:var(--accent); display:grid; place-items:center; font-weight:700; }
+  .mode h3 { margin:4px 0 0; font-size:16px; } .mode p { margin:0; color:var(--muted); }
+  .mode ul { margin:6px 0 0; padding-left:18px; color:var(--fg); font-size:13px; } .mode .fit { color:var(--subtle); font-size:12px; margin-top:auto; padding-top:8px; }
+  .tag { position:absolute; top:14px; right:14px; font-size:11px; border-radius:999px; padding:2px 8px; }
+  .t-ok { background:var(--okbg); color:var(--ok); } .t-info { background:var(--infobg); color:var(--info); } .t-brand { background:var(--accent-soft); color:var(--accent); }
+  .opts { display:grid; gap:10px; margin-top:14px; }
+  .opt { display:flex; gap:10px; align-items:flex-start; border:1.5px solid var(--line); border-radius:10px; padding:12px; cursor:pointer; }
+  .opt.sel { border-color:var(--accent); background:var(--accent-soft); } .opt span { display:block; color:var(--muted); font-size:13px; }
+  label.f { display:block; margin-top:14px; color:var(--muted); font-size:13px; }
+  input.in { display:block; width:100%; margin-top:5px; font:inherit; padding:9px 11px; border-radius:8px; border:1px solid var(--input); background:var(--card); color:var(--fg); }
+  .msg { margin-top:12px; border-radius:8px; padding:9px 12px; } .msg.bad { background:var(--badbg); color:var(--bad); } .msg.info { background:var(--infobg); color:var(--info); }
+  .foot { display:flex; justify-content:space-between; align-items:center; margin-top:20px; }
+  .code { font:600 34px/1.2 Consolas, monospace; letter-spacing:.25em; text-align:center; padding:16px; border:1.5px dashed var(--accent); border-radius:12px; margin:14px 0; color:var(--accent); }
+  .kv { display:grid; grid-template-columns:auto 1fr; gap:4px 14px; margin:0 0 12px; } .kv dt { color:var(--muted); } .kv dd { margin:0; }
+  .found { display:grid; gap:6px; margin-top:10px; } .found button { text-align:left; display:flex; justify-content:space-between; gap:10px; }
+  .found .sub2 { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+  <div class="card" id="shell">
+    <div class="panel on" id="starting">
+      <h1>MyShop POS</h1>
+      <p class="sub">Works on this computer, without the internet.</p>
+      <div><span class="spin"></span><span id="status">Starting…</span></div>
+    </div>
+
+    <div class="panel" id="problem">
+      <h1>MyShop POS</h1>
+      <p class="sub">Works on this computer, without the internet.</p>
+      <div class="box" id="ptitle"></div>
+      <p class="detail" id="pdetail"></p>
+      <div class="row">
+        <button class="primary" id="retry">Try again</button>
+        <button id="repair" hidden>Repair installation…</button>
+        <button id="pairAgain" hidden>Pair again</button>
+        <button id="changeMain" hidden>Change Main computer address…</button>
+        <button id="logs">Open logs folder</button>
+        <button id="quit">Close</button>
+      </div>
+      <details id="diagbox"><summary>Technical details</summary><pre id="diag"></pre></details>
+      <p class="note" id="rnote" hidden>Repair asks for Windows administrator permission. It keeps your shop's data, backups and passwords.</p>
+    </div>
+
+    <div class="panel" id="pair">
+      <h1>Waiting for approval</h1>
+      <p class="sub" id="pairSub">Ask the owner to approve this counter on the Main computer (Settings › Terminals &amp; network). Check that the code there is the same as here.</p>
+      <div class="code" id="pairCode" aria-label="Pairing code">— — —</div>
+      <dl class="kv"><dt>This PC</dt><dd id="pairThis"></dd><dt>Main computer</dt><dd id="pairMain"></dd><dt>Status</dt><dd id="pairState"><span class="spin"></span>Waiting for the owner…</dd></dl>
+      <div class="row"><button id="pairAgainBtn" hidden class="primary">Ask again</button><button id="pairChange">Change Main computer…</button><button id="pairQuit">Close</button></div>
+    </div>
+
+    <div class="panel" id="mode">
+      <div id="step-edition">
+        <h1 style="font-size:24px">How will you use MyShop?</h1>
+        <p class="sub" style="font-size:15px">Choose once. You can upgrade later from Settings without losing data.</p>
+        <div class="modes" role="radiogroup" aria-label="Edition">
+          <button class="mode" data-mode="simple" role="radio" aria-checked="false"><span class="tag t-ok">Offline</span><div class="ic">1</div><h3>Simple POS</h3><p>One PC at the counter. Works with no internet.</p>
+            <ul><li>Sell, receipts, returns, khata</li><li>Inventory with pictures, purchases &amp; suppliers</li><li>Expenses, day summary, accounting</li><li>Full reports</li><li>Backup to a folder or USB</li></ul><div class="fit">Best for: a single-counter shop. Everything except multiple counters.</div></button>
+          <button class="mode" data-mode="network" role="radio" aria-checked="false"><span class="tag t-info">Offline · LAN</span><div class="ic">2</div><h3>Shop Network</h3><p>One Main PC keeps the data. Counters connect over the shop Wi-Fi/LAN. No internet needed.</p>
+            <ul><li>Everything in Simple POS</li><li>Multiple counters &amp; cashiers</li><li>Shifts per counter, day close</li><li>Terminal pairing &amp; approval</li><li>Counters always on the same version</li></ul><div class="fit">Best for: 2–6 counters in one shop.</div></button>
+          <button class="mode" data-mode="cloud" role="radio" aria-checked="false"><span class="tag t-brand">Online</span><div class="ic">3</div><h3>MyShop Cloud</h3><p>Your data lives online. Multiple stores, mobile ordering, delivery riders.</p>
+            <ul><li>Everything in Shop Network</li><li>Multiple stores &amp; warehouses</li><li>Mobile app orders, voice orders, riders</li><li>Loyalty, offers, analytics, forecasting</li><li>Access from anywhere</li></ul><div class="fit">Best for: chains and shops taking online orders. Requires internet.</div></button>
+        </div>
+        <div class="msg info" id="cloudNote" hidden>MyShop Cloud is a separate app, installed from its own setup file (“MyShop”). This MyShop POS installation works without the internet; to use Cloud, close this and install the MyShop Cloud app instead. Nothing has been set up here.</div>
+        <div class="foot"><span class="note" style="margin:0">Step 1 of setup · then your shop details and owner account</span><button class="primary" id="editionNext" disabled>Continue <span class="key">Enter</span></button></div>
+      </div>
+
+      <div id="step-role" hidden>
+        <h1 style="font-size:22px">How will this PC be used?</h1>
+        <p class="sub">Only the Main PC keeps the shop data. Counters connect to it over the shop network.</p>
+        <div class="opts" role="radiogroup" aria-label="This PC">
+          <label class="opt" data-role="main"><input type="radio" name="role" value="main"><div><b>Main computer</b><span>Keeps the database, serves counters, runs backups. Usually the back-office or counter 1.</span></div></label>
+          <label class="opt" data-role="terminal"><input type="radio" name="role" value="terminal"><div><b>Counter terminal</b><span>Connects to the Main computer. No shop data is stored here.</span></div></label>
+        </div>
+        <div id="mainBox" hidden>
+          <label class="f" for="mainHost">Main computer address on the shop network (name or IP, for example 192.168.1.10 or MAIN-PC)</label>
+          <input class="in" id="mainHost" autocomplete="off" spellcheck="false" maxlength="100">
+          <div class="found" id="found" aria-live="polite"></div>
+          <div id="ownerBox" hidden style="margin-top:12px">
+            <div class="note">Moving this counter to another Main computer needs the <b>owner</b>. That Main computer checks the owner's username and password and keeps a record.</div>
+            <label class="f" for="ownerUser">Owner's username</label>
+            <input class="in" id="ownerUser" autocomplete="off" spellcheck="false" maxlength="100">
+            <label class="f" for="ownerPw">Owner's password</label>
+            <input class="in" id="ownerPw" type="password" autocomplete="off" maxlength="200">
+          </div>
+          <div class="note" style="margin-top:6px" id="foundNote">Looking for Main computers on this network… If none appears, type its address (shown in Settings › Terminals &amp; network on the Main computer).</div>
+        </div>
+        <div class="msg bad" id="roleErr" hidden></div>
+        <div class="foot"><button id="roleBack">← Back <span class="key" style="border-color:var(--line)">Esc</span></button><button class="primary" id="roleNext" disabled>Continue <span class="key">Enter</span></button></div>
+      </div>
+    </div>
+  </div>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const api = window.myshopBoot;
+  let chosen = null, role = null;
+  function show(panel) {
+    for (const p of ['starting', 'problem', 'mode', 'pair']) $(p).classList.toggle('on', p === panel);
+    $('shell').classList.toggle('wide', panel === 'mode');
+  }
+  function starting(text) { show('starting'); $('status').textContent = text; }
+  api.onStatus(starting);
+  api.onProblem((p) => {
+    show('problem');
+    $('ptitle').textContent = p.title; $('pdetail').textContent = p.detail || '';
+    $('diag').textContent = p.diag || ''; $('repair').hidden = !p.canRepair; $('rnote').hidden = !p.canRepair;
+    $('changeMain').hidden = !p.canChangeMain;
+    $('pairAgain').hidden = !p.canPairAgain;
+  });
+  api.onChooseMode((opts) => {
+    show('mode');
+    const counterOnly = !!(opts && opts.counterOnly);
+    $('step-edition').hidden = counterOnly; $('step-role').hidden = !counterOnly;
+    // Changing only the Main computer address: this PC stays a counter.
+    document.querySelector('.opt[data-role=main]').hidden = counterOnly; $('roleBack').hidden = counterOnly;
+    $('ownerBox').hidden = !counterOnly; $('ownerPw').value = '';
+    if (counterOnly) { chosen = 'network'; pickRole('terminal'); $('mainHost').value = (opts && opts.mainHost) || ''; $('mainHost').focus(); }
+    else { pickMode(chosen && chosen !== 'cloud' ? chosen : 'simple'); document.querySelector('.mode.sel').focus(); }
+  });
+  function pickMode(m) {
+    chosen = m;
+    document.querySelectorAll('.mode').forEach((b) => { const on = b.dataset.mode === m; b.classList.toggle('sel', on); b.setAttribute('aria-checked', String(on)); });
+    $('cloudNote').hidden = m !== 'cloud';
+    $('editionNext').disabled = m === 'cloud';
+    $('editionNext').innerHTML = m === 'cloud' ? 'Install the Cloud app instead' : `Continue with ${m === 'simple' ? 'Simple POS' : 'Shop Network'} <span class="key">Enter</span>`;
+  }
+  function pickRole(r) {
+    role = r;
+    document.querySelectorAll('.opt').forEach((o) => { const on = o.dataset.role === r; o.classList.toggle('sel', on); o.querySelector('input').checked = on; });
+    $('mainBox').hidden = r !== 'terminal';
+    $('roleNext').disabled = false; $('roleErr').hidden = true;
+    if (r === 'terminal') $('mainHost').focus();
+  }
+  document.querySelectorAll('.mode').forEach((b) => b.addEventListener('click', () => pickMode(b.dataset.mode)));
+  document.querySelectorAll('.opt').forEach((o) => o.addEventListener('click', () => pickRole(o.dataset.role)));
+  async function editionNext() {
+    if (!chosen || chosen === 'cloud') return;
+    if (chosen === 'simple') { starting('Setting up Simple POS…'); return api.chooseMode({ mode: 'simple' }); }
+    $('step-edition').hidden = true; $('step-role').hidden = false;
+  }
+  async function roleNext() {
+    if (!role) return;
+    if (role === 'main') { starting('Setting up the Main computer…'); return api.chooseMode({ mode: 'network-main' }); }
+    const host = $('mainHost').value.trim();
+    if (!/^[A-Za-z0-9.-]{1,100}$/.test(host)) { $('roleErr').textContent = 'Type the Main computer’s name or IP address.'; $('roleErr').hidden = false; return; }
+    $('roleNext').disabled = true; $('roleErr').hidden = true;
+    const owner = $('ownerBox').hidden ? {} : { ownerUsername: $('ownerUser').value.trim(), ownerPassword: $('ownerPw').value };
+    const r = await api.chooseMode({ mode: 'network-terminal', mainHost: host, ...owner });
+    $('ownerPw').value = '';
+    $('roleNext').disabled = false;
+    if (r && r.error) { $('roleErr').textContent = r.error; $('roleErr').hidden = false; if (r.needsOwner) { $('ownerBox').hidden = false; $('ownerUser').focus(); } }
+  }
+  $('editionNext').onclick = editionNext;
+  $('roleNext').onclick = roleNext;
+  $('roleBack').onclick = () => { $('step-role').hidden = true; $('step-edition').hidden = false; };
+  document.addEventListener('keydown', (e) => {
+    if (!$('mode').classList.contains('on')) return;
+    if (e.key === 'Enter') { e.preventDefault(); if (!$('step-edition').hidden) editionNext(); else roleNext(); }
+    if (e.key === 'Escape' && !$('step-role').hidden) { e.preventDefault(); $('roleBack').click(); }
+    if (!$('step-edition').hidden && ['1', '2', '3'].includes(e.key)) pickMode(['simple', 'network', 'cloud'][+e.key - 1]);
+  });
+  $('retry').onclick = () => { starting('Starting…'); api.retry(); };
+  $('repair').onclick = () => { starting('Waiting for Windows permission to repair…'); api.repair(); };
+  $('changeMain').onclick = () => api.changeMain();
+  $('pairAgain').onclick = () => { starting('Asking the Main computer…'); api.pairAgain(); };
+  $('pairAgainBtn').onclick = () => { starting('Asking the Main computer…'); api.pairAgain(); };
+  $('pairChange').onclick = () => api.changeMain();
+  $('pairQuit').onclick = () => api.quit();
+  api.onPairing((p) => {
+    show('pair');
+    $('pairCode').textContent = p.code; $('pairThis').textContent = p.deviceName; $('pairMain').textContent = p.mainHost;
+    const states = {
+      waiting: '<span class="spin"></span>Waiting for the owner…',
+      unreachable: '<span class="spin"></span>The Main computer is not answering; still trying…',
+      rejected: 'The owner rejected this request.',
+      expired: 'This request is no longer valid.',
+    };
+    $('pairState').innerHTML = states[p.state] || states.waiting;
+    $('pairAgainBtn').hidden = !(p.state === 'rejected' || p.state === 'expired');
+  });
+  api.onDiscovered((list) => {
+    const box = $('found');
+    box.innerHTML = '';
+    for (const m of list) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      const left = document.createElement('span'); left.textContent = m.shopName || 'MyShop Main computer';
+      const right = document.createElement('span'); right.className = 'sub2'; right.textContent = `${m.host} · ${m.address}`;
+      b.append(left, right);
+      b.onclick = () => { $('mainHost').value = m.address; roleNext(); };
+      box.append(b);
+    }
+    $('foundNote').textContent = list.length ? 'Pick the Main computer, or type its address.' : $('foundNote').textContent;
+  });
+  $('logs').onclick = () => api.openLogs();
+  $('quit').onclick = () => api.quit();
+</script>
+</body>
+</html>

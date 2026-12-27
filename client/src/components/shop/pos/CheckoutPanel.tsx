@@ -1,4 +1,5 @@
 import React, { useState, forwardRef, useImperativeHandle, useCallback } from 'react';
+import { useSaveBlocked } from '../../shell/reachability';
 import { usePOS } from '../../../context/POSContext';
 import { ICONS, CURRENCY } from '../../../constants';
 import { POSPaymentMethod } from '../../../types/pos';
@@ -16,6 +17,7 @@ import type { CheckoutPanelHandle } from './usePosKeyboard';
 import { BadgeCheck } from 'lucide-react';
 
 const CheckoutPanel = forwardRef<CheckoutPanelHandle>(function CheckoutPanel(_, ref) {
+    const saveBlocked = useSaveBlocked();
     const {
         subtotal,
         taxTotal,
@@ -101,6 +103,7 @@ const CheckoutPanel = forwardRef<CheckoutPanelHandle>(function CheckoutPanel(_, 
         !isKhata && tenderNum > grandTotal ? Math.max(0, tenderNum - grandTotal) : 0;
 
     const handleComplete = useCallback(async () => {
+        if (saveBlocked) { showAppToast(saveBlocked, 'error'); return; }
         if (isProcessing) return;
         setIsProcessing(true);
         try {
@@ -157,6 +160,7 @@ const CheckoutPanel = forwardRef<CheckoutPanelHandle>(function CheckoutPanel(_, 
             setIsProcessing(false);
         }
     }, [
+        saveBlocked,
         isProcessing,
         tenderAmount,
         grandTotal,
@@ -581,7 +585,9 @@ const CheckoutPanel = forwardRef<CheckoutPanelHandle>(function CheckoutPanel(_, 
                                 <button
                                     type="button"
                                     id="pos-complete-sale-btn"
+                                    title={saveBlocked ?? undefined}
                                     disabled={
+                                        !!saveBlocked ||
                                         isProcessing ||
                                         (!isKhata && parseFloat(tenderAmount) < grandTotal) ||
                                         khataRequiresCustomer ||

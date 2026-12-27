@@ -1,3 +1,4 @@
+import {hybrid} from '../lib/hybrid';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { getRiderStreamUrl, riderApi, type RiderProfile } from '../api';
 import { useRider } from './RiderContext';
@@ -81,6 +82,7 @@ export function RiderWorkProvider({ children }: { children: React.ReactNode }) {
       seenDeliveryIdsRef.current = new Set();
       return;
     }
+    if (hybrid()) return; // The Hybrid poll seeds and updates this set atomically.
     riderApi
       .getOrders({ bucket: 'assigned', limit: 50, offset: 0 })
       .then((res) => {
@@ -96,6 +98,31 @@ export function RiderWorkProvider({ children }: { children: React.ReactNode }) {
   }, [token]);
 
   useEffect(() => {
+    seenDeliveryIdsRef.current.clear();
+    setNewOrderPopup(null);
+    if (token && hybrid()) {
+      let live=true, previous='', busy=false;
+      const poll=async()=>{
+        if(busy)return;
+        busy=true;
+        try{
+          const data=await riderApi.getOrders();
+          if(!live)return;
+          const value=JSON.stringify(data.orders);
+          if(value!==previous){previous=value;bumpDeliveryFeed()}
+          const next=data.orders.find(d=>d.delivery_status==='ASSIGNED'&&!d.accepted_at&&!seenDeliveryIdsRef.current.has(d.delivery_order_id));
+          if(next&&navigator.onLine){
+            seenDeliveryIdsRef.current.add(next.delivery_order_id);
+            setNewOrderPopup({orderId:next.order_id,orderNumber:next.order_number,distanceKm:null});
+          }
+        }catch{/* a later refresh reconciles saved reports */}
+        finally{busy=false}
+      };
+      void poll();
+      const timer=window.setInterval(poll,5000);
+      window.addEventListener('online',poll);
+      return ()=>{live=false;window.clearInterval(timer);window.removeEventListener('online',poll)};
+    }
     const url = getRiderStreamUrl();
     if (!token || !url.includes('access_token=')) return;
 

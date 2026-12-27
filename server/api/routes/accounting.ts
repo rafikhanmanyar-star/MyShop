@@ -1,12 +1,16 @@
+import { notificationStream } from '../notificationStream.js';
+import { editionRouter } from '../editionRouter.js';
+import { idempotent } from '../../services/idempotency.js';
 import express from 'express';
 import { getAccountingService } from '../../services/accountingService.js';
 import { getCoaSeedService } from '../../services/coaSeedService.js';
 import { getDailyReportService } from '../../services/dailyReportService.js';
 import { getDatabaseService } from '../../services/databaseService.js';
 import { checkRole } from '../../middleware/roleMiddleware.js';
+import { errorBody } from '../../services/corrections/types.js';
 import { tenantTodayYmd } from '../../utils/shopTimezone.js';
 
-const router = express.Router();
+const router = editionRouter('shop/accounting');
 
 console.log('✅ Accounting router initialized');
 
@@ -17,6 +21,28 @@ router.get('/accounts', checkRole(['admin', 'accountant']), async (req: any, res
         res.json(accounts);
     } catch (error: any) {
         console.error('❌ Error fetching accounting accounts:', error);
+        res.status(500).json({ error: error.message });
+    }
+});
+
+// --- Pay-from candidates (POS / expenses / supplier payments) ---
+// Cashiers need to pick the cash/bank account a sale is received into, but must not read the full
+// chart or balances. This returns only Asset accounts with the fields the client-side
+// `filterPayFromChartAccounts` needs (no balances), so every role gets the same pay-from list.
+import {allowedFund,fundingPredicate} from '../../services/fundingGuard.js';
+router.get('/pay-from-accounts', checkRole(['admin', 'accountant', 'pos_cashier']), async (req: any, res) => {
+    try {
+        const rows = await getDatabaseService().query(
+            `SELECT a.id,a.name,a.code,a.type,a.level,a.is_active,a.parent_account_id,
+                    b.id AS funding_id,b.account_type AS funding_type
+               FROM (SELECT * FROM accounts WHERE tenant_id = $1 AND type = 'Asset') a
+               JOIN shop_bank_accounts b ON ${fundingPredicate}
+              ORDER BY a.code,a.id`,
+            [req.tenantId]
+        );
+        res.json(rows.filter((a:any)=>allowedFund(req.tenantId,a.code,req.app.locals.hybridAccountRoles)));
+    } catch (error: any) {
+        console.error('❌ Error fetching pay-from accounts:', error);
         res.status(500).json({ error: error.message });
     }
 });
@@ -64,6 +90,19 @@ router.put('/accounts/:id', checkRole(['admin', 'accountant']), async (req: any,
     }
 });
 
+// UAT25 MD-03: approve an additional expense head, or withdraw an approval (owner or accountant, note required, audited).
+router.post('/accounts/:id/expense-approval', checkRole(['admin', 'accountant']), async (req: any, res) => {
+    try {
+        const { setExpenseApproval } = await import('../../services/standardPosting.js');
+        const out = await setExpenseApproval(getDatabaseService(), req.tenantId, req.params.id,
+            { approve: req.body?.approve === true, note: req.body?.note },
+            { id: req.user?.userId, name: req.user?.username, role: req.userRole });
+        res.json(out);
+    } catch (error: any) {
+        res.status(error.statusCode || 500).json({ error: error.message, ...(error.code ? { code: error.code } : {}) });
+    }
+});
+
 // --- Delete Account (Chart of Accounts) ---
 router.delete('/accounts/:id', checkRole(['admin', 'accountant']), async (req: any, res) => {
     try {
@@ -80,7 +119,7 @@ router.delete('/accounts/:id', checkRole(['admin', 'accountant']), async (req: a
     }
 });
 
-const SOURCE_MODULES = new Set(['POS', 'MobileApp', 'Manual']);
+const SOURCE_MODULES = new Set(['POS', 'MobileApp', 'Manual','Hybrid']);
 
 // --- Journal Entries with Ledger Lines ---
 // Without `page`: returns a plain array (legacy; cache/offline sync).
@@ -108,6 +147,7 @@ router.get('/journal-entries', checkRole(['admin', 'accountant']), async (req: a
                 offset,
                 search,
                 sourceModule,
+                accountId:typeof req.query.accountId==='string'?req.query.accountId:undefined,
                 dateFrom,
                 dateTo,
             });
@@ -123,11 +163,15 @@ router.get('/journal-entries', checkRole(['admin', 'accountant']), async (req: a
 });
 
 // --- Post Manual Journal Entry ---
-router.post('/journal-entries', checkRole(['admin', 'accountant']), async (req: any, res) => {
+router.post('/journal-entries', checkRole(['admin', 'accountant']), idempotent('journal_entry.create'), async (req: any, res) => {
     try {
         const result = await getAccountingService().postManualJournalEntry(req.tenantId, req.body);
         res.status(201).json(result);
     } catch (error: any) {
+        const status = error.statusCode || 500;
+        if (status !== 500) {
+            return res.status(status).json(errorBody(error));
+        }
         console.error('❌ Error posting journal entry:', error);
         res.status(500).json({ error: error.message });
     }
@@ -142,7 +186,7 @@ router.put('/journal-entries/:id', checkRole(['admin']), async (req: any, res) =
     } catch (error: any) {
         const status = error.statusCode || 500;
         if (status !== 500) {
-            return res.status(status).json({ error: error.message });
+            return res.status(status).json(errorBody(error));
         }
         console.error('❌ Error updating journal entry:', error);
         res.status(500).json({ error: error.message });
@@ -158,7 +202,7 @@ router.delete('/journal-entries/:id', checkRole(['admin']), async (req: any, res
     } catch (error: any) {
         const status = error.statusCode || 500;
         if (status !== 500) {
-            return res.status(status).json({ error: error.message });
+            return res.status(status).json(errorBody(error));
         }
         console.error('❌ Error deleting journal entry:', error);
         res.status(500).json({ error: error.message });
@@ -179,7 +223,7 @@ router.get('/summary', checkRole(['admin', 'accountant']), async (req: any, res)
 // --- Bank Balances ---
 router.get('/bank-balances', checkRole(['admin', 'accountant']), async (req: any, res) => {
     try {
-        const balances = await getAccountingService().getBankBalances(req.tenantId);
+        const balances = await getAccountingService().getBankBalances(req.tenantId,req.app.locals.hybridAccountRoles);
         res.json(balances);
     } catch (error: any) {
         console.error('❌ Error fetching bank balances:', error);
@@ -310,58 +354,36 @@ router.post('/seed-coa', checkRole(['admin']), async (req: any, res) => {
     }
 });
 
-// --- Clear all transactions (admin only; keeps settings, accounts, users, vendors) ---
-router.post('/clear-transactions', checkRole(['admin']), async (req: any, res) => {
-    try {
-        await getAccountingService().clearAllTransactions(req.tenantId);
-        res.json({ success: true, message: 'All transactions have been cleared.' });
-    } catch (error: any) {
-        console.error('❌ Error clearing transactions:', error);
-        res.status(500).json({ error: error.message });
-    }
+// --- Clear all transactions: DISABLED (WP-10 decision 10) ---
+// accountingService.clearAllTransactions hard-deletes sales, purchases, expenses, journals and
+// payments with no backup, re-authentication or audit record. It stays unavailable until a
+// verified backup (WP-12), owner re-authentication, server enforcement and an audit record exist.
+router.post('/clear-transactions', checkRole(['admin']), (_req: any, res) => {
+    res.status(409).json({
+        error: 'Clear all transactions is unavailable',
+        code: 'clear_transactions_unavailable',
+        message: 'Unavailable until a verified backup, owner re-authentication, server enforcement and an audit record are in place.',
+    });
 });
 
 // --- Daily report (POS + mobile + inventory + expenses + products) — real-time via SSE /reports/daily/stream ---
 router.get('/reports/daily/stream', checkRole(['admin', 'accountant']), async (req: any, res) => {
-    const tenantId = req.tenantId;
-    res.writeHead(200, {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        'Connection': 'keep-alive',
-        'X-Accel-Buffering': 'no',
-    });
-    res.write(`data: ${JSON.stringify({ type: 'connected', tenantId })}\n\n`);
-    const heartbeat = setInterval(() => {
-        res.write(`data: ${JSON.stringify({ type: 'heartbeat', timestamp: new Date().toISOString() })}\n\n`);
-    }, 30000);
-    const db = getDatabaseService();
-    const pool = db.getPool();
-    let pgClient: any = null;
-    if (pool) {
-        try {
-            pgClient = await pool.connect();
-            await pgClient.query('LISTEN daily_report_updated');
-            pgClient.on('notification', (msg: any) => {
-                try {
-                    const payload = JSON.parse(msg.payload);
-                    if (payload.tenantId === tenantId) {
-                        res.write(`data: ${JSON.stringify({ type: payload.type || 'daily_report_updated', ...payload })}\n\n`);
-                    }
-                } catch (err) {
-                    console.error('SSE daily_report parse error:', err);
-                }
-            });
-        } catch (err) {
-            console.error('SSE daily_report LISTEN error:', err);
-        }
-    }
-    req.on('close', () => {
-        clearInterval(heartbeat);
-        if (pgClient) {
-            pgClient.query('UNLISTEN daily_report_updated').catch(() => { });
-            pgClient.release();
-        }
-    });
+  const tenantId = req.tenantId;
+  return notificationStream(req, res, {
+    pool: () => getDatabaseService().getPool(),
+    connected: { tenantId },
+    channels: ['daily_report_updated'],
+    receive(msg, send) {
+      try {
+          const payload = JSON.parse(msg.payload ?? '');
+          if (payload.tenantId === tenantId) {
+              send({ type: payload.type || 'daily_report_updated', ...payload });
+          }
+      } catch (err) {
+          console.error('SSE daily_report parse error:', err);
+      }
+    },
+  });
 });
 
 router.get('/reports/daily/summary', checkRole(['admin', 'accountant']), async (req: any, res) => {

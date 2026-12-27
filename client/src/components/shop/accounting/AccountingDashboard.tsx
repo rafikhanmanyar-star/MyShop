@@ -241,13 +241,14 @@ const CashBankBalancesPanel: React.FC<{
                 chartAccountId: String(acc.chart_account_id || acc.id),
                 name: String(acc.name || acc.chart_name || 'Account'),
                 code: String(acc.code || '—'),
-                accountType: String(acc.account_type || 'Bank'),
+                accountType: String(acc.account_type || 'Unclassified'),
+                available: acc.available !== false,
                 balance: parseFloat(acc.balance) || 0,
             })),
         [bankAccounts]
     );
 
-    const totalBalance = useMemo(() => rows.reduce((s, r) => s + r.balance, 0), [rows]);
+    const totalBalance = useMemo(() => rows.reduce((s, r) => s + (r.available?r.balance:0), 0), [rows]);
 
     return (
         <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm dark:border-slate-700 dark:bg-slate-900/50">
@@ -255,9 +256,9 @@ const CashBankBalancesPanel: React.FC<{
                 {React.cloneElement(ICONS.building as React.ReactElement<any>, { width: 18, height: 18, className: 'text-slate-600 dark:text-slate-300' })}
                 <h3 className="text-[11px] font-bold uppercase tracking-[0.12em] text-slate-600 dark:text-slate-300">Cash & Bank Balances</h3>
             </div>
-            {rows.length === 0 ? (
+            {bankAccounts.some(b=>b.cached)?<p role="status">Offline or unavailable · Refresh before relying on cash balances.</p>:rows.length === 0 ? (
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                    No cash or bank accounts in Chart of Accounts. Add Asset accounts (Cash, HBL, NayaPay, etc.) in Settings → Chart of Accounts.
+                    Balances unavailable or no linked accounts.
                 </p>
             ) : (
                 <table className="w-full text-left text-xs">
@@ -278,7 +279,7 @@ const CashBankBalancesPanel: React.FC<{
                                 <td className="py-2 pr-2 font-sans">
                                     <p className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">{row.name}</p>
                                     <p className="text-[10px] text-slate-500 dark:text-slate-400">
-                                        {row.code} · {row.accountType}
+                                        {row.code} · {row.accountType}{!row.available?' · Excluded from available cash':''}
                                     </p>
                                 </td>
                                 <td className="py-2 text-right text-[11px] font-bold text-[#0f172a] dark:text-white">
@@ -289,7 +290,7 @@ const CashBankBalancesPanel: React.FC<{
                     </tbody>
                     <tfoot>
                         <tr>
-                            <td className="pt-3 text-[11px] font-bold text-[#0f172a] dark:text-white">Total cash & bank</td>
+                            <td className="pt-3 text-[11px] font-bold text-[#0f172a] dark:text-white">Available cash & bank</td>
                             <td className="pt-3 text-right font-mono text-[11px] font-bold text-[#0f172a] dark:text-white">
                                 {fmtMoney(totalBalance)}
                             </td>
@@ -417,9 +418,8 @@ const AccountingDashboard: React.FC<AccountingDashboardProps> = ({
         // Live inventory valuation (stock × cost) — the GL Merchandise Inventory account misses
         // opening stock / manual adjustments, so use the real valuation. Falls back to the GL
         // balance if valuation is unavailable.
-        const invBal = (Number(inventoryValuation) || 0) > 0
-            ? Number(inventoryValuation)
-            : inventoryAssetBalance(accounts);
+        // uat.30 N-4: inventory as booked (11301), like the balance sheet and the totals it foots to.
+        const invBal = inventoryAssetBalance(accounts);
         const apRaw = tradePayablesBalance(accounts);
         const listedAssetsSum = arBal + prepaidBal + invBal;
         // totalAssets already includes the reclassified advances (server-side), so this foots.

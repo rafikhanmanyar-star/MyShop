@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useToast } from '../ui/Toast';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useVoiceOrders } from '../../context/VoiceOrdersContext';
 import { voiceOrdersApi, VoiceOrder } from '../../services/voiceOrdersApi';
@@ -25,27 +26,62 @@ const STATUS_CONFIG: Record<string, { label: string; color: string }> = {
 
 const FILTERS = ['All', 'Pending', 'Received', 'Preparing', 'InvoiceCreated', 'Accepted', 'OutForDelivery'];
 
-export function VoiceOrderSettingsPanel({ onBack }: { onBack?: () => void }) {
+/** Lets Settings see unsaved changes in a panel that saves with its own button (WP-10 unsaved guard, Ctrl+S). */
+export interface PanelFormState {
+    dirty: boolean;
+    saving: boolean;
+    submit: () => Promise<boolean>;
+    discard: () => void;
+}
+
+export function VoiceOrderSettingsPanel({ onBack, onFormState }: { onBack?: () => void; onFormState?: (s: PanelFormState) => void }) {
+    const toast = useToast();
     const [settings, setSettings] = useState<any>(null);
+    const [loaded, setLoaded] = useState<any>(null);
     const [saving, setSaving] = useState(false);
     const [apiKey, setApiKey] = useState('');
 
     useEffect(() => {
-        voiceOrdersApi.getSettings().then(setSettings).catch(() => {});
+        voiceOrdersApi.getSettings().then((s) => {
+            setSettings(s);
+            setLoaded(s);
+        }).catch(() => {});
     }, []);
 
-    const save = async () => {
+    const save = async (): Promise<boolean> => {
         setSaving(true);
         try {
             const patch: Record<string, unknown> = { ...settings };
             if (apiKey.trim()) patch.transcription_api_key = apiKey.trim();
             const updated = await voiceOrdersApi.updateSettings(patch);
             setSettings(updated);
+            setLoaded(updated);
             setApiKey('');
+            toast.success('Voice settings saved');
+            return true;
+        } catch (e: any) {
+            // WP-10: this used to fail silently.
+            toast.error(e?.message || 'Could not save the voice settings');
+            return false;
         } finally {
             setSaving(false);
         }
     };
+
+    const dirty = !!apiKey.trim() || (!!settings && !!loaded && JSON.stringify(settings) !== JSON.stringify(loaded));
+    const saveRef = useRef(save);
+    saveRef.current = save;
+    useEffect(() => {
+        onFormState?.({
+            dirty,
+            saving,
+            submit: () => saveRef.current(),
+            discard: () => {
+                setSettings(loaded);
+                setApiKey('');
+            },
+        });
+    }, [dirty, saving, loaded, onFormState]);
 
     if (!settings) return <p className="text-sm text-muted-foreground">Loading voice settings…</p>;
 

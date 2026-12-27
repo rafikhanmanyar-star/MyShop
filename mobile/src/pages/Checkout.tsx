@@ -1,3 +1,8 @@
+import { validPoint } from '../../../server/shared/deliveryArea';
+import {hybridAmount} from '../../../server/shared/hybridAmount';
+import {hybrid} from '../services/channel'
+import {cartId,submit,catalogue} from '../services/bridge'
+import {workOwner} from '../services/mobileSession'
 import { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
@@ -40,7 +45,20 @@ function defaultScheduledLocalInput(): string {
 
 export default function Checkout() {
     const { shopSlug } = useParams();
+    const bridged=hybrid(shopSlug)
+    const [basket]=useState(()=>bridged&&shopSlug?cartId(shopSlug):'')
+    const [ready,setReady]=useState(!bridged)
+    useEffect(()=>{
+        if(!bridged||!shopSlug)return
+        let active=true
+        const refresh=()=>catalogue(shopSlug).then(v=>{if(active)setReady(v.ordering&&v.inventoryCurrent)}).catch(()=>{if(active)setReady(false)})
+        void refresh()
+        const timer=setInterval(refresh,10000)
+        return ()=>{active=false;clearInterval(timer)}
+    },[bridged,shopSlug])
     const navigate = useNavigate();
+    /** Set once the order is placed: the cart is cleared then, and the empty-cart redirect must not replace the confirmation page. */
+    const placedRef = useRef(false);
     const { state, dispatch, cartTotal, cartTax, showToast, refreshLoyalty } = useApp();
     const online = useOnline();
 
@@ -70,12 +88,17 @@ export default function Checkout() {
 
     const parseCoord = (v: unknown): number | null => {
         if (v == null) return null;
-        const n = parseFloat(String(v));
+        if (typeof v !== 'number' && (typeof v !== 'string' || !v.trim())) return null;
+        const n = Number(v);
         return Number.isFinite(n) ? n : null;
     };
 
     /** Home delivery only: false if pin is outside branch radius (toast shown). Self collection skips this. */
     const checkDeliveryPinAllowed = (lat: number, lng: number): boolean => {
+        if (!validPoint(lat, lng)) {
+            showToast('Please choose a valid location.');
+            return false;
+        }
         if (paymentMethod === 'SelfCollection') {
             setRangeValidation(null);
             return true;
@@ -162,8 +185,10 @@ export default function Checkout() {
                     ].filter(Boolean);
                     const defaultAddr = parts.join(', ').trim();
                     permanentAddressRef.current = defaultAddr;
-                    const plat = parseCoord(profile.lat);
-                    const plng = parseCoord(profile.lng);
+                    const lat = parseCoord(profile.lat);
+                    const lng = parseCoord(profile.lng);
+                    const plat = validPoint(lat, lng) ? lat : null;
+                    const plng = validPoint(lat, lng) ? lng : null;
                     permanentLatRef.current = plat;
                     permanentLngRef.current = plng;
                     if (deliveryAddressTypeRef.current === 'permanent') {
@@ -220,12 +245,17 @@ export default function Checkout() {
         return `Self collection — ${branch}.${loc}`.trim();
     };
 
+    const locationAttempt = useRef(0);
     const clearDeliveryPin = () => {
         setDeliveryLat(null);
         setDeliveryLng(null);
     };
 
     const setDeliveryAddressTypeChoice = (choice: DeliveryAddressChoice, opts?: { skipReset?: boolean }) => {
+        locationAttempt.current++;
+        setRangeValidation(null);
+        setLocationError(null);
+        setGpsDisabled(false);
         deliveryAddressTypeRef.current = choice;
         setDeliveryAddressType(choice);
         if (choice === 'permanent') {
@@ -241,15 +271,18 @@ export default function Checkout() {
     };
 
     const handleUseGps = async () => {
+        const attempt = ++locationAttempt.current;
         setLocating(true);
         setLocationError(null);
         setGpsDisabled(false);
         try {
-            const pos = await getCurrentGeoPosition();
-            if (!checkDeliveryPinAllowed(pos.latitude, pos.longitude)) return;
+            // An explicit GPS request must not reuse a previous destination at the radius boundary.
+            const pos = await getCurrentGeoPosition({ maximumAge: 0 });
+            if (attempt !== locationAttempt.current || !checkDeliveryPinAllowed(pos.latitude, pos.longitude)) return;
             setDeliveryLat(pos.latitude);
             setDeliveryLng(pos.longitude);
-            const approx = await reverseGeocodeApprox(pos.latitude, pos.longitude);
+            const approx = bridged ? null : await reverseGeocodeApprox(pos.latitude, pos.longitude);
+            if (attempt !== locationAttempt.current) return;
             const nextAddr =
                 approx ||
                 address.trim() ||
@@ -260,6 +293,7 @@ export default function Checkout() {
                 await persistPermanentToProfile(nextAddr, pos.latitude, pos.longitude);
             }
         } catch (e: unknown) {
+            if (attempt !== locationAttempt.current) return;
             const msg = e instanceof Error ? e.message : 'Could not get location';
             setLocationError(msg);
             const disabled = (e as Error & { locationServicesDisabled?: boolean }).locationServicesDisabled === true;
@@ -272,10 +306,14 @@ export default function Checkout() {
 
     const handleMapLocationConfirm = (lat: number, lng: number) => {
         if (!checkDeliveryPinAllowed(lat, lng)) return;
+        const attempt = ++locationAttempt.current;
+        setLocationError(null);
+        setGpsDisabled(false);
         setDeliveryLat(lat);
         setDeliveryLng(lng);
         void (async () => {
-            const approx = await reverseGeocodeApprox(lat, lng);
+            const approx = bridged ? null : await reverseGeocodeApprox(lat, lng);
+            if (attempt !== locationAttempt.current) return;
             const nextAddr =
                 approx ||
                 address.trim() ||
@@ -295,18 +333,18 @@ export default function Checkout() {
                 showToast('Please enter your delivery address');
                 return;
             }
-            if (
+            if (!bridged && (
                 deliveryLat == null ||
                 deliveryLng == null ||
                 !Number.isFinite(deliveryLat) ||
                 !Number.isFinite(deliveryLng)
-            ) {
+            )) {
                 showToast(
                     'Delivery location is required. Enable GPS or pick your location on the map.'
                 );
                 return;
             }
-            if (!checkDeliveryPinAllowed(deliveryLat, deliveryLng)) return;
+            if (deliveryLat!=null&&deliveryLng!=null&&!checkDeliveryPinAllowed(deliveryLat, deliveryLng)) return;
             if (scheduleDelivery) {
                 if (!scheduleLocal.trim()) {
                     showToast('Please choose a date and time for scheduled delivery');
@@ -350,8 +388,11 @@ export default function Checkout() {
             const idempotencyKey = `order_${state.customerId ?? 'guest'}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
             const deliveryAddress = isPickup ? selfCollectionAddress() : address.trim();
             const payload = {
-                items: state.cart.map(i => ({ productId: i.productId, quantity: i.quantity })),
-                offerBundles: state.offerBundles.map(o => ({ offerId: o.offerId, quantity: o.quantity })),
+                items: [
+                    ...state.cart.map(i => ({ productId: i.productId, quantity: i.quantity, ...(bridged?{revision:i.hybridQuote?.revision}:{}) })),
+                    ...(bridged?state.offerBundles.map(o=>({productId:o.offerId,quantity:o.quantity,revision:o.hybridQuote?.revision})):[]),
+                ],
+                offerBundles: bridged ? [] : state.offerBundles.map(o => ({ offerId: o.offerId, quantity: o.quantity })),
                 deliveryAddress,
                 deliveryNotes: notes || undefined,
                 paymentMethod,
@@ -372,9 +413,12 @@ export default function Checkout() {
                     : {}),
             };
 
-            const result = await placeOrderOfflineFirst(shopSlug!, payload);
+            if(bridged && actualDelivery)throw Error('This shop requires a delivery fee. Checkout is unavailable.')
+            const result:Awaited<ReturnType<typeof placeOrderOfflineFirst>> = bridged ? {synced:true,orderId:await submit(shopSlug!,payload,grandTotal,basket)} : await placeOrderOfflineFirst(shopSlug!, payload);
 
             if (result.synced && result.orderId) {
+                if(bridged)localStorage.removeItem('hybrid-basket:'+workOwner(shopSlug!))
+                placedRef.current = true;
                 dispatch({ type: 'CLEAR_CART' });
                 void refreshLoyalty({ force: true });
                 const q =
@@ -385,6 +429,7 @@ export default function Checkout() {
                           : '';
                 navigate(`/${shopSlug}/order-confirmed/${result.orderId}${q}`, { replace: true });
             } else if (result.localId) {
+                placedRef.current = true;
                 dispatch({ type: 'CLEAR_CART' });
                 showToast('Order saved. We\'ll send it when you\'re back online.');
                 navigate(`/${shopSlug}`, { replace: true });
@@ -404,7 +449,7 @@ export default function Checkout() {
         Number.isFinite(deliveryLat) &&
         Number.isFinite(deliveryLng);
 
-    const canSubmit = isPickup || (address.trim().length > 0 && hasDeliveryPin);
+    const canSubmit = bridged ? online && ready && address.trim().length>=5 && !actualDelivery : isPickup || (address.trim().length > 0 && hasDeliveryPin);
 
     const needsFirstTimeMap =
         !isPickup && deliveryAddressType === 'permanent' && !hasDeliveryPin;
@@ -414,6 +459,7 @@ export default function Checkout() {
         deliveryAddressType === 'permanent' && hasDeliveryPin;
 
     if (state.cart.length === 0 && state.offerBundles.length === 0) {
+        if (placedRef.current) return null;
         navigate(`/${shopSlug}/cart`, { replace: true });
         return null;
     }
@@ -428,7 +474,7 @@ export default function Checkout() {
     });
 
     return (
-        <div className="page slide-up">
+        <div className="page page--checkout slide-up" style={{paddingBottom:"calc(104px + env(safe-area-inset-bottom, 0px))"}}>
             <div className="page-header">
                 <button onClick={() => navigate(-1)} style={{
                     width: 36, height: 36, borderRadius: '50%',
@@ -441,7 +487,7 @@ export default function Checkout() {
 
             {/* Payment / fulfillment — choose before address so copy matches */}
             <div style={{
-                background: 'white', borderRadius: 'var(--radius-lg)',
+                background: 'var(--bg-card)',color:'var(--text)', borderRadius: 'var(--radius-lg)',
                 border: '1px solid var(--border-light)', padding: 16, marginBottom: 16,
             }}>
                 <h3 style={{ fontSize: 15, fontWeight: 700, marginBottom: 12 }}>💳 How do you want to receive your order?</h3>
@@ -463,6 +509,7 @@ export default function Checkout() {
                             </div>
                         </div>
                     </button>
+                    {bridged ? <p style={{fontSize:13}}>This shop accepts immediate delivery orders with cash on delivery only.</p> : <>
                     <button type="button" onClick={() => setPaymentMethod('EasypaisaJazzcashOnline')} style={optionCard(paymentMethod === 'EasypaisaJazzcashOnline')}>
                         <div style={{
                             width: 20, height: 20, borderRadius: '50%', flexShrink: 0,
@@ -497,12 +544,13 @@ export default function Checkout() {
                             </div>
                         </div>
                     </button>
+                    </>}
                 </div>
             </div>
 
             {isPickup ? (
                 <div style={{
-                    background: 'white', borderRadius: 'var(--radius-lg)',
+                    background: 'var(--bg-card)',color:'var(--text)', borderRadius: 'var(--radius-lg)',
                     border: '1px solid var(--border-light)', padding: 16, marginBottom: 16,
                 }}>
                     <h3 style={{ fontSize: 15, fontWeight: 700, marginBottom: 8 }}>🏪 Pickup</h3>
@@ -530,7 +578,7 @@ export default function Checkout() {
                 </div>
             ) : (
                 <div style={{
-                    background: 'white', borderRadius: 'var(--radius-lg)',
+                    background: 'var(--bg-card)',color:'var(--text)', borderRadius: 'var(--radius-lg)',
                     border: '1px solid var(--border-light)', padding: 16, marginBottom: 16,
                 }}>
                     <h3 style={{ fontSize: 15, fontWeight: 700, marginBottom: 12 }}>📍 Delivery Address</h3>
@@ -553,7 +601,7 @@ export default function Checkout() {
                             <div>
                                 <div style={{ fontWeight: 600, fontSize: 14 }}>My saved home</div>
                                 <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
-                                    We use the address and map pin from your account. To deliver somewhere else for this order only, select Different location.
+                                    Use your saved address and any saved map pin. For another address on this order only, select Different location.
                                 </div>
                             </div>
                         </button>
@@ -629,7 +677,7 @@ export default function Checkout() {
                                 lineHeight: 1.45,
                             }}
                         >
-                            Welcome! Pick your home location on the map or with GPS so we can deliver to the right place. We&apos;ll save it for next time.
+                            {address.trim() ? 'Address entered. No home pin saved.' : 'No home pin saved.'} Use GPS or the map to save your home pin.
                         </p>
                     )}
 
@@ -649,7 +697,7 @@ export default function Checkout() {
                         {deliveryAddressType === 'permanent'
                             ? hasDeliveryPin
                                 ? 'Delivery uses the map pin saved on your account. For another place this order, choose Different location, then use GPS or the map.'
-                                : 'A map pin is required for delivery. Use GPS or the map to set your home; we will save it on your account.'
+                                : bridged ? 'A home pin helps the rider find your address.' : 'A map pin is required for delivery.'
                             : 'Use GPS or the map to set the delivery pin for this order. You can adjust the address text if needed.'}
                     </p>
 
@@ -747,7 +795,7 @@ export default function Checkout() {
                         />
                     </div>
 
-                    <div
+                    {!bridged && <div
                         style={{
                             marginTop: 16,
                             paddingTop: 16,
@@ -766,7 +814,7 @@ export default function Checkout() {
                         >
                             <input
                                 type="checkbox"
-                                checked={scheduleDelivery}
+                                disabled={bridged} checked={scheduleDelivery}
                                 onChange={(e) => {
                                     const on = e.target.checked;
                                     setScheduleDelivery(on);
@@ -808,17 +856,23 @@ export default function Checkout() {
                                 </p>
                             </div>
                         ) : null}
-                    </div>
+                    </div>}
                 </div>
             )}
 
             {/* Order Summary */}
             <div style={{
-                background: 'white', borderRadius: 'var(--radius-lg)',
+                background: 'var(--bg-card)',color:'var(--text)', borderRadius: 'var(--radius-lg)',
                 border: '1px solid var(--border-light)', padding: 16, marginBottom: 16,
             }}>
                 <h3 style={{ fontSize: 15, fontWeight: 700, marginBottom: 12 }}>🧾 Order Summary</h3>
 
+                {bridged && state.offerBundles.map(o => (
+                    <div className="summary-row" key={o.offerId}>
+                        <span>{o.title} × {o.quantity}</span>
+                        <span>{formatPrice(o.hybridQuote ? hybridAmount(o.hybridQuote,o.quantity).amount/100 : o.merchandisePerBundle*o.quantity)}</span>
+                    </div>
+                ))}
                 {state.cart.map(item => (
                     <div key={item.productId} style={{
                         display: 'flex', justifyContent: 'space-between', padding: '6px 0',
@@ -880,12 +934,13 @@ export default function Checkout() {
                     </p>
                 ) : state.settings?.estimated_delivery_minutes ? (
                     <p style={{ textAlign: 'center', fontSize: 13, color: 'var(--text-muted)', marginBottom: 16 }}>
-                        🕐 Typical delivery in about {state.settings.estimated_delivery_minutes} minutes (not a guaranteed slot unless you schedule above)
+                        🕐 Typical delivery in about {state.settings.estimated_delivery_minutes} minutes {bridged ? '(estimate only)' : '(not a guaranteed slot unless you schedule above)'}
                     </p>
                 ) : null)}
 
             {/* Place Order */}
-            {!online && (
+            {bridged&&<p role="status">{!ready||!online?'Online ordering is temporarily unavailable. Your shopping cart has been saved. Please try again shortly.':actualDelivery?'Delivery fee posting is unavailable. Your cart is saved.':'Cash on delivery only. The shop must confirm your order.'}</p>}
+            {!bridged && !online && (
                 <p style={{ fontSize: 13, color: 'var(--text-muted)', marginBottom: 12, textAlign: 'center' }}>
                     Order will be saved and sent when you're back online.
                 </p>
@@ -917,6 +972,8 @@ export default function Checkout() {
             )}
             {!isPickup && !useGoogleMaps && (
                 <OsmMapPickerModal
+                    branchLat={state.shop?.delivery_area?.branch_latitude}
+                    branchLng={state.shop?.delivery_area?.branch_longitude}
                     open={mapOpen}
                     initialLat={deliveryLat}
                     initialLng={deliveryLng}

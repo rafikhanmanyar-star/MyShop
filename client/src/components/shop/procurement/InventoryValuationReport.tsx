@@ -1,4 +1,5 @@
-import React, { useMemo, useState, useCallback, useEffect } from 'react';
+import {useRegister,printRegister} from '../../reports/RegisterControls'
+import React, { useMemo, useState } from 'react';
 import {
   Bell,
   Calendar,
@@ -8,7 +9,6 @@ import {
   Package,
   Search,
   Settings,
-  TrendingUp,
   Wallet,
 } from 'lucide-react';
 import { PieChart, Pie, Cell, ResponsiveContainer } from 'recharts';
@@ -40,10 +40,13 @@ function formatCompactBar(n: number): string {
   return `${CURRENCY}${n.toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
 }
 
-function stockStatusLabel(item: ValItem): { label: string; pillClass: string } {
-  const rp = Math.max(1, Number(item.reorder_point ?? 10) || 10);
-  const q = Number(item.quantity_on_hand) || 0;
-  if (q <= rp) {
+export function stockStatusLabel(item: ValItem): { label: string; pillClass: string } {
+  const rp = item.reorder_point == null ? NaN : Number(item.reorder_point);
+  const q = item.quantity_on_hand == null ? NaN : Number(item.quantity_on_hand);
+  if (!Number.isFinite(rp) || !Number.isFinite(q)) {
+    return { label: 'UNAVAILABLE', pillClass: 'bg-surface-2 text-fg-subtle' };
+  }
+  if (q < rp) {
     return {
       label: 'LOW STOCK',
       pillClass:
@@ -69,7 +72,7 @@ const DONUT_TRACK = '#e2e8f0';
 
 export type InventoryValuationReportProps = {
   data: { items?: ValItem[]; totalValue?: number };
-  onExportCsv: () => void;
+  onExportCsv: (rows: ValItem[]) => void;
   onNewBill?: () => void;
   onManualReconcile?: () => void;
 };
@@ -81,29 +84,12 @@ export default function InventoryValuationReport({
   onManualReconcile,
 }: InventoryValuationReportProps) {
   const [search, setSearch] = useState('');
-  const [page, setPage] = useState(0);
-  const pageSize = 10;
+
 
   const items = Array.isArray(data.items) ? data.items : [];
   const totalValue = Number(data.totalValue ?? 0);
 
-  const [trendPct, setTrendPct] = useState<number | null>(null);
-  const [lastRun, setLastRun] = useState(() => new Date());
-
-  useEffect(() => {
-    setLastRun(new Date());
-    const k = 'inv_valuation_total_snapshot';
-    try {
-      const prev = localStorage.getItem(k);
-      if (prev != null && totalValue > 0) {
-        const p = parseFloat(prev);
-        if (p > 0) setTrendPct(((totalValue - p) / p) * 100);
-      }
-      localStorage.setItem(k, String(totalValue));
-    } catch {
-      setTrendPct(null);
-    }
-  }, [totalValue]);
+  const [lastRun] = useState(() => new Date());
 
   const distinctCategories = useMemo(() => {
     const s = new Set<string>();
@@ -116,9 +102,7 @@ export default function InventoryValuationReport({
   const lowStockCount = useMemo(() => {
     let n = 0;
     for (const it of items) {
-      const rp = Math.max(1, Number(it.reorder_point ?? 10) || 10);
-      const q = Number(it.quantity_on_hand) || 0;
-      if (q <= rp) n += 1;
+      if (stockStatusLabel(it).label === 'LOW STOCK') n += 1;
     }
     return n;
   }, [items]);
@@ -138,31 +122,6 @@ export default function InventoryValuationReport({
     const v = top10[0]?.total_value;
     return Math.max(Number(v) || 0, 1);
   }, [top10]);
-
-  const mix = useMemo(() => {
-    const tv = totalValue > 0 ? totalValue : 1;
-    let top10Sum = 0;
-    for (let i = 0; i < Math.min(10, items.length); i++) {
-      top10Sum += Number(items[i]?.total_value) || 0;
-    }
-    const fast = Math.min(100, (top10Sum / tv) * 100);
-    let dead = 0;
-    for (const it of items) {
-      const rp = Math.max(1, Number(it.reorder_point ?? 10) || 10);
-      const q = Number(it.quantity_on_hand) || 0;
-      if (q <= rp) dead += Number(it.total_value) || 0;
-    }
-    const deadPct = Math.min(100, (dead / tv) * 100);
-    let optimal = 100 - fast - deadPct;
-    if (optimal < 0) optimal = 0;
-    const sum = optimal + fast + deadPct;
-    if (sum <= 0) return { optimal: 65, fast: 15, dead: 20 };
-    return {
-      optimal: (optimal / sum) * 100,
-      fast: (fast / sum) * 100,
-      dead: (deadPct / sum) * 100,
-    };
-  }, [items, totalValue]);
 
   const donutData = [
     { name: 'used', value: capacityPct },
@@ -185,20 +144,13 @@ export default function InventoryValuationReport({
     );
   }, [items, search]);
 
-  useEffect(() => {
-    setPage(0);
-  }, [search, items.length]);
-
-  const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
-  const safePage = Math.min(page, pageCount - 1);
-  const pageRows = useMemo(() => {
-    const start = safePage * pageSize;
-    return filtered.slice(start, start + pageSize);
-  }, [filtered, safePage]);
-
-  const exportHandler = useCallback(() => {
-    onExportCsv();
-  }, [onExportCsv]);
+  const fields=(r:ValItem)=>[r.name,r.sku,Number(r.quantity_on_hand)||0,Number(r.unit_cost)||0,Number(r.total_value)||0,stockStatusLabel(r).label]
+  const register=useRegister(filtered,fields,search)
+  const pageRows=register.visible
+  const matchedValue=register.all.reduce((sum,item)=>sum+(Number(item.total_value)||0),0)
+  const exportHandler=()=>onExportCsv(register.all)
+  const print=()=>printRegister('Inventory valuation · PKR · '+register.all.length+' SKUs · '+matchedValue.toFixed(2),
+    [['Product name','SKU','Quantity','Unit cost','Total value','Stock status'],...register.all.map(fields)])
 
   return (
     <div className="space-y-6 rounded-2xl bg-[#F8F9FC] p-4 dark:bg-slate-950 sm:p-6">
@@ -213,25 +165,16 @@ export default function InventoryValuationReport({
           </p>
         </div>
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-end">
-          <div className="flex flex-wrap items-center gap-1 text-slate-500 dark:text-slate-400">
-            <button type="button" className="rounded-xl p-2 hover:bg-white/80 dark:hover:bg-slate-800" aria-label="Calendar">
-              <Calendar className="h-5 w-5" strokeWidth={1.75} />
-            </button>
-            <button type="button" className="rounded-xl p-2 hover:bg-white/80 dark:hover:bg-slate-800" aria-label="Notifications">
-              <Bell className="h-5 w-5" strokeWidth={1.75} />
-            </button>
-            <button type="button" className="rounded-xl p-2 hover:bg-white/80 dark:hover:bg-slate-800" aria-label="Settings">
-              <Settings className="h-5 w-5" strokeWidth={1.75} />
-            </button>
-          </div>
+          <a href="#valuation-detail" className="text-brand underline">View stock details</a>
           <div className="flex flex-wrap items-center gap-3">
             <button
               type="button"
-              onClick={exportHandler}
+                disabled={!filtered.length} onClick={exportHandler}
               className="text-sm font-semibold text-slate-700 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white"
             >
               Export
             </button>
+            <button type="button" disabled={!filtered.length} onClick={print}>Print valuation</button>
             {onNewBill ? (
               <button
                 type="button"
@@ -265,14 +208,7 @@ export default function InventoryValuationReport({
           <p className="mt-3 text-2xl font-bold tabular-nums tracking-tight text-slate-900 dark:text-slate-100">
             {formatCompactValue(totalValue)}
           </p>
-          {trendPct != null && !Number.isNaN(trendPct) ? (
-            <p className="mt-2 flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
-              <TrendingUp className="h-3.5 w-3.5" strokeWidth={2} />+
-              {Math.abs(trendPct).toFixed(1)}% vs prior snapshot
-            </p>
-          ) : (
-            <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">All active SKUs</p>
-          )}
+          <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">All active SKUs</p>
         </div>
 
         <div className="rounded-xl border border-sky-100 bg-sky-50/80 p-5 shadow-sm dark:border-sky-900/40 dark:bg-sky-950/30">
@@ -404,60 +340,17 @@ export default function InventoryValuationReport({
             </div>
             <div className="max-w-xs text-center sm:text-left">
               <p className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                Capacity used
+                SKUs in stock
               </p>
               <p className="mt-1 text-sm font-semibold text-slate-800 dark:text-slate-200">
-                Stock coverage across locations
+                {stockedSkuCount} of {items.length} active SKUs
               </p>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                 Share of active SKUs with on-hand quantity
               </p>
             </div>
           </div>
-          <div className="mt-8 space-y-3">
-            <div>
-              <div className="mb-1 flex justify-between text-xs font-semibold text-slate-600 dark:text-slate-300">
-                <span>Optimal storage</span>
-                <span className="tabular-nums">{mix.optimal.toFixed(0)}%</span>
-              </div>
-              <div className="h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
-                <div
-                  className="h-full rounded-full bg-slate-300/90 dark:bg-slate-600"
-                  style={{ width: `${mix.optimal}%` }}
-                />
-              </div>
-            </div>
-            <div>
-              <div className="mb-1 flex justify-between text-xs font-semibold text-slate-600 dark:text-slate-300">
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="h-2 w-2 rounded-full bg-[#1e3a8f] dark:bg-indigo-500" />
-                  Fast moving
-                </span>
-                <span className="tabular-nums">{mix.fast.toFixed(0)}%</span>
-              </div>
-              <div className="h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
-                <div
-                  className="h-full rounded-full bg-[#1e3a8f] dark:bg-indigo-600"
-                  style={{ width: `${mix.fast}%` }}
-                />
-              </div>
-            </div>
-            <div>
-              <div className="mb-1 flex justify-between text-xs font-semibold text-slate-600 dark:text-slate-300">
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="h-2 w-2 rounded-full bg-rose-500" />
-                  Dead stock risk
-                </span>
-                <span className="tabular-nums">{mix.dead.toFixed(0)}%</span>
-              </div>
-              <div className="h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
-                <div
-                  className="h-full rounded-full bg-rose-500/90 dark:bg-rose-600"
-                  style={{ width: `${mix.dead}%` }}
-                />
-              </div>
-            </div>
-          </div>
+          <p className="text-sm text-fg-muted">Stock coverage uses product counts. Storage space and sales velocity are unavailable here.</p>
         </div>
       </div>
 
@@ -477,6 +370,7 @@ export default function InventoryValuationReport({
               <input
                 type="search"
                 value={search}
+                onKeyDown={e=>{if(e.key==='Escape'){e.stopPropagation();setSearch('')}}}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Filter by SKU or name…"
                 className="w-full min-w-[200px] rounded-full border border-slate-200 bg-white py-2.5 pl-9 pr-4 text-sm text-slate-900 shadow-sm placeholder:text-slate-400 focus:border-[#1e3a8f] focus:outline-none focus:ring-2 focus:ring-[#1e3a8f]/20 dark:border-slate-600 dark:bg-slate-950 dark:text-slate-100 sm:w-72"
@@ -485,7 +379,7 @@ export default function InventoryValuationReport({
             <button
               type="button"
               className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-950 dark:hover:bg-slate-800"
-              aria-label="Filter"
+              aria-label="Clear search" title="Clear search" onClick={()=>setSearch('')}
             >
               <Filter className="h-4 w-4" strokeWidth={2} />
             </button>
@@ -499,34 +393,31 @@ export default function InventoryValuationReport({
             </span>
             <span className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
               <Check className="h-3.5 w-3.5 text-[#1e3a8f] dark:text-indigo-400" strokeWidth={2.5} />
-              Last valuation run: {lastRun.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}
+              Report opened {lastRun.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}
             </span>
             {onManualReconcile ? (
               <button
                 type="button"
-                onClick={() => {
-                  onManualReconcile();
-                  setLastRun(new Date());
-                }}
+                onClick={onManualReconcile}
                 className="font-semibold text-[#1e3a8f] hover:underline dark:text-indigo-400"
               >
-                Manual reconcile
+                Refresh valuation
               </button>
             ) : null}
           </div>
         </div>
 
-        <div className="overflow-x-auto px-0 pt-4">
+        <div {...register.scroll} aria-label="Valuation results">
           <table className="w-full min-w-[960px] text-left text-sm">
-            <thead>
+            <thead className="sticky top-0 z-10 bg-surface-1">
               <tr className="border-b border-slate-200/80 text-[11px] font-bold uppercase tracking-wide text-slate-500 dark:border-slate-700 dark:text-slate-400">
                 <th className="w-12 px-6 py-3" aria-hidden />
-                <th className="px-2 py-3">Product name</th>
-                <th className="px-4 py-3">SKU</th>
-                <th className="px-4 py-3 text-right">Quantity</th>
-                <th className="px-4 py-3 text-right">Unit cost</th>
-                <th className="px-4 py-3 text-right">Total value</th>
-                <th className="px-6 py-3">Stock status</th>
+                <th className="px-2 py-3">{register.header(0,'Product name')}</th>
+                <th className="px-4 py-3">{register.header(1,'SKU')}</th>
+                <th className="px-4 py-3 text-right">{register.header(2,'Quantity')}</th>
+                <th className="px-4 py-3 text-right">{register.header(3,'Unit cost')}</th>
+                <th className="px-4 py-3 text-right">{register.header(4,'Total value')}</th>
+                <th className="px-6 py-3">{register.header(5,'Stock status')}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -542,7 +433,7 @@ export default function InventoryValuationReport({
                   const qty = Number(r.quantity_on_hand) || 0;
                   const u = r.unit ? ` ${r.unit}` : '';
                   return (
-                    <tr key={r.id} className="transition-colors hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
+                    <tr data-register-row key={r.id} className="transition-colors hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
                       <td className="px-6 py-4">
                         <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                           <Package className="h-4 w-4" strokeWidth={2} />
@@ -579,30 +470,7 @@ export default function InventoryValuationReport({
           </table>
         </div>
 
-        <div className="flex flex-col gap-3 border-t border-slate-200/80 px-6 py-4 text-sm dark:border-slate-700 sm:flex-row sm:items-center sm:justify-between">
-          <p className="text-slate-600 dark:text-slate-400">
-            Showing {filtered.length === 0 ? 0 : safePage * pageSize + 1}–
-            {Math.min((safePage + 1) * pageSize, filtered.length)} of {filtered.length.toLocaleString()} SKUs
-          </p>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={safePage <= 0}
-              onClick={() => setPage((p) => Math.max(0, p - 1))}
-              className="rounded-xl px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-300 dark:hover:bg-slate-800"
-            >
-              Previous
-            </button>
-            <button
-              type="button"
-              disabled={safePage >= pageCount - 1}
-              onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
-              className="rounded-xl bg-[#1e3a5f] px-5 py-2 text-sm font-semibold text-white shadow-sm hover:bg-[#152a45] disabled:opacity-40 dark:bg-indigo-700 dark:hover:bg-indigo-600"
-            >
-              Next page
-            </button>
-          </div>
-        </div>
+        <p role="status" className="px-6 py-4 text-sm">Matching SKUs {filtered.length} · Value PKR {matchedValue.toFixed(2)}</p>
       </div>
     </div>
   );

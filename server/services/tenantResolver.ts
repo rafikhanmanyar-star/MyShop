@@ -1,3 +1,4 @@
+import { runWithTenantContext } from './tenantContext.js';
 import type { IDatabaseService } from './databaseService.js';
 import { normalizeShopSlugForLookup } from '../utils/shopSlug.js';
 
@@ -81,20 +82,20 @@ export async function resolveTenantFromShopSlug(
       name?: string;
     };
     let branchId: string | null = null;
-    let firstBranch = await db.query(
+    let firstBranch = await runWithTenantContext({ tenantId: tenant.id }, () => db.query(
       `SELECT id FROM shop_branches
        WHERE tenant_id = $1 AND COALESCE(is_active, TRUE) = TRUE
          AND latitude IS NOT NULL AND longitude IS NOT NULL
        ORDER BY name ASC LIMIT 1`,
       [tenant.id]
-    );
+    ));
     if (firstBranch.length === 0) {
-      firstBranch = await db.query(
+      firstBranch = await runWithTenantContext({ tenantId: tenant.id }, () => db.query(
         `SELECT id FROM shop_branches
          WHERE tenant_id = $1 AND COALESCE(is_active, TRUE) = TRUE
          ORDER BY name ASC LIMIT 1`,
         [tenant.id]
-      );
+      ));
     }
     if (firstBranch.length > 0) branchId = firstBranch[0].id;
 
@@ -124,13 +125,13 @@ export async function resolveTenantFromShopSlug(
     if (compositeTenantRows.length === 0) continue;
 
     const tenant = compositeTenantRows[0] as { id: string; slug: string; company_name?: string; name?: string };
-    const branchRows = await db.query(
+    const branchRows = await runWithTenantContext({ tenantId: tenant.id }, () => db.query(
       `SELECT id FROM shop_branches
        WHERE tenant_id = $1
          AND COALESCE(is_active, TRUE) = TRUE
          AND LOWER(REGEXP_REPLACE(code, '[^a-zA-Z0-9]+', '-', 'g')) = $2`,
       [tenant.id, branchSuffix]
-    );
+    ));
     if (branchRows.length > 0) {
       return {
         tenantId: tenant.id,
@@ -143,7 +144,7 @@ export async function resolveTenantFromShopSlug(
   }
 
   // ── 3. Branch slug only (globally unique index) ───────────────────
-  const branchRows = await db.query(
+  const lookupBranch = () => db.query(
     `SELECT id, tenant_id, slug, name
      FROM shop_branches
      WHERE slug IS NOT NULL
@@ -151,6 +152,15 @@ export async function resolveTenantFromShopSlug(
        AND COALESCE(is_active, TRUE) = TRUE`,
     [key]
   );
+  // Branch-only links don't encode the tenant. A single shop is unambiguous.
+  // With multiple shops, do not search across tenants for a protected branch.
+  let branchRows = await lookupBranch();
+  if (!branchRows.length && db.getType() === 'postgres') {
+    const shops = await db.query<{ id: string }>('SELECT id FROM tenants LIMIT 2');
+    if (shops.length === 1) {
+      branchRows = await runWithTenantContext({ tenantId: shops[0].id }, lookupBranch);
+    }
+  }
   if (branchRows.length > 0) {
     const branch = branchRows[0] as { id: string; tenant_id: string; slug: string | null };
     const tenantMeta = await db.query(

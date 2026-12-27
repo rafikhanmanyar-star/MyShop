@@ -75,6 +75,7 @@ export default defineConfig({
         navigateFallbackAllowlist: [/^\//],
         navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//],
         runtimeCaching: [
+          { urlPattern: /\/api\/store\//i, handler: 'NetworkOnly' },
           {
             // Cache Google Fonts
             urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
@@ -106,20 +107,9 @@ export default defineConfig({
             },
           },
           {
-            // Cache API responses with network-first strategy
+            // A URL alone never identifies the signed-in account.
             urlPattern: /\/api\/.*/i,
-            handler: 'NetworkFirst',
-            options: {
-              cacheName: 'api-cache',
-              expiration: {
-                maxEntries: 100,
-                maxAgeSeconds: 60 * 60, // 1 hour
-              },
-              cacheableResponse: {
-                statuses: [0, 200],
-              },
-              networkTimeoutSeconds: 10,
-            },
+            handler: 'NetworkOnly',
           },
           {
             // Cache product images

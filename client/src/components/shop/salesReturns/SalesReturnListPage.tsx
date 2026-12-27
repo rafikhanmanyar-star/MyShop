@@ -14,6 +14,9 @@ import {
 import { shopApi } from '../../../services/shopApi';
 import { CURRENCY } from '../../../constants';
 import Button from '../../ui/Button';
+import PageLayout from '../../ui/PageLayout';
+import SalesCorrectionTable from './SalesCorrectionTable';
+import { useSaleCorrection } from './useSaleCorrection';
 import Select from '../../ui/Select';
 import {
   RefreshCw,
@@ -196,6 +199,7 @@ export default function SalesReturnListPage() {
   useEffect(() => {
     void load();
   }, [load]);
+  const correction = useSaleCorrection(() => void load());
 
   useEffect(() => {
     const h = () => void load();
@@ -242,6 +246,7 @@ export default function SalesReturnListPage() {
       return inRange(t);
     });
   }, [sales, inRange]);
+  const posSalesInRange = useMemo(() => salesInRange.filter((s) => s.source !== 'Mobile'), [salesInRange]);
 
   const kpis = useMemo(() => {
     const retVal = filteredRows.reduce((s, r) => s + parseAmount(r.totalReturnAmount ?? r.total_return_amount), 0);
@@ -278,9 +283,10 @@ export default function SalesReturnListPage() {
       exchangePct = 100 - refundPct;
     }
 
-    const pendingRefunds = filteredRows.filter((r) => String(r.refundMethod).toUpperCase() === 'BANK').length;
+    // Counts are gross activity: a reversal (RV-n) is not another return.
+    const pendingRefunds = filteredRows.filter((r) => String(r.refundMethod).toUpperCase() === 'BANK' && r.correctionStatus !== 'reversal').length;
 
-    const criticalAlerts = filteredRows.filter((r) => parseAmount(r.totalReturnAmount ?? r.total_return_amount) >= 50000).length;
+    const criticalAlerts = filteredRows.filter((r) => r.correctionStatus !== 'reversal' && parseAmount(r.totalReturnAmount ?? r.total_return_amount) >= 50000).length;
 
     return {
       returnRate,
@@ -404,12 +410,20 @@ export default function SalesReturnListPage() {
   }, [rangeStart, rangeEnd]);
 
   return (
-    <div className="flex w-full min-w-0 flex-col gap-6 pb-8 rounded-2xl border border-border/80 bg-muted/20 dark:bg-slate-900/20 px-4 py-6 sm:px-6 sm:py-8">
+    <PageLayout
+      actions={
+        <Button type="button" onClick={() => navigate('/sales-returns/new')}>
+          <Plus aria-hidden className="size-4" />
+          New return
+        </Button>
+      }
+    >
+    <div className="flex w-full min-w-0 flex-col gap-6 pb-8">
       {/* KPI row */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
         <div className="rounded-xl border border-border bg-card shadow-[var(--shadow-card-val)] pl-1 border-l-4 border-l-primary-600 overflow-hidden">
           <div className="p-4 pl-5">
-            <div className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Return rate</div>
+            <div className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Return rate</div>
             <div className="mt-1 flex items-end justify-between gap-2">
               <div className="text-2xl font-bold text-foreground tabular-nums">
                 {loading ? '—' : `${returnRateDisplay(kpis.returnRate)}%`}
@@ -433,7 +447,7 @@ export default function SalesReturnListPage() {
 
         <div className="rounded-xl border border-border bg-card shadow-[var(--shadow-card-val)] pl-1 border-l-4 border-l-primary-600 overflow-hidden">
           <div className="p-4 pl-5">
-            <div className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Total return value</div>
+            <div className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Total return value</div>
             <div className="text-2xl font-bold text-foreground tabular-nums mt-1">
               {loading ? '—' : `${CURRENCY} ${formatMoney(kpis.retVal)}`}
             </div>
@@ -443,7 +457,7 @@ export default function SalesReturnListPage() {
 
         <div className="rounded-xl border border-border bg-card shadow-[var(--shadow-card-val)] pl-1 border-l-4 border-l-slate-300 dark:border-l-slate-600 overflow-hidden">
           <div className="p-4 pl-5">
-            <div className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Refund vs exchange</div>
+            <div className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Refund vs exchange</div>
             <div className="mt-3 h-2.5 w-full rounded-full bg-primary-100 dark:bg-primary-950/40 overflow-hidden flex">
               <div
                 className="h-full bg-primary-900 transition-all"
@@ -465,7 +479,7 @@ export default function SalesReturnListPage() {
 
         <div className="rounded-xl border border-border bg-card shadow-[var(--shadow-card-val)] pl-1 border-l-4 border-l-orange-500 overflow-hidden">
           <div className="p-4 pl-5">
-            <div className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Pending refunds</div>
+            <div className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Pending refunds</div>
             <div className="mt-1 flex items-center justify-between">
               <div className="text-2xl font-bold text-orange-600 tabular-nums">{loading ? '—' : kpis.pendingRefunds}</div>
               <Clock className="w-8 h-8 text-orange-400 opacity-90" />
@@ -476,7 +490,7 @@ export default function SalesReturnListPage() {
 
         <div className="rounded-xl border border-border bg-card shadow-[var(--shadow-card-val)] pl-1 border-l-4 border-l-red-600 overflow-hidden sm:col-span-2 xl:col-span-1">
           <div className="p-4 pl-5">
-            <div className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Critical alerts</div>
+            <div className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Critical alerts</div>
             <div className="mt-1 flex items-center justify-between">
               <div className="text-2xl font-bold text-red-600 tabular-nums">{loading ? '—' : kpis.criticalAlerts}</div>
               <AlertTriangle className="w-8 h-8 text-red-400 opacity-90" />
@@ -580,7 +594,7 @@ export default function SalesReturnListPage() {
                   <div className="pointer-events-none absolute inset-0 flex items-center justify-center pt-2">
                     <div className="text-center px-2">
                       <div className="text-xl font-bold text-foreground tabular-nums leading-tight">{donutData.totalItems}</div>
-                      <div className="text-[10px] font-bold uppercase tracking-wide text-muted-foreground mt-0.5">
+                      <div className="text-xs font-bold uppercase tracking-wide text-muted-foreground mt-0.5">
                         Total returns
                       </div>
                     </div>
@@ -630,6 +644,13 @@ export default function SalesReturnListPage() {
           {error}
         </div>
       )}
+
+      <SalesCorrectionTable
+        sales={posSalesInRange}
+        loading={loading}
+        onCorrect={(id) => correction.open('sale', id)}
+        onReturn={(saleNumber) => navigate('/sales-returns/new', { state: { prefillInvoice: saleNumber } })}
+      />
 
       {/* Table card */}
       <div className="rounded-xl border border-border bg-card shadow-[var(--shadow-card-val)] overflow-hidden">
@@ -703,14 +724,6 @@ export default function SalesReturnListPage() {
               <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
               Refresh
             </Button>
-            <Button
-              type="button"
-              className="rounded-full gap-2 bg-primary-900 hover:bg-primary-950 dark:bg-primary-700 dark:hover:bg-primary-600 shadow-sm"
-              onClick={() => navigate('/sales-returns/new')}
-            >
-              <Plus className="w-4 h-4" />
-              + New Return
-            </Button>
           </div>
         </div>
 
@@ -718,18 +731,18 @@ export default function SalesReturnListPage() {
           <table className="w-full text-sm">
             <thead>
               <tr className="border-b border-border bg-muted/50 dark:bg-slate-800/60 text-left">
-                <th className="px-4 py-3 font-bold text-[11px] uppercase tracking-wider text-muted-foreground">
+                <th className="px-4 py-3 font-bold text-xs uppercase tracking-wider text-muted-foreground">
                   Return no.
                 </th>
-                <th className="px-4 py-3 font-bold text-[11px] uppercase tracking-wider text-muted-foreground">Date</th>
-                <th className="px-4 py-3 font-bold text-[11px] uppercase tracking-wider text-muted-foreground">Customer</th>
-                <th className="px-4 py-3 font-bold text-[11px] uppercase tracking-wider text-muted-foreground">Reason</th>
-                <th className="px-4 py-3 font-bold text-[11px] uppercase tracking-wider text-muted-foreground text-right">
+                <th className="px-4 py-3 font-bold text-xs uppercase tracking-wider text-muted-foreground">Date</th>
+                <th className="px-4 py-3 font-bold text-xs uppercase tracking-wider text-muted-foreground">Customer</th>
+                <th className="px-4 py-3 font-bold text-xs uppercase tracking-wider text-muted-foreground">Reason</th>
+                <th className="px-4 py-3 font-bold text-xs uppercase tracking-wider text-muted-foreground text-right">
                   Amount
                 </th>
-                <th className="px-4 py-3 font-bold text-[11px] uppercase tracking-wider text-muted-foreground">Type</th>
-                <th className="px-4 py-3 font-bold text-[11px] uppercase tracking-wider text-muted-foreground">Refund</th>
-                <th className="px-4 py-3 font-bold text-[11px] uppercase tracking-wider text-muted-foreground w-16 text-center">
+                <th className="px-4 py-3 font-bold text-xs uppercase tracking-wider text-muted-foreground">Type</th>
+                <th className="px-4 py-3 font-bold text-xs uppercase tracking-wider text-muted-foreground">Refund</th>
+                <th className="px-4 py-3 font-bold text-xs uppercase tracking-wider text-muted-foreground w-16 text-center">
                   Actions
                 </th>
               </tr>
@@ -765,13 +778,15 @@ export default function SalesReturnListPage() {
                         >
                           {displayReturnNo(r.returnNumber)}
                         </Link>
+                        {r.correctionStatus === 'reversed' && <span className="ml-2 rounded-full bg-danger-soft px-2 py-0.5 text-xs font-semibold text-danger">Reversed</span>}
+                        {r.correctionStatus === 'reversal' && <span className="ml-2 rounded-full bg-info-soft px-2 py-0.5 text-xs font-semibold text-info">Reversal</span>}
                       </td>
                       <td className="px-4 py-3 text-muted-foreground whitespace-nowrap">
                         {formatReturnTableDate(r.returnDate ?? r.return_date)}
                       </td>
                       <td className="px-4 py-3">
                         <div className="flex items-center gap-2 min-w-0">
-                          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary-100 text-[11px] font-bold text-primary-800 dark:bg-primary-950 dark:text-primary-200">
+                          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary-100 text-xs font-bold text-primary-800 dark:bg-primary-950 dark:text-primary-200">
                             {initials(String(r.customerName || 'W'))}
                           </span>
                           <span className="truncate font-medium text-foreground">{r.customerName || 'Walk-in'}</span>
@@ -779,7 +794,7 @@ export default function SalesReturnListPage() {
                       </td>
                       <td className="px-4 py-3">
                         <span
-                          className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${rb.className}`}
+                          className={`inline-flex rounded-full px-2 py-0.5 text-xs font-bold uppercase tracking-wide ${rb.className}`}
                         >
                           {rb.label}
                         </span>
@@ -789,7 +804,7 @@ export default function SalesReturnListPage() {
                       </td>
                       <td className="px-4 py-3">
                         <span
-                          className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${tp.className}`}
+                          className={`inline-flex rounded-full px-2 py-0.5 text-xs font-bold uppercase tracking-wide ${tp.className}`}
                         >
                           {tp.label}
                         </span>
@@ -801,6 +816,7 @@ export default function SalesReturnListPage() {
                         </div>
                       </td>
                       <td className="px-4 py-3 text-center">
+                        <div className="flex items-center justify-center gap-1 whitespace-nowrap">
                         <Button
                           type="button"
                           variant="ghost"
@@ -811,6 +827,18 @@ export default function SalesReturnListPage() {
                         >
                           <Eye className="w-4 h-4" />
                         </Button>
+                        {!r.correctionStatus && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            aria-label={`Correct return ${displayReturnNo(r.returnNumber)}`}
+                            onClick={() => correction.open('sales_return', r.id)}
+                          >
+                            Correct…
+                          </Button>
+                        )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -854,6 +882,8 @@ export default function SalesReturnListPage() {
         </div>
       </div>
     </div>
+    {correction.dialog}
+    </PageLayout>
   );
 }
 

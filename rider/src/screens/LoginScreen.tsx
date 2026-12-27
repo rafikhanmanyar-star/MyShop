@@ -51,6 +51,8 @@ export default function LoginScreen() {
       setSession({
         shopSlug: slug,
         token: data.token,
+        fulfillment:data.fulfillment,
+        tenantId:data.tenantId,
         riderName: data.name ?? null,
         riderId: data.riderId ?? null,
       });

@@ -1,3 +1,4 @@
+import {hybrid} from '../../lib/hybrid';
 import { useState } from 'react';
 import type { FailedDeliveryPayload } from '../../api';
 
@@ -16,6 +17,7 @@ type Props = {
 };
 
 export function FailedDeliverySheet({ onClose, onConfirm, busy }: Props) {
+  const [amount,setAmount]=useState('');
   const [reason, setReason] = useState<string>(REASONS[0]);
   const [notes, setNotes] = useState('');
   const [proofData, setProofData] = useState('');
@@ -48,7 +50,7 @@ export function FailedDeliverySheet({ onClose, onConfirm, busy }: Props) {
             placeholder="What happened?"
           />
         </div>
-        <div className="r-field">
+        {hybrid()?<div className="r-field"><label>Cash collected (PKR)</label><input inputMode="decimal" placeholder="Cash collected, including zero" value={amount} onChange={e=>setAmount(e.target.value)}/></div>:<div className="r-field">
           <label>Photo proof (optional)</label>
           <input
             type="file"
@@ -62,12 +64,12 @@ export function FailedDeliverySheet({ onClose, onConfirm, busy }: Props) {
               r.readAsDataURL(f);
             }}
           />
-        </div>
+        </div>}
         <button
           type="button"
           className="r-btn r-btn--danger"
-          disabled={busy}
-          onClick={() => onConfirm({ reason, notes: notes.trim() || undefined, proofData: proofData || undefined })}
+          disabled={busy||hybrid()&&!/^\d+(\.\d{1,2})?$/.test(amount)}
+          onClick={() => onConfirm({ reason, ...(hybrid()?{codCollected:Number(amount)}:{}), notes: notes.trim() || undefined, proofData: proofData || undefined })}
         >
           {busy ? 'Submitting…' : 'Mark failed'}
         </button>

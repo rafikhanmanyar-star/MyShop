@@ -111,7 +111,7 @@ body.rider-enterprise {
 }
 .r-btn--primary {
   background: var(--r-primary);
-  color: #fff;
+  color: var(--r-text);
 }
 .r-btn--accent {
   background: var(--r-accent);
@@ -124,7 +124,7 @@ body.rider-enterprise {
 }
 .r-btn--danger {
   background: #fef2f2;
-  color: var(--r-danger);
+  color: #b91c1c;
   border: 2px solid #fecaca;
 }
 .r-btn--ghost {
@@ -294,6 +294,7 @@ body.rider-enterprise {
   margin-bottom: 20px;
 }
 .r-quick-btn {
+  color: var(--r-text);
   min-height: 72px;
   border-radius: var(--r-radius);
   border: 1px solid var(--r-border);
@@ -448,6 +449,11 @@ body.rider-enterprise {
   min-height: calc(100dvh - var(--r-top-h));
   max-width: 480px;
   margin: 0 auto;
+}
+.order-detail-page--enterprise .bottom-sheet {
+  background: var(--r-surface);
+  color: var(--r-text);
+  border-color: var(--r-border);
 }
 .order-detail-page--enterprise .order-detail-page__map-stack {
   flex: 0 0 42vh;

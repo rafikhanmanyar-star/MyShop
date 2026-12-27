@@ -1,8 +1,11 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { useSaveBlocked } from '../../../components/shell/reachability';
 import { usePOS } from '../../../context/POSContext';
 import { useShifts } from '../../../context/ShiftsContext';
 import { ICONS } from '../../../constants';
 import { AppHeaderToolbar } from '../../AppHeader';
+import { hasFeature } from '../../../config/edition';
+import DayStatus from '../day/DayStatus';
 
 const POSHeader: React.FC = () => {
     const { branches, terminals } = usePOS();
@@ -10,6 +13,7 @@ const POSHeader: React.FC = () => {
     const [currentTime, setCurrentTime] = useState(new Date());
     const [startForm, setStartForm] = useState({ branchId: '', terminalId: '', openingCash: '0' });
     const [starting, setStarting] = useState(false);
+    const saveBlocked = useSaveBlocked();
     const [startError, setStartError] = useState<string | null>(null);
 
     useEffect(() => {
@@ -105,7 +109,7 @@ const POSHeader: React.FC = () => {
                                     </span>
                                     <span className="text-xs md:text-xs font-semibold truncate">{branchStationLine}</span>
                                 </div>
-                            ) : (
+                            ) : hasFeature('daySummary') ? null : (
                                 <div className="flex items-center gap-2 mt-0.5 md:mt-1">
                                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 flex-shrink-0" />
                                     <span className="text-xs font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider truncate">
@@ -118,8 +122,11 @@ const POSHeader: React.FC = () => {
 
                     <div className="h-6 md:h-8 w-px bg-slate-200 dark:bg-slate-700 hidden lg:block flex-shrink-0" />
 
-                    {/* Location & Station: from shift when active, or Start shift form when none */}
-                    {currentShift ? (
+                    {/* Location & Station: from shift when active, or Start shift form when none.
+                        WP-21 Simple: the day's state instead (opened on Day Summary, never here). */}
+                    {hasFeature('daySummary') ? (
+                        <DayStatus />
+                    ) : currentShift ? (
                         <div className="hidden lg:flex items-center gap-3 xl:gap-6 min-w-0">
                             <div className="flex flex-col min-w-0">
                                 <span className="text-xs font-bold text-slate-400 dark:text-slate-500 uppercase tracking-widest mb-0.5 pl-0.5">Location</span>
@@ -177,7 +184,8 @@ const POSHeader: React.FC = () => {
                             </div>
                             <button
                                 type="submit"
-                                disabled={starting || !startForm.terminalId}
+                                disabled={starting || !startForm.terminalId || !!saveBlocked}
+                                title={saveBlocked ?? undefined}
                                 className="px-4 py-1.5 rounded-[8px] bg-[#0056b3] text-white text-xs font-bold hover:bg-[#004494] disabled:opacity-50"
                             >
                                 {starting ? 'Starting…' : 'Start shift'}

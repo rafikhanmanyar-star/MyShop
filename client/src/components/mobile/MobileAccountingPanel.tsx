@@ -89,10 +89,7 @@ export default function MobileAccountingPanel({ summary, accounts, bankAccounts,
     const advances = Math.max(0, Number(summary.customerAdvances) || 0);
     const arBal = tradeReceivablesBalance(accounts, summary.receivablesTotal) + advances;
     const prepaidBal = prepaidExpensesBalance(accounts);
-    const invBal =
-      (Number(summary.inventoryValuation) || 0) > 0
-        ? Number(summary.inventoryValuation)
-        : inventoryAssetBalance(accounts);
+    const invBal = inventoryAssetBalance(accounts); // uat.30 N-4: as booked (11301), like the totals
     const apRaw = tradePayablesBalance(accounts);
     const listedAssetsSum = arBal + prepaidBal + invBal;
     const otherAssets = summary.totalAssets - listedAssetsSum;

@@ -1,4 +1,8 @@
+import { receiptPayments } from '../../../server/shared/splitTender';
 import React, { createContext, useContext, useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from 'react';
+import { buildSalePayload } from '../components/shop/pos/state/buildSalePayload';
+import { NO_TAX, round2, taxLine, type SalesTaxPolicy } from '../shared/salesTax';
+import { isOffline } from '../config/edition';
 import { useLocation } from 'react-router-dom';
 import {
     POSCartItem,
@@ -33,8 +37,9 @@ import {
     getMirrorPosSettings,
     getMirrorReceiptSettings,
 } from '../offline/localDb';
-import { debugTrace } from '../utils/perfTrace';
 import { isBrowserOnline } from '../offline/syncEngine';
+import { notRecorded, saleQueueAllowed, serverName } from '../offline/browserQueue';
+import { announceShopDataChanged } from '../services/shopDataEvents';
 import type { InventoryItem } from '../types/inventory';
 import { resolvePosWarehouseWithStock } from '../components/shop/pos/posProductCardUtils';
 
@@ -98,6 +103,8 @@ interface POSContextType {
     removeFromCart: (cartItemId: string) => void;
     updateCartItem: (cartItemId: string, updates: Partial<POSCartItem>) => void;
     clearCart: () => void;
+    /** WP-08: put back an earlier cart (Ctrl+Z undo of the last line change). */
+    restoreCart: (items: POSCartItem[]) => void;
     applyGlobalDiscount: (percentage: number) => void;
 
     customer: POSCustomer | null;
@@ -146,7 +153,7 @@ interface POSContextType {
     isSalesHistoryModalOpen: boolean;
     setIsSalesHistoryModalOpen: (isOpen: boolean) => void;
 
-    completeSale: (directPayment?: any) => Promise<any>;
+    completeSale: (directPayment?: any, opts?: CompleteSaleOptions) => Promise<any>;
     printReceipt: (saleData?: any) => Promise<boolean>;
     lastCompletedSale: any | null;
     setLastCompletedSale: (sale: any | null) => void;
@@ -165,11 +172,31 @@ interface POSContextType {
     posSettings: any;
 }
 
+/** WP-08: options of completeSale for the Option B tender panel. */
+export interface CompleteSaleOptions {
+    approvalToken?: string;
+    /** Don't alert for the refusals in QUIET_SALE_CODES; the caller shows them (approval dialog, open the day, open shift). */
+    quiet?: boolean;
+}
+export const QUIET_SALE_CODES = new Set(['APPROVAL_REQUIRED', 'APPROVAL_INVALID', 'SALE_NEEDS_DAY', 'SHIFT_REQUIRED']);
+
 const POSContext = createContext<POSContextType | undefined>(undefined);
+const POS_CART_KEY = 'myshop.pos.cart.v1';
 
 export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
     const { state } = useAppContext(); // Access app state for print settings
-    const [cart, setCart] = useState<POSCartItem[]>([]);
+    // WP-06: Simple / Network keep the cart across a reload while the service is unreachable (this tab only).
+    const [cart, setCart] = useState<POSCartItem[]>(() => {
+        if (!isOffline()) return [];
+        try { return JSON.parse(sessionStorage.getItem(POS_CART_KEY) || '[]'); } catch { return []; }
+    });
+    useEffect(() => {
+        if (!isOffline()) return;
+        try { if (cart.length) sessionStorage.setItem(POS_CART_KEY, JSON.stringify(cart)); else sessionStorage.removeItem(POS_CART_KEY); } catch { /* storage unavailable */ }
+    }, [cart]);
+    /** Simple / Network: the sale number of a cart the server did not confirm, reused if the same cart is tried again,
+     *  so a sale that reached the server but whose answer was lost is never booked twice (the server dedupes it). */
+    const unrecordedSaleRef = useRef<{ key: string; saleNumber: string } | null>(null);
     const [lastAddedUnitPrice, setLastAddedUnitPrice] = useState<number | null>(null);
     const [focusedCatalogProduct, setFocusedCatalogProduct] = useState<{ name: string; unitPrice: number } | null>(null);
     const [customer, setCustomer] = useState<POSCustomer | null>(null);
@@ -203,7 +230,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const { pathname } = useLocation();
     const isPosRoute = pathname === '/pos';
     const { currentShift } = useShifts();
-    const { refreshItems: refreshInventory, items: inventoryItems, applySaleStockDeductions } = useInventory();
+    const { items: inventoryItems, applySaleStockDeductions } = useInventory();
     const currentUserId = authUser?.id ?? (typeof localStorage !== 'undefined' ? localStorage.getItem('user_id') : null) ?? null;
 
     /** Restore held sales after navigation or full reload (session-scoped, per logged-in user). */
@@ -231,37 +258,40 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
     }, [heldSales, authUser?.id]);
 
+    // 1.2.14: stock refresh on shop change events moved to InventoryContext (immediate and on every route). The 15 s wait that lived here
+    // (and only on /pos and /inventory) was one of the reasons a sales return's stock showed up late.
+
+    // WP-08-Q6: the shop's sales-tax rule (none unless registered). Read through a ref by the cart callbacks.
+    const [taxPolicy, setTaxPolicy] = useState<SalesTaxPolicy>(NO_TAX);
+    const [taxRegNo, setTaxRegNo] = useState<string | null>(null);
+    const taxPolicyRef = useRef<SalesTaxPolicy>(NO_TAX);
+    taxPolicyRef.current = taxPolicy;
+    const lineTax = useCallback((l: { unitPrice: number; quantity: number; discountAmount?: number; rate: number }) => taxLine(taxPolicyRef.current, l).tax, []);
     useEffect(() => {
-        let debounceTimer: number | undefined;
-        const onRealtime = (e: Event) => {
-            if (pathname !== '/pos' && pathname !== '/inventory') return;
-            const detail = (e as CustomEvent).detail as { type?: string } | undefined;
-            debugTrace('pos:realtime:event', { type: detail?.type, pathname });
-            if (debounceTimer !== undefined) window.clearTimeout(debounceTimer);
-            debounceTimer = window.setTimeout(() => {
-                debugTrace('pos:realtime:refresh-inventory');
-                refreshInventory().catch(() => {});
-            }, 15_000);
-        };
-        window.addEventListener('shop:realtime', onRealtime as EventListener);
-        return () => {
-            if (debounceTimer !== undefined) window.clearTimeout(debounceTimer);
-            window.removeEventListener('shop:realtime', onRealtime as EventListener);
-        };
-    }, [refreshInventory, pathname]);
+        let alive = true;
+        const load = () => Promise.resolve().then(() => shopApi.getSalesTax()).then((t) => { if (!alive) return; setTaxPolicy({ registered: !!t.registered, inclusive: !!t.inclusive }); setTaxRegNo(t.registered ? t.registrationNo : null); }).catch(() => undefined);
+        void load();
+        window.addEventListener('shop:tax-changed', load);
+        return () => { alive = false; window.removeEventListener('shop:tax-changed', load); };
+    }, []);
+    // The rule loaded or changed: every line's tax follows it (a restored cart too).
+    useEffect(() => {
+        setCart((prev) => prev.map((item) => ({ ...item, taxAmount: taxLine(taxPolicy, { unitPrice: item.unitPrice, quantity: item.quantity, discountAmount: item.discountAmount, rate: item.taxRate }).tax })));
+    }, [taxPolicy]);
 
     // Totals Calculation
     const totals = useMemo(() => {
         const subtotal = cart.reduce((sum, item) => sum + (item.unitPrice * item.quantity), 0);
         const discountTotal = cart.reduce((sum, item) => sum + item.discountAmount, 0);
-        const taxTotal = cart.reduce((sum, item) => sum + item.taxAmount, 0);
-        const grandTotal = subtotal - discountTotal + taxTotal;
+        const taxTotal = round2(cart.reduce((sum, item) => sum + item.taxAmount, 0));
+        // WP-08-Q6: prices including tax already hold it; prices excluding tax get it on top.
+        const grandTotal = round2(subtotal - discountTotal + (taxPolicy.inclusive ? 0 : taxTotal));
         const totalPaid = payments.reduce((sum, p) => sum + p.amount, 0);
         const balanceDue = Math.max(0, grandTotal - totalPaid);
         const changeDue = Math.max(0, totalPaid - grandTotal); // Refund/change amount
 
         return { subtotal, taxTotal, discountTotal, grandTotal, totalPaid, balanceDue, changeDue };
-    }, [cart, payments]);
+    }, [cart, payments, taxPolicy.inclusive]);
 
     // Initialize barcode scanner and thermal printer (POS route only — global key listener blocks UI elsewhere)
     useEffect(() => {
@@ -439,7 +469,10 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 storeName: receiptSettings?.shop_name?.trim() || state.printSettings?.posShopName || 'My Shop',
                 storeAddress: receiptSettings?.shop_address?.trim() || state.printSettings?.posShopAddress || '',
                 storePhone: receiptSettings?.shop_phone?.trim() || state.printSettings?.posShopPhone || '',
-                taxId: receiptSettings?.tax_id?.trim() || state.printSettings?.taxId || '',
+                // WP-08-Q6: a registered shop prints its sales-tax registration number.
+                taxId: taxRegNo || receiptSettings?.tax_id?.trim() || state.printSettings?.taxId || '',
+                taxInclusive: taxPolicyRef.current.inclusive,
+                salesTaxRegistered: !!taxRegNo,
                 logoUrl: getFullImageUrl(receiptSettings?.logo_url?.trim()) || receiptSettings?.logo_url?.trim() || state.printSettings?.logoUrl || undefined,
                 receiptNumber: dataToUse.saleNumber,
                 date: new Date(dataToUse.createdAt || Date.now()).toLocaleDateString(),
@@ -458,11 +491,8 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 discount: dataToUse.discountTotal ?? 0,
                 tax: dataToUse.taxTotal ?? 0,
                 total: dataToUse.grandTotal,
-                payments: (dataToUse.paymentDetails || []).map((p: any) => ({
-                    method: p.method,
-                    amount: p.amount,
-                    reference: p.reference
-                })),
+                payments: receiptPayments(Array.isArray(dataToUse.paymentDetails) ? dataToUse.paymentDetails : [],
+                    dataToUse.grandTotal, dataToUse.totalPaid, dataToUse.changeDue),
                 change: dataToUse.changeDue > 0 ? dataToUse.changeDue : undefined,
                 footer: receiptSettings?.footer_message || state.printSettings?.posReceiptFooter || 'Thank you for shopping with us!',
                 reprint_count: dataToUse.reprintCount ?? dataToUse.reprint_count ?? 0,
@@ -483,7 +513,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 } as any);
                 if (!result) ok = false;
             }
-            if (ok) console.log('Receipt printed successfully');
+            if (ok) console.log('Receipt print requested');
             return ok;
         } catch (error: any) {
             console.error('Failed to print receipt:', error);
@@ -543,8 +573,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     setTimeout(() => alert(`Only ${availableStock} available in stock. Cart quantity capped at ${availableStock}.`), 0);
                 }
 
-                const basePrice = item.unitPrice * newQty;
-                const tax = basePrice * (item.taxRate / 100);
+                const tax = lineTax({ unitPrice: item.unitPrice, quantity: newQty, discountAmount: item.discountAmount, rate: item.taxRate });
 
                 newCart[existingItemIndex] = {
                     ...item,
@@ -555,7 +584,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 return newCart;
             }
 
-            const tax = (unitPrice * safeQty) * (product.taxRate / 100);
+            const tax = lineTax({ unitPrice, quantity: safeQty, discountAmount: 0, rate: product.taxRate });
 
             const newItem: POSCartItem = {
                 id: crypto.randomUUID(),
@@ -612,9 +641,8 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 const price = updatedItem.unitPrice;
                 const qty = updatedItem.quantity;
                 const disc = updatedItem.isFree ? price * qty : (price * qty * (updatedItem.discountPercentage / 100));
-                const taxableAmount = (price * qty) - disc;
                 updatedItem.discountAmount = disc;
-                updatedItem.taxAmount = taxableAmount * (updatedItem.taxRate / 100);
+                updatedItem.taxAmount = lineTax({ unitPrice: price, quantity: qty, discountAmount: disc, rate: updatedItem.taxRate });
             }
             return updatedItem;
         }));
@@ -731,51 +759,42 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
     }, []);
 
-    const completeSale = useCallback(async (directPayment?: any) => {
+    const completeSale = useCallback(async (directPayment?: any, opts?: CompleteSaleOptions) => {
         try {
             if (cart.length === 0) {
                 alert('Please add at least one item to the cart.');
                 return;
             }
 
-            const currentPayments = directPayment ? [directPayment] : payments;
-            const currentTotalPaid = directPayment ? directPayment.amount : totals.totalPaid;
-            const currentChangeDue = directPayment ? Math.max(0, directPayment.amount - totals.grandTotal) : totals.changeDue;
+            // UAT25 MD-11: a split tender (cash + online) arrives as an array of payments from the tender panel.
+            const direct = directPayment ? (Array.isArray(directPayment) ? directPayment : [directPayment]) : null;
+            const currentPayments = direct ?? payments;
+            const directPaid = direct ? Math.round(direct.reduce((s: number, p: any) => s + Number(p.amount || 0), 0) * 100) / 100 : 0;
+            const currentTotalPaid = direct ? directPaid : totals.totalPaid;
+            const currentChangeDue = direct ? Math.max(0, Math.round((directPaid - totals.grandTotal) * 100) / 100) : totals.changeDue;
 
             if (currentPayments.length === 0 || currentTotalPaid < totals.grandTotal) {
                 alert('Please add payment covering the sale total.');
                 return;
             }
 
-            let saleNumber = `SALE-${Date.now()}`;
+            const cartKey = JSON.stringify({
+                items: cart.map((i: any) => [i.productId, i.quantity, i.unitPrice, i.discountAmount ?? 0]),
+                pays: currentPayments.map((p: any) => [p.method, p.amount, p.bankAccountId ?? null]),
+                customer: customer?.id ?? null,
+                total: totals.grandTotal,
+            });
+            let saleNumber =
+                unrecordedSaleRef.current?.key === cartKey ? unrecordedSaleRef.current.saleNumber : `SALE-${Date.now()}`;
+            const saleTenant = apiClient.getTenantId();
             const offlineSaleToken = generateLocalId('sn');
-            const saleData = {
-                branchId: selectedBranchId ?? undefined,
-                terminalId: selectedTerminalId ?? undefined,
-                userId: currentUserId ?? undefined,
-                shiftId: currentShift?.id ?? undefined,
-                customerId: customer?.id,
-                loyaltyMemberId: customer?.loyaltyMemberId ?? null,
-                saleNumber,
-                subtotal: totals.subtotal,
-                taxTotal: totals.taxTotal,
-                discountTotal: totals.discountTotal,
-                grandTotal: totals.grandTotal,
-                totalPaid: currentTotalPaid,
-                changeDue: currentChangeDue,
-                paymentMethod: currentPayments.length > 1 ? 'Multiple' : currentPayments[0]?.method || 'Cash',
-                paymentDetails: currentPayments,
-                items: cart.map(item => ({
-                    productId: item.productId,
-                    name: item.name, // Include name for receipt printing
-                    quantity: item.quantity,
-                    unitPrice: item.unitPrice,
-                    taxAmount: item.taxAmount,
-                    discountAmount: item.discountAmount,
-                    subtotal: (item.unitPrice * item.quantity) - item.discountAmount + item.taxAmount
-                })),
-                createdAt: new Date().toISOString()
-            };
+            const saleData: any = buildSalePayload({
+                cart, customer, totals, payments: currentPayments, totalPaid: currentTotalPaid, changeDue: currentChangeDue, saleNumber,
+                branchId: selectedBranchId, terminalId: selectedTerminalId, userId: currentUserId ?? null, shiftId: currentShift?.id ?? null,
+                createdAt: new Date().toISOString(), taxInclusive: taxPolicyRef.current.inclusive,
+            });
+            // WP-08: a one-use approval (price change / discount above the limit) granted at the counter.
+            if (opts?.approvalToken) saleData.approvalToken = opts.approvalToken;
 
             const resolveSaleWarehouseId = (branchId: string | null, productId: string, invItems: InventoryItem[]): string | null =>
                 resolvePosWarehouseWithStock(invItems.find((i) => i.id === productId), branchId);
@@ -820,6 +839,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     reprint_count: 0,
                 };
                 setLastCompletedSale(completedSale);
+                unrecordedSaleRef.current = null;
 
                 applySaleStockDeductions(
                     cart.map((item) => ({ productId: item.productId, quantity: item.quantity })),
@@ -828,7 +848,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 clearCart();
                 setPayments([]);
 
-                window.dispatchEvent(new CustomEvent('shop:realtime', { detail: { type: 'sale_created', saleId: saleId } }));
+                announceShopDataChanged('sale_created', { saleId });
 
                 const shouldAutoPrint = posSettings?.auto_print_receipt ?? true;
                 let printSucceeded = false;
@@ -837,9 +857,9 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 }
                 showSaleToast(
                     printSucceeded
-                        ? 'Sale completed. Receipt printed.'
+                        ? (thermalPrinterRef.current?.lastPrintOutcome?.()?.needsConfirm ? 'Sale completed. Receipt print requested.' : 'Sale completed. Receipt printed.')
                         : shouldAutoPrint
-                          ? 'Sale completed. Receipt could not be printed—use Reprint if needed.'
+                          ? `Sale completed. Receipt not printed${thermalPrinterRef.current?.lastPrintOutcome?.()?.reason ? `: ${thermalPrinterRef.current.lastPrintOutcome().reason}` : '.'} Use Reprint.`
                           : 'Sale completed.',
                     printSucceeded
                 );
@@ -881,9 +901,24 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
                 return { ...completedSale, voiceLink };
             } catch (error: any) {
-                const canQueueOffline = !isBrowserOnline() || isApiConnectivityFailure(error);
+                // Cloud keeps its offline queue. Simple / Network (Option A): the local API or the Main PC records the sale,
+                // or it is not recorded — the cart stays as it is and nothing is booked or promised for later.
+                const canQueueOffline = saleQueueAllowed() && (!isBrowserOnline() || isApiConnectivityFailure(error));
                 if (!canQueueOffline) {
                     console.error('Failed to complete sale:', error);
+                    if (!saleQueueAllowed()) {
+                        const nr = notRecorded(error);
+                        // WP-08: refusals the new tender panel handles itself (approval, no day, no shift): no alert.
+                        if (opts?.quiet && QUIET_SALE_CODES.has(String(nr.code ?? ''))) {
+                            throw Object.assign(nr, { quiet: true, data: (error as any)?.data ?? (nr as any).data });
+                        }
+                        unrecordedSaleRef.current = nr.connectivity ? { key: cartKey, saleNumber } : null;
+                        const text = nr.unconfirmed
+                            ? `Not confirmed: the answer from ${serverName()} did not arrive. The cart is kept. Press Complete again: if the sale was already recorded it is not booked twice.`
+                            : `${nr.message} The cart is kept; nothing was sold.`;
+                        alert(text);
+                        throw Object.assign(nr, { alerted: true, message: text });
+                    }
                     let message = userMessageForApiError(error, 'Unknown error');
                     if (typeof message === 'string' && (message.includes('<!DOCTYPE') || message.includes('<html'))) {
                         message =
@@ -893,6 +928,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     throw error;
                 }
 
+                if (!saleTenant || saleTenant !== apiClient.getTenantId()) throw new Error('Shop changed. Sale was not queued.');
                 saleNumber = `SALE-OFF-${offlineSaleToken}`;
                 const offlineSaleData = {
                     ...saleData,
@@ -922,6 +958,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 }
 
                 await enqueueSyncJob({
+                    tenantId: saleTenant,
                     localId: generateLocalId('saleq'),
                     entityType: 'sale',
                     operation: 'CREATE',
@@ -953,7 +990,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 }
                 showSaleToast(
                     printSucceeded
-                        ? 'Sale saved offline. Receipt printed. Will sync when online.'
+                        ? (thermalPrinterRef.current?.lastPrintOutcome?.()?.needsConfirm ? 'Sale saved offline. Receipt print requested. Will sync when online.' : 'Sale saved offline. Receipt printed. Will sync when online.')
                         : shouldAutoPrint
                           ? 'Sale saved offline (will sync when online). Receipt could not be printed.'
                           : 'Sale saved offline — will sync when online.',
@@ -963,6 +1000,8 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 return completedSale;
             }
         } catch (error: any) {
+            if (error?.alerted || error?.quiet) throw error; // already shown (not recorded, cart kept), or handled by the caller
+            if (opts?.quiet && QUIET_SALE_CODES.has(String(error?.code ?? ''))) throw Object.assign(error, { quiet: true });
             console.error('Failed to complete sale:', error);
             let message = userMessageForApiError(error, 'Unknown error');
             if (typeof message === 'string' && (message.includes('<!DOCTYPE') || message.includes('<html'))) {
@@ -976,19 +1015,19 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
     }, [cart, customer, payments, totals, clearCart, currentUserId, selectedBranchId, selectedTerminalId, currentShift?.id, posSettings, printReceipt, inventoryItems, applySaleStockDeductions]);
 
+    const restoreCart = useCallback((items: POSCartItem[]) => setCart(items.map((i) => ({ ...i }))), []);
+
     const applyGlobalDiscount = useCallback((percentage: number) => {
         setCart(prev => prev.map(item => {
             const price = item.unitPrice;
             const qty = item.quantity;
             const disc = item.isFree ? price * qty : (price * qty * (percentage / 100));
-            // Ensure tax is calculated on the discounted amount
-            const taxableAmount = Math.max(0, (price * qty) - disc);
-
+            // Tax is on the discounted amount (the shared rule).
             return {
                 ...item,
                 discountPercentage: percentage,
                 discountAmount: disc,
-                taxAmount: taxableAmount * (item.taxRate / 100)
+                taxAmount: lineTax({ unitPrice: price, quantity: qty, discountAmount: disc, rate: item.taxRate })
             };
         }));
     }, []);
@@ -1002,6 +1041,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         removeFromCart,
         updateCartItem,
         clearCart,
+        restoreCart,
         applyGlobalDiscount,
         customer,
         setCustomer,
@@ -1043,6 +1083,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         removeFromCart,
         updateCartItem,
         clearCart,
+        restoreCart,
         applyGlobalDiscount,
         customer,
         payments,

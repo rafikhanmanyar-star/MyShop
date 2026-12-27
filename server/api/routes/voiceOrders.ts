@@ -1,3 +1,5 @@
+import { notificationStream } from '../notificationStream.js';
+import { editionRouter } from '../editionRouter.js';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
@@ -43,53 +45,27 @@ const voiceUpload = multer({
     },
 });
 
-export const shopVoiceOrdersRouter = express.Router();
-export const mobileVoiceOrdersRouter = express.Router();
+export const shopVoiceOrdersRouter = editionRouter('shop/voice-orders');
+export const mobileVoiceOrdersRouter = editionRouter('mobile/voice-orders');
 
 console.log('✅ Voice orders routers initialized');
 
 // ─── POS / Shop SSE ─────────────────────────────────────────────────
 shopVoiceOrdersRouter.get('/stream', checkRole(['admin', 'pos_cashier']), async (req: any, res) => {
-    const tenantId = req.tenantId;
-    res.writeHead(200, {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        Connection: 'keep-alive',
-        'X-Accel-Buffering': 'no',
-    });
-    res.write(`data: ${JSON.stringify({ type: 'connected', tenantId })}\n\n`);
-    const heartbeat = setInterval(() => {
-        res.write(`data: ${JSON.stringify({ type: 'heartbeat', timestamp: new Date().toISOString() })}\n\n`);
-    }, 30000);
-
-    const db = getDatabaseService();
-    const pool = db.getPool();
-    let pgClient: any = null;
-    if (pool) {
-        try {
-            pgClient = await pool.connect();
-            await pgClient.query('LISTEN new_voice_order');
-            await pgClient.query('LISTEN voice_order_updated');
-            pgClient.on('notification', (msg: any) => {
-                try {
-                    const payload = JSON.parse(msg.payload);
-                    if (payload.tenantId !== tenantId) return;
-                    const type = msg.channel === 'new_voice_order' ? 'new_voice_order' : 'voice_order_updated';
-                    res.write(`data: ${JSON.stringify({ type, ...payload })}\n\n`);
-                } catch { /* ignore */ }
-            });
-        } catch (err) {
-            console.error('Voice order SSE error:', err);
-        }
-    }
-    req.on('close', () => {
-        clearInterval(heartbeat);
-        if (pgClient) {
-            pgClient.query('UNLISTEN new_voice_order').catch(() => {});
-            pgClient.query('UNLISTEN voice_order_updated').catch(() => {});
-            pgClient.release();
-        }
-    });
+  const tenantId = req.tenantId;
+  return notificationStream(req, res, {
+    pool: () => getDatabaseService().getPool(),
+    connected: { tenantId },
+    channels: ['new_voice_order', 'voice_order_updated'],
+    receive(msg, send) {
+      try {
+          const payload = JSON.parse(msg.payload ?? '');
+          if (payload.tenantId !== tenantId) return;
+          const type = msg.channel === 'new_voice_order' ? 'new_voice_order' : 'voice_order_updated';
+          send({ type, ...payload });
+      } catch { /* ignore */ }
+    },
+  });
 });
 
 shopVoiceOrdersRouter.get('/settings', checkRole(['admin']), async (req: any, res) => {

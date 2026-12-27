@@ -1,35 +1,44 @@
+import {staffOperation} from '../../../services/hybridOrderCenter';
+import {useAuth} from '../../../context/AuthContext';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Map, Bike, Settings, UserCheck } from 'lucide-react';
 import { mobileOrdersApi, type PosRidersOverview } from '../../../services/mobileOrdersApi';
 import { useMobileOrders } from '../../../context/MobileOrdersContext';
 import type { OpsSlideTab } from './OrderCenterOpsSlideOver';
 
+import {useOrderCenter} from '../../../context/OrderCenterContext';
 interface Props {
     ridersOverview: PosRidersOverview | null;
     onOpen: (tab: OpsSlideTab) => void;
 }
 
 export function OrderCenterToolbar({ ridersOverview, onOpen }: Props) {
-    const stats = ridersOverview?.stats;
-    const { userActivityTick } = useMobileOrders();
+    const {hybrid,snapshot}=useOrderCenter();
+    const {user}=useAuth();
+    const [localStats,setStats]=useState<PosRidersOverview['stats']>();
+    const stats = hybrid?localStats:ridersOverview?.stats;
+    const userActivityTick = useMobileOrders()?.userActivityTick;
     const [onlineNow, setOnlineNow] = useState<number | null>(null);
 
     const loadOnlineCount = useCallback(async () => {
         try {
-            const data = await mobileOrdersApi.getOnlineUsers(5);
+            const data = hybrid?await staffOperation('online'):await mobileOrdersApi.getOnlineUsers(5);
             setOnlineNow(data.stats?.online_now ?? 0);
         } catch {
             setOnlineNow(null);
         }
-    }, []);
+    }, [hybrid]);
 
     useEffect(() => {
+        const fleet=()=>{if(hybrid)void staffOperation('fleet').then(x=>setStats(x.stats)).catch(()=>setStats(undefined))};
+        fleet();
+        const refresh=window.setInterval(fleet,30000);
         void loadOnlineCount();
         const id = window.setInterval(() => void loadOnlineCount(), 30_000);
-        return () => clearInterval(id);
-    }, [loadOnlineCount, userActivityTick]);
+        return () => {clearInterval(id);clearInterval(refresh)};
+    }, [hybrid,loadOnlineCount, userActivityTick]);
 
-    return (
+        return (
         <div className="flex flex-wrap items-center gap-2">
             {stats && (
                 <div className="hidden lg:flex items-center gap-3 text-[0.65rem] font-semibold text-slate-500 dark:text-slate-400 mr-1">
@@ -80,14 +89,14 @@ export function OrderCenterToolbar({ ridersOverview, onOpen }: Props) {
                     </span>
                 )}
             </button>
-            <button
+            {(!hybrid||user?.role==='admin')&&<button
                 type="button"
                 onClick={() => onOpen('settings')}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
             >
                 <Settings className="w-3.5 h-3.5" />
                 Mobile settings
-            </button>
+            </button>}
         </div>
     );
 }

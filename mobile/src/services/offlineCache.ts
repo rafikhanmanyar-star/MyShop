@@ -1,3 +1,4 @@
+import {scopeKey} from './channel';
 /**
  * Offline cache: IndexedDB store for discover, shop info, full product catalog
  * (products, categories, brands) per shop. Used when offline or API fails.
@@ -76,7 +77,7 @@ export async function setShop(shopSlug: string, data: Omit<CachedShop, 'cachedAt
     const payload: CachedShop = { ...data, cachedAt: new Date().toISOString() };
     return new Promise((resolve, reject) => {
         const tx = db.transaction('shops', 'readwrite');
-        tx.objectStore('shops').put(payload, shopSlug);
+        tx.objectStore('shops').put(payload, scopeKey(shopSlug));
         tx.oncomplete = () => { db.close(); resolve(); };
         tx.onerror = () => { db.close(); reject(tx.error); };
     });
@@ -86,7 +87,7 @@ export async function getShop(shopSlug: string): Promise<CachedShop | null> {
     const db = await openDb();
     return new Promise((resolve, reject) => {
         const tx = db.transaction('shops', 'readonly');
-        const req = tx.objectStore('shops').get(shopSlug);
+        const req = tx.objectStore('shops').get(scopeKey(shopSlug));
         req.onsuccess = () => { db.close(); resolve((req.result as CachedShop) || null); };
         req.onerror = () => { db.close(); reject(req.error); };
     });
@@ -96,7 +97,7 @@ export async function setProducts(shopSlug: string, items: any[]): Promise<void>
     const db = await openDb();
     return new Promise((resolve, reject) => {
         const tx = db.transaction('products', 'readwrite');
-        tx.objectStore('products').put({ items, cachedAt: new Date().toISOString() }, shopSlug);
+        tx.objectStore('products').put({ items, cachedAt: new Date().toISOString() }, scopeKey(shopSlug));
         tx.oncomplete = () => { db.close(); resolve(); };
         tx.onerror = () => { db.close(); reject(tx.error); };
     });
@@ -106,7 +107,7 @@ export async function getProducts(shopSlug: string): Promise<{ items: any[]; cac
     const db = await openDb();
     return new Promise((resolve, reject) => {
         const tx = db.transaction('products', 'readonly');
-        const req = tx.objectStore('products').get(shopSlug);
+        const req = tx.objectStore('products').get(scopeKey(shopSlug));
         req.onsuccess = () => { db.close(); resolve((req.result as { items: any[]; cachedAt?: string }) || null); };
         req.onerror = () => { db.close(); reject(req.error); };
     });
@@ -116,7 +117,7 @@ export async function setCategories(shopSlug: string, items: any[]): Promise<voi
     const db = await openDb();
     return new Promise((resolve, reject) => {
         const tx = db.transaction('categories', 'readwrite');
-        tx.objectStore('categories').put({ items, cachedAt: new Date().toISOString() }, shopSlug);
+        tx.objectStore('categories').put({ items, cachedAt: new Date().toISOString() }, scopeKey(shopSlug));
         tx.oncomplete = () => { db.close(); resolve(); };
         tx.onerror = () => { db.close(); reject(tx.error); };
     });
@@ -126,7 +127,7 @@ export async function getCategories(shopSlug: string): Promise<{ items: any[]; c
     const db = await openDb();
     return new Promise((resolve, reject) => {
         const tx = db.transaction('categories', 'readonly');
-        const req = tx.objectStore('categories').get(shopSlug);
+        const req = tx.objectStore('categories').get(scopeKey(shopSlug));
         req.onsuccess = () => { db.close(); resolve((req.result as { items: any[]; cachedAt?: string }) || null); };
         req.onerror = () => { db.close(); reject(req.error); };
     });
@@ -136,7 +137,7 @@ export async function setBrands(shopSlug: string, items: any[]): Promise<void> {
     const db = await openDb();
     return new Promise((resolve, reject) => {
         const tx = db.transaction('brands', 'readwrite');
-        tx.objectStore('brands').put({ items, cachedAt: new Date().toISOString() }, shopSlug);
+        tx.objectStore('brands').put({ items, cachedAt: new Date().toISOString() }, scopeKey(shopSlug));
         tx.oncomplete = () => { db.close(); resolve(); };
         tx.onerror = () => { db.close(); reject(tx.error); };
     });
@@ -146,7 +147,7 @@ export async function getBrands(shopSlug: string): Promise<{ items: any[]; cache
     const db = await openDb();
     return new Promise((resolve, reject) => {
         const tx = db.transaction('brands', 'readonly');
-        const req = tx.objectStore('brands').get(shopSlug);
+        const req = tx.objectStore('brands').get(scopeKey(shopSlug));
         req.onsuccess = () => { db.close(); resolve((req.result as { items: any[]; cachedAt?: string }) || null); };
         req.onerror = () => { db.close(); reject(req.error); };
     });

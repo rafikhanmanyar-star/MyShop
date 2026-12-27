@@ -64,7 +64,7 @@ To verify if the database is actually reachable:
 ```powershell
 # Install psql (PostgreSQL client) if you don't have it
 # Then test the connection:
-psql "postgresql://myshop_db_staging_user:1svMSUH15ssv1LA0AVYPVJSHaWy2lfEj@dpg-d6aqlkumcj7s73ekis60-a.oregon-postgres.render.com:5432/myshop_db_staging"
+psql "postgresql://myshop_db_staging_user:<password>@dpg-d6aqlkumcj7s73ekis60-a.oregon-postgres.render.com:5432/myshop_db_staging"
 ```
 
 If this command times out, your network cannot reach the Render database.

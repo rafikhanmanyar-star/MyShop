@@ -8,8 +8,8 @@ export function showProcurementToast(message: string, type: ProcurementToastType
     type === 'success'
       ? 'bg-success text-white'
       : type === 'error'
-        ? 'bg-destructive text-white'
-        : 'bg-slate-700 text-white dark:bg-slate-600';
+        ? 'bg-danger text-white'
+        : 'border border-border bg-surface-3 text-fg';
   el.className = [
     'fixed bottom-4 right-4 z-[10000] max-w-sm rounded-xl px-4 py-3 text-sm font-medium shadow-erp-md transition-opacity duration-200',
     tone,

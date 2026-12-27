@@ -1,6 +1,10 @@
+import { EDITION } from '../../../config/edition';
 import React, { useState, useEffect } from 'react';
 import { X, Wallet, UserCheck, AlertCircle } from 'lucide-react';
 import { shiftsApi, shopApi } from '../../../services/shopApi';
+import { useAuth } from '../../../context/AuthContext';
+import { printShiftZ } from './shiftZSlip';
+import type { PrintOutcome } from '../../../services/printer/printDocument';
 
 interface TerminalCloseModalProps {
   shiftId: string;
@@ -8,6 +12,7 @@ interface TerminalCloseModalProps {
     opening_cash: number;
     expectedCash: number;
     cashCollected: number;
+    riderCashReceived?: number;
     totalRefundAmount: number;
     pettyCashUsed: number;
     totalSales: number;
@@ -26,6 +31,20 @@ export default function TerminalCloseModal({ shiftId, stats, onClose, onSuccess 
   const [recipients, setRecipients] = useState<{ id: string; name: string; role: string }[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // WP-11: after closing, the {EDITION==='cloud'?'Z-slip':'Daily Closing Report'} prints and its outcome is shown (a failure is never shown as printed).
+  const { tenant } = useAuth();
+  const [closed, setClosed] = useState(false);
+  const [zOutcome, setZOutcome] = useState<PrintOutcome | null>(null);
+  const [printing, setPrinting] = useState(false);
+  const printZ = async () => {
+    setPrinting(true);
+    setZOutcome(await printShiftZ(tenant?.company_name || tenant?.name || '', shiftId));
+    setPrinting(false);
+  };
+  const finish = () => {
+    onSuccess();
+    onClose();
+  };
 
   const actualNum = parseFloat(closingCashActual) || 0;
   const variance = actualNum - stats.expectedCash;
@@ -50,8 +69,8 @@ export default function TerminalCloseModal({ shiftId, stats, onClose, onSuccess 
         handoverToUserId: handoverToUserId || undefined,
         handoverAmount: handoverAmount ? parseFloat(handoverAmount) : undefined,
       });
-      onSuccess();
-      onClose();
+      setClosed(true);
+      void printZ();
     } catch (err: any) {
       setError(err?.message || err?.error || 'Failed to close shift');
     } finally {
@@ -59,11 +78,35 @@ export default function TerminalCloseModal({ shiftId, stats, onClose, onSuccess 
     }
   };
 
+  if (closed) {
+    return (
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-label="Shift closed">
+        <div className="bg-card rounded-2xl shadow-xl max-w-md w-full p-6 space-y-3 text-sm" data-testid="shift-closed">
+          <h2 className="text-xl font-bold text-foreground">Shift closed</h2>
+          <p>✓ The shift is closed and its Z figures are stored.</p>
+          {printing || !zOutcome ? (
+            <p>Printing the {EDITION==='cloud'?'Z-slip':'Daily Closing Report'}…</p>
+          ) : zOutcome.ok ? (
+            <p>✓ {EDITION==='cloud'?'Z-slip':'Daily Closing Report'} printed{zOutcome.printer ? ` on ${zOutcome.printer}` : ''}.</p>
+          ) : zOutcome.needsConfirm ? (
+            <p>The print dialog was shown. If nothing printed, print again.</p>
+          ) : (
+            <p className="text-rose-600">✗ {EDITION==='cloud'?'Z-slip':'Daily Closing Report'} not printed: {zOutcome.reason}</p>
+          )}
+          <div className="flex justify-end gap-2 pt-2">
+            <button type="button" onClick={() => void printZ()} disabled={printing} className="px-4 py-2 rounded-xl border border-slate-300 font-medium disabled:opacity-50">{EDITION==='cloud'?'Print again':'Print Closing Report'}</button>
+            <button type="button" onClick={finish} disabled={printing} className="px-4 py-2 rounded-xl bg-indigo-600 text-white font-medium disabled:opacity-50">Done</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
       <div className="bg-card rounded-2xl shadow-xl max-w-lg w-full max-h-[90vh] overflow-y-auto">
         <div className="flex items-center justify-between p-6 border-b border-border">
-          <h2 className="text-xl font-bold text-foreground">Close Terminal</h2>
+          <h2 className="text-xl font-bold text-foreground">{EDITION==='network'?'Close Counter Shift':'Close Terminal'}</h2>
           <button type="button" onClick={onClose} className="p-2 rounded-lg hover:bg-muted text-muted-foreground">
             <X className="w-5 h-5" />
           </button>
@@ -85,6 +128,7 @@ export default function TerminalCloseModal({ shiftId, stats, onClose, onSuccess 
             <div className="bg-muted/80 rounded-xl p-4">
               <p className="text-muted-foreground font-medium">Cash Sales</p>
               <p className="text-lg font-bold text-foreground">{Number(stats.cashCollected).toFixed(2)}</p>
+              {!!stats.riderCashReceived && <p>Cash Received from Riders {stats.riderCashReceived.toFixed(2)}</p>}
             </div>
             <div className="bg-muted/80 rounded-xl p-4">
               <p className="text-muted-foreground font-medium">Refunds</p>
@@ -102,7 +146,7 @@ export default function TerminalCloseModal({ shiftId, stats, onClose, onSuccess 
           </div>
 
           <div>
-            <label className="block text-sm font-medium text-foreground mb-1">Actual Cash Counted *</label>
+            <label className="block text-sm font-medium text-foreground mb-1">{EDITION==='cloud'?'Actual Cash Counted':'Actual Cash in Drawer'} *</label>
             <input
               type="number"
               step="0.01"
@@ -115,7 +159,7 @@ export default function TerminalCloseModal({ shiftId, stats, onClose, onSuccess 
           </div>
 
           <div className="rounded-xl p-4 border bg-muted/80">
-            <p className="text-sm font-medium text-muted-foreground">Variance (Actual − Expected)</p>
+            <p className="text-sm font-medium text-muted-foreground">{EDITION==='cloud'?'Variance (Actual − Expected)':'Cash Shortage / Excess'}</p>
             <p className={`text-xl font-bold ${variance < 0 ? 'text-rose-600' : variance > 0 ? 'text-emerald-600' : 'text-foreground'}`}>
               {variance.toFixed(2)} {variance < 0 ? '(Shortage)' : variance > 0 ? '(Excess)' : ''}
             </p>
@@ -177,7 +221,7 @@ export default function TerminalCloseModal({ shiftId, stats, onClose, onSuccess 
               disabled={submitting}
               className="flex-1 py-3 rounded-xl bg-indigo-600 text-white font-medium hover:bg-indigo-700 disabled:opacity-50"
             >
-              {submitting ? 'Closing…' : 'Close shift & hand over'}
+              {submitting ? 'Closing…' : EDITION==='network'?'Close Counter Shift':'Close shift & hand over'}
             </button>
           </div>
         </form>

@@ -4,6 +4,7 @@
  */
 
 import { useEffect } from 'react';
+import { canReachServer } from '../config/connectivity';
 import {
   runOnlineSyncPipeline,
   subscribeToBrowserOnline,
@@ -50,7 +51,7 @@ export function SyncOnOnline() {
     });
 
     intervalId = window.setInterval(() => {
-      if (typeof navigator === 'undefined' || !navigator.onLine) return;
+      if (!canReachServer()) return;
       void (async () => {
         if (await hasUnifiedOutboxWork()) {
           debugTrace('sync:outbox-retry');
@@ -59,7 +60,7 @@ export function SyncOnOnline() {
       })();
     }, OUTBOX_RETRY_MS);
 
-    if (typeof navigator !== 'undefined' && navigator.onLine) {
+    if (canReachServer()) {
       void (async () => {
         debugTrace('sync:initial-scheduled', { minDelayMs: INITIAL_SYNC_DELAY_MS });
         await Promise.all([

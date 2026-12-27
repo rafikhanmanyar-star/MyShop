@@ -67,9 +67,7 @@ export default function Header() {
 
     const shopInitial = (state.shop?.company_name || state.shop?.name || 'M').charAt(0).toUpperCase();
 
-    const deliverLabel =
-        (state.shop?.address || state.branding?.address)?.trim() ||
-        (state.shop?.company_name || state.shop?.name || 'Tap to set at checkout');
+    const deliverLabel=state.shop?.company_name||state.shop?.name||shopSlug;
 
     return (
         <header className="main-header main-header--compact">
@@ -89,17 +87,15 @@ export default function Header() {
                     )}
                 </Link>
 
-                <Link to={`/${shopSlug}/checkout`} className="header-deliver-to">
+                <div className="header-deliver-to">
                     <div className="header-deliver-to__inner">
-                        <span className="header-deliver-to__label">Deliver to</span>
+                        <span className="header-deliver-to__label">Shopping at</span>
                         <span className="header-deliver-to__row">
                             <span className="header-deliver-to__addr">{deliverLabel}</span>
-                            <svg className="header-deliver-to__chev" width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden>
-                                <path d="M6 9l6 6 6-6" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
-                            </svg>
+                            
                         </span>
                     </div>
-                </Link>
+                </div>
 
                 <div className="user-section">
                     <Link

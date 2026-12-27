@@ -17,24 +17,31 @@ const MODULES = [
   { key: 'owners', label: 'Owners' },
 ] as const;
 
-const FIELD_LIBRARY: Record<string, string[]> = {
-  sales: ['sale_id', 'sold_at', 'branch', 'cashier', 'sku', 'qty', 'line_total', 'tax', 'discount', 'tender'],
-  inventory: ['sku', 'warehouse', 'on_hand', 'reserved', 'batch', 'expiry', 'valuation_fifo', 'valuation_wavg'],
-  accounting: ['account_code', 'account_name', 'debit', 'credit', 'journal', 'period'],
-  customers: ['customer_id', 'name', 'segment', 'ltv', 'last_purchase', 'ar_balance'],
-  suppliers: ['supplier_id', 'name', 'ap_balance', 'lead_time', 'fill_rate'],
-  projects: ['project_id', 'name', 'status', 'budget', 'actual'],
-  units: ['unit_id', 'label', 'occupancy'],
-  brokers: ['broker_id', 'name', 'commission_rate'],
-  owners: ['owner_id', 'name', 'equity_share'],
-};
+import {FIELD_LIBRARY,validTemplate} from '../../../../../server/shared/reportFields';
+import {reportsApi} from '../../../services/reportsApi';
+const fieldLabel=(field:string)=>field.replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase());
 
 const CustomReportBuilder: React.FC = () => {
   const [moduleKey, setModuleKey] = useState<(typeof MODULES)[number]['key']>('sales');
-  const [available, setAvailable] = useState<string[]>(() => [...FIELD_LIBRARY.sales]);
+  const [available, setAvailable] = useState<string[]>(() => FIELD_LIBRARY.sales.filter(f=>!['sale_id','sold_at','line_total'].includes(f)));
   const [selected, setSelected] = useState<string[]>(['sale_id', 'sold_at', 'line_total']);
   const [dragField, setDragField] = useState<string | null>(null);
   const [templateName, setTemplateName] = useState('');
+  const [saving,setSaving]=useState(false);
+  const [notice,setNotice]=useState('');
+  const [saved,setSaved]=useState<any[]>([]);
+  const refresh=async()=>setSaved((await reportsApi.listTemplates()).items.filter((t:any)=>validTemplate(t.name,t.moduleKey,t.definition)));
+  React.useEffect(()=>{void refresh().catch(()=>setNotice('Could not load templates.'))},[]);
+  const save=async()=>{
+    if(saving||!validTemplate(templateName,moduleKey,{fields:selected}))return;
+    setSaving(true);setNotice('');
+    try{
+      await reportsApi.upsertTemplate({name:templateName.trim(),moduleKey,definition:{fields:selected}});
+      setNotice('Column template saved.');
+      await refresh().catch(()=>setNotice('Saved. Reopen to reload templates.'));
+    }catch{setNotice('Save failed. Your columns are still here.')}
+    finally{setSaving(false)}
+  };
 
   const moveToSelected = useCallback(
     (field: string) => {
@@ -85,7 +92,7 @@ const CustomReportBuilder: React.FC = () => {
       <div>
         <h2 className="text-xl font-bold tracking-tight text-[#0B2A5B] dark:text-slate-100">Custom report builder</h2>
         <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-          Drag fields into the canvas, add aggregates, grouping, and formulas — persisted as templates and schedulable.
+          Select and arrange columns. Templates save the layout only. Running, formulas and scheduling are unavailable.
         </p>
       </div>
 
@@ -104,8 +111,14 @@ const CustomReportBuilder: React.FC = () => {
               </option>
             ))}
           </Select>
+          <label>Load column template<select value="" onChange={e=>{
+            const t=saved.find(v=>v.id===e.target.value);if(!t||!window.confirm('Replace the current column selection?'))return;
+            setModuleKey(t.moduleKey);setSelected(t.definition.fields);setTemplateName(t.name);
+            setAvailable(FIELD_LIBRARY[t.moduleKey].filter(f=>!t.definition.fields.includes(f)));
+          }}><option value="">Choose…</option>{saved.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label>
+          <p role="status">{notice}</p>
           <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
-            Dynamic joins and pivot mode map to generated SQL / Prisma queries on the reporting worker.
+            Choose fields from one dataset.
           </p>
         </Card>
 
@@ -121,7 +134,7 @@ const CustomReportBuilder: React.FC = () => {
             <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100">Report canvas (columns)</h3>
             <span className="text-xs text-slate-500">Drop fields here</span>
           </div>
-          <div className="mt-3 flex min-h-[140px] flex-wrap gap-2">
+          <div className="mt-3 flex min-h-24 items-start content-start flex-wrap gap-2">
             {selected.map((f, idx) => (
               <motion.div
                 layout
@@ -140,7 +153,9 @@ const CustomReportBuilder: React.FC = () => {
                 }}
                 data-idx={idx}
               >
-                {f}
+                {fieldLabel(f)}
+                <button type="button" className="mx-2" aria-label={'Move '+fieldLabel(f)+' left'} disabled={!idx} onClick={()=>reorderSelected(idx,idx-1)}>←</button>
+                <button type="button" aria-label={'Remove '+fieldLabel(f)} onClick={()=>moveToAvailable(f)}>×</button>
               </motion.div>
             ))}
           </div>
@@ -167,7 +182,7 @@ const CustomReportBuilder: React.FC = () => {
                 onClick={() => moveToSelected(f)}
                 className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:border-[#0047AB]/50 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
               >
-                {f}
+                {fieldLabel(f)}
               </button>
             ))}
           </div>
@@ -186,18 +201,13 @@ const CustomReportBuilder: React.FC = () => {
             <Button
               type="button"
               variant="primary"
-              onClick={() => {
-                window.dispatchEvent(
-                  new CustomEvent('reports:save-template', {
-                    detail: { name: templateName, moduleKey, fields: selected },
-                  })
-                );
-              }}
+              disabled={saving||!validTemplate(templateName,moduleKey,{fields:selected})}
+              onClick={save}
             >
-              Queue save (hook to API)
+              {saving?'Saving…':'Save column template'}
             </Button>
-            <Button type="button" variant="outline" onClick={() => moveToAvailable(selected[selected.length - 1])}>
-              Pop last column
+            <Button type="button" variant="outline" disabled={!selected.length} onClick={() => moveToAvailable(selected[selected.length - 1])}>
+              Remove last column
             </Button>
           </div>
         </Card>

@@ -1,20 +1,31 @@
 
+import {getSetupStatus} from '../../../config/edition';
 import React, { useState } from 'react';
+import {useAuth} from '../../../context/AuthContext';
 import { useAccounting } from '../../../context/AccountingContext';
 import { CURRENCY, ICONS } from '../../../constants';
 import Card from '../../ui/Card';
+
+export function allZero(a:any){
+  return [a.balance,a.totalDebit,a.totalCredit].every(v=>v===0);
+}
 
 const FinancialStatements: React.FC = () => {
     const {
         totalRevenue, grossProfit, netMargin, totalCOGS, totalExpenses,
         netProfit, accounts, totalAssets, totalLiabilities, totalEquity,
-        receivablesTotal, customerAdvances, inventoryEquityAdjustment, salesBySource, loading
+        receivablesTotal, customerAdvances, inventoryEquityAdjustment, inventoryBookDifference, salesBySource, loading
     } = useAccounting();
 
     const [statementType, setStatementType] = useState<'pnl' | 'balanceSheet'>('pnl');
 
+    const {tenant}=useAuth();
+    const [hidden,setHidden]=useState({pnl:false,balanceSheet:false});
+    const hide=hidden[statementType];
+    const visible=(a:any)=>!hide||!allZero(a);
     const advances = Math.max(0, Number(customerAdvances) || 0);
-    const invAdj = Number(inventoryEquityAdjustment) || 0;
+    const invAdj = Number(inventoryEquityAdjustment) || 0; // 0 since uat.30: inventory is shown as booked
+    const invDiff = Number(inventoryBookDifference) || 0;
     const isTradeReceivable = (a: any) =>
         a?.code === '11201' || a?.code === 'AST-120' ||
         (a?.type === 'Asset' && /^trade\s+receivable/i.test(String(a?.name || '')));
@@ -22,8 +33,8 @@ const FinancialStatements: React.FC = () => {
         a?.type === 'Asset' && (/^113\d{2}$/.test(String(a?.code || '')) || a?.code === 'AST-110');
 
     // Expense accounts
-    const expenseAccounts = accounts.filter((a: any) => a.type === 'Expense');
-    const incomeAccounts = accounts.filter((a: any) => a.type === 'Income');
+    const expenseAccounts = accounts.filter((a: any) => a.type === 'Expense' && visible(a));
+    const incomeAccounts = accounts.filter((a: any) => a.type === 'Income' && visible(a));
     const assetAccounts = accounts.filter((a: any) => a.type === 'Asset');
     // Primary inventory account that absorbs the live-valuation adjustment (so the asset line
     // items still foot to Total Assets when there are several 113xx accounts).
@@ -32,11 +43,11 @@ const FinancialStatements: React.FC = () => {
             assetAccounts.find((a: any) => isInventoryAcct(a)))?.id ?? null;
 
     const posRevenue = salesBySource?.pos?.totalRevenue || 0;
-    const mobileRevenue = salesBySource?.mobile?.totalRevenue || 0;
+    const mobileRevenue = salesBySource?.mobile?.netRevenue ?? salesBySource?.mobile?.totalRevenue ?? 0;
 
     return (
         <div className="space-y-6 animate-fade-in flex flex-col h-full shadow-inner">
-            <div className="flex justify-between items-center mb-4">
+            <div className="flex flex-wrap justify-between items-center mb-4 print:hidden">
                 <div className="flex gap-2 p-1 bg-card dark:bg-slate-900 border border-border dark:border-slate-700 rounded-xl">
                     <button
                         onClick={() => setStatementType('pnl')}
@@ -54,7 +65,8 @@ const FinancialStatements: React.FC = () => {
                     </button>
                 </div>
                 <div className="flex gap-2">
-                    <button className="px-4 py-2 bg-card dark:bg-slate-900 border border-border dark:border-slate-700 rounded-xl text-xs font-bold text-muted-foreground hover:bg-muted/50 dark:hover:bg-slate-800 transition-all flex items-center gap-2">
+                    <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={hide} onChange={e=>setHidden({...hidden,[statementType]:e.target.checked})}/>Hide zero-value accounts</label>
+                    <button onClick={()=>window.print()} className="px-4 py-2 bg-card dark:bg-slate-900 border border-border dark:border-slate-700 rounded-xl text-xs font-bold text-muted-foreground hover:bg-muted/50 dark:hover:bg-slate-800 transition-all flex items-center gap-2">
                         {ICONS.print} Print PDF
                     </button>
                 </div>
@@ -66,13 +78,14 @@ const FinancialStatements: React.FC = () => {
                 </div>
             )}
 
-            <Card className="border-none dark:border dark:border-slate-700/80 shadow-sm flex-1 overflow-y-auto bg-card dark:bg-slate-900/50 p-6 sm:p-12 w-full min-w-0 max-w-none font-serif border-t-8 border-slate-900 dark:border-t-slate-600 rounded-none shadow-2xl">
+            <style>{'@media print {body:has(.financial-print) *:not(:has(.financial-print)):not(.financial-print):not(.financial-print *){display:none!important} body:has(.financial-print), body *:has(.financial-print), .financial-print{display:block!important;height:auto!important;max-height:none!important;overflow:visible!important;position:static!important;box-shadow:none!important;animation:none!important} .financial-print *{color:#111!important;background:white!important}}'}</style>
+            <Card className="financial-print border-none dark:border dark:border-slate-700/80 shadow-sm flex-1 overflow-y-auto bg-card dark:bg-slate-900/50 p-6 sm:p-12 w-full min-w-0 max-w-none font-serif border-t-8 border-slate-900 dark:border-t-slate-600 rounded-none shadow-2xl">
                 <div className="text-center mb-12">
-                    <h2 className="text-2xl font-semibold text-foreground uppercase tracking-[0.2em]">MyShop Retail Enterprise</h2>
+                    <h2 className="text-2xl font-semibold text-foreground uppercase tracking-[0.2em]">{getSetupStatus()?.shopName||tenant?.company_name||'Shop'}</h2>
                     <p className="text-xs font-bold text-muted-foreground uppercase tracking-widest mt-2">
                         {statementType === 'pnl' ? 'Statement of Comprehensive Income' : 'Statement of Financial Position'}
                     </p>
-                    <p className="text-xs text-muted-foreground italic mt-1">For the period ended {new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}</p>
+                    <p className="text-xs text-muted-foreground italic mt-1">All recorded periods · Generated {new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}</p>
                 </div>
 
                 {statementType === 'pnl' ? (
@@ -85,7 +98,7 @@ const FinancialStatements: React.FC = () => {
                             </div>
                             {incomeAccounts.map((acc: any) => (
                                 <div key={acc.id} className="flex justify-between px-4 mb-2 italic">
-                                    <span className="text-sm text-muted-foreground">{acc.name}</span>
+                                    <span className="text-sm text-muted-foreground">{acc.code} — {acc.name}</span>
                                     <span className="text-sm font-bold text-foreground">{Number(acc.balance).toLocaleString()}</span>
                                 </div>
                             ))}
@@ -138,18 +151,18 @@ const FinancialStatements: React.FC = () => {
                                 <span className="text-sm font-semibold uppercase text-foreground">3. Operating Expenses</span>
                                 <span className="text-sm font-semibold text-muted-foreground italic font-mono">(Indirect)</span>
                             </div>
-                            {expenseAccounts.filter(a => a.code !== 'EXP-500').map((acc: any) => (
+                            {expenseAccounts.filter(a => !['EXP-500','51001'].includes(a.code)).map((acc: any) => (
                                 <div key={acc.id} className="flex justify-between px-4 mb-3 italic group">
-                                    <span className="text-sm text-muted-foreground group-hover:pl-2 transition-all">{acc.name}</span>
+                                    <span className="text-sm text-muted-foreground group-hover:pl-2 transition-all">{acc.code} — {acc.name}</span>
                                     <span className="text-sm font-bold text-muted-foreground group-hover:text-foreground">{Number(acc.balance).toLocaleString()}</span>
                                 </div>
                             ))}
-                            {expenseAccounts.filter(a => a.code !== 'EXP-500').length === 0 && (
+                            {expenseAccounts.filter(a => !['EXP-500','51001'].includes(a.code)).length === 0 && (
                                 <div className="px-4 mb-3 italic text-sm text-slate-300 dark:text-slate-500">No indirect expenses recorded</div>
                             )}
                             <div className="flex justify-between px-4 font-semibold border-y border-dashed border-border py-3 mt-4">
                                 <span className="text-sm uppercase text-muted-foreground italic">Total Indirect Costs</span>
-                                <span className="text-sm font-mono">({Math.max(0, totalExpenses - totalCOGS).toLocaleString()})</span>
+                                <span className="text-sm font-mono">({(totalExpenses - totalCOGS).toLocaleString()})</span>
                             </div>
                         </div>
 
@@ -158,8 +171,8 @@ const FinancialStatements: React.FC = () => {
                             <div className="flex justify-between px-8 py-8 bg-slate-900 dark:bg-slate-950 text-white rounded-3xl shadow-2xl relative overflow-hidden group">
                                 <div className="absolute top-0 right-0 w-32 h-32 bg-indigo-500/10 rounded-full blur-3xl -mr-16 -mt-16 group-hover:scale-150 transition-transform"></div>
                                 <div className="relative z-10">
-                                    <p className="text-xs font-semibold uppercase tracking-[0.3em] opacity-60">Net Profit after Tax</p>
-                                    <p className="text-xs italic opacity-40 mt-1">Consolidated Books</p>
+                                    <p className="text-xs font-semibold uppercase tracking-[0.3em] opacity-60">Net profit</p>
+                                    <p className="text-xs italic opacity-40 mt-1">Shop books</p>
                                 </div>
                                 <div className="relative z-10 text-right">
                                     <p className="text-3xl font-semibold font-mono tracking-tighter">{CURRENCY} {netProfit.toLocaleString()}</p>
@@ -187,6 +200,7 @@ const FinancialStatements: React.FC = () => {
                                 // Show inventory at live valuation (GL misses opening stock / adjustments);
                                 // the gap is offset to equity below so the statement stays balanced.
                                 if (acc.id === primaryInventoryId) shown += invAdj;
+                                if (!visible(acc)&&shown===0)return null;
                                 return (
                                     <div key={acc.id} className="flex justify-between px-4 mb-2 italic">
                                         <span className="text-sm text-muted-foreground">{acc.code} — {acc.name}</span>
@@ -208,9 +222,9 @@ const FinancialStatements: React.FC = () => {
                             <div className="flex justify-between border-b-2 border-slate-900 dark:border-slate-600 pb-2 mb-4">
                                 <span className="text-sm font-semibold uppercase text-foreground">Liabilities</span>
                             </div>
-                            {accounts.filter((a: any) => a.type === 'Liability').map((acc: any) => (
+                            {accounts.filter((a: any) => a.type === 'Liability' && visible(a)).map((acc: any) => (
                                 <div key={acc.id} className="flex justify-between px-4 mb-2 italic">
-                                    <span className="text-sm text-muted-foreground">{acc.name}</span>
+                                    <span className="text-sm text-muted-foreground">{acc.code} — {acc.name}</span>
                                     <span className="text-sm font-bold text-foreground">{Number(acc.balance).toLocaleString()}</span>
                                 </div>
                             ))}
@@ -220,7 +234,7 @@ const FinancialStatements: React.FC = () => {
                                     <span className="text-sm font-bold text-foreground">{advances.toLocaleString()}</span>
                                 </div>
                             )}
-                            {accounts.filter((a: any) => a.type === 'Liability').length === 0 && advances <= 0.005 && (
+                            {accounts.filter((a: any) => a.type === 'Liability' && visible(a)).length === 0 && advances <= 0.005 && (
                                 <div className="px-4 text-sm text-slate-300 dark:text-slate-500 italic">No liabilities recorded</div>
                             )}
                             <div className="flex justify-between px-4 font-semibold border-y border-border dark:border-slate-700 py-3 mt-4 bg-muted/80/50 dark:bg-slate-800/50">
@@ -235,18 +249,23 @@ const FinancialStatements: React.FC = () => {
                                 <span className="text-sm font-semibold uppercase text-foreground">Equity</span>
                             </div>
                             <div className="flex justify-between px-4 mb-2 italic">
-                                <span className="text-sm text-muted-foreground">Retained Earnings (Net Profit)</span>
+                                <span className="text-sm text-muted-foreground">Current earnings (net profit)</span>
                                 <span className="text-sm font-bold text-emerald-700 dark:text-emerald-400">{netProfit.toLocaleString()}</span>
                             </div>
+                            {Math.abs(invDiff) > 0.005 && (
+                                <div className="mx-4 mb-2 rounded-md border border-warning bg-warning-soft px-3 py-2 text-sm text-fg" role="status" data-testid="inventory-book-difference">
+                                    Stock on hand at its cost differs from Merchandise Inventory in the books by {invDiff.toLocaleString()}. The balance sheet shows the books; the difference is not added to assets or equity.
+                                </div>
+                            )}
                             {Math.abs(invAdj) > 0.005 && (
                                 <div className="flex justify-between px-4 mb-2 italic">
                                     <span className="text-sm text-muted-foreground">Opening Balance Equity (un-journaled inventory)</span>
                                     <span className="text-sm font-bold text-foreground">{invAdj.toLocaleString()}</span>
                                 </div>
                             )}
-                            {accounts.filter((a: any) => a.type === 'Equity').map((acc: any) => (
+                            {accounts.filter((a: any) => a.type === 'Equity' && visible(a)).map((acc: any) => (
                                 <div key={acc.id} className="flex justify-between px-4 mb-2 italic">
-                                    <span className="text-sm text-muted-foreground">{acc.name}</span>
+                                    <span className="text-sm text-muted-foreground">{acc.code} — {acc.name}</span>
                                     <span className="text-sm font-bold text-foreground">{Number(acc.balance).toLocaleString()}</span>
                                 </div>
                             ))}
@@ -256,6 +275,7 @@ const FinancialStatements: React.FC = () => {
                             </div>
                         </div>
 
+                        <p className="flex justify-between px-4 font-semibold">Total liabilities and equity <span>{(totalLiabilities+totalEquity+netProfit).toLocaleString()}</span></p>
                         {/* Receivables Summary */}
                         {receivablesTotal > 0 && (
                             <div className="p-4 bg-rose-50 dark:bg-rose-950/40 border border-rose-100 dark:border-rose-800/50 rounded-2xl flex items-center gap-4">
@@ -273,7 +293,7 @@ const FinancialStatements: React.FC = () => {
 
                 <div className="mt-20 pt-10 border-t border-border dark:border-slate-700 flex justify-between text-xs font-bold text-slate-300 dark:text-slate-500 uppercase tracking-widest">
                     <span>Generated by MyShop Financial Engine</span>
-                    <span>System ID: FB-2026-XN92</span>
+                    <span>{CURRENCY} · {hide?'Zero-value detail hidden':'Full statement'}</span>
                 </div>
             </Card>
         </div>

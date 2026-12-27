@@ -1,5 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, type ReactNode } from 'react';
+import { shopCodeLogin } from '../config/shopCodeLogin';
 import { apiClient } from '../services/apiClient';
+import { reconcileBusinessContext } from '../services/businessContext';
 import { authApi, type LoginResponse } from '../services/authApi';
 import { getAppContext, setAppContext } from '../services/appContext';
 import { isPosDesktopClient } from '../utils/isPosDesktopClient';
@@ -15,6 +17,8 @@ interface AuthState {
 
 interface AuthContextValue extends AuthState {
   login: (username: string, password: string, orgId?: string) => Promise<void>;
+  /** WP-08: take over a session returned by the server (Quick PIN switch). */
+  adoptSession: (result: LoginResponse) => void;
   register: (data: { name: string; email: string; username: string; password: string; companyName?: string }) => Promise<void>;
   logout: () => void;
 }
@@ -98,13 +102,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  const login = useCallback(async (username: string, password: string, orgId?: string) => {
-    const result: LoginResponse = await authApi.login({
-      username,
-      password,
-      org_id: orgId,
-      pos_client: isPosDesktopClient(),
-    });
+  // The desktop app's profile outlives the shop's data (restore, reinstall): check what it saved against the shop before the screens rely on it.
+  useEffect(() => {
+    if (state.isAuthenticated) void reconcileBusinessContext();
+  }, [state.isAuthenticated]);
+
+  /** A signed-in session (password sign-in, or WP-08 Quick PIN switch) becomes the app's session. */
+  const adoptSession = useCallback((result: LoginResponse) => {
+    if (shopCodeLogin && (!result.token || !result.tenantId || !result.userId || !result.role)) {
+      throw new Error('The server returned an incomplete sign-in response. Please try again.');
+    }
     apiClient.setAuth(result.token, result.tenantId);
 
     if (result.posTerminalId) {
@@ -123,7 +130,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     // Persist branch context: if we had QR branch for this org, keep it and set API client
     const ctx = getAppContext();
-    if (ctx.branch_id && ctx.organization_id === result.tenantId) {
+    if (shopCodeLogin) {
+      setAppContext({ organization_id: result.tenantId, branch_id: null, selected_by_qr: false });
+      apiClient.setBranchId(null);
+    } else if (ctx.branch_id && ctx.organization_id === result.tenantId) {
       apiClient.setBranchId(ctx.branch_id);
     } else if (ctx.organization_id !== result.tenantId) {
       setAppContext({ organization_id: result.tenantId, branch_id: null, selected_by_qr: false });
@@ -148,6 +158,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     void ensureOfflineMirrorForTenant(result.tenantId).catch(() => {});
   }, []);
+
+  const login = useCallback(async (username: string, password: string, orgId?: string) => {
+    const result: LoginResponse = await authApi.login({
+      username,
+      password,
+      org_id: orgId,
+      pos_client: isPosDesktopClient(),
+    });
+    adoptSession(result);
+  }, [adoptSession]);
 
   const register = useCallback(async (data: { name: string; email: string; username: string; password: string; companyName?: string }) => {
     const result = await authApi.register(data);
@@ -182,7 +202,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   return (
-    <AuthContext.Provider value={{ ...state, login, register, logout }}>
+    <AuthContext.Provider value={{ ...state, login, adoptSession, register, logout }}>
       {children}
     </AuthContext.Provider>
   );

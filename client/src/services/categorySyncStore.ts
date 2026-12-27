@@ -55,6 +55,17 @@ export async function getAllPendingCategories(): Promise<PendingCategoryItem[]> 
   });
 }
 
+/** CB-2: items a page left 'syncing' when it closed or reloaded mid-send (read under the outbox lock). */
+export async function getInterruptedCategories(): Promise<PendingCategoryItem[]> {
+  const db = await openPosOfflineDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readonly');
+    const req = tx.objectStore(STORE_NAME).getAll();
+    req.onsuccess = () => { db.close(); resolve((req.result as PendingCategoryItem[]).filter((i) => i.status === 'syncing')); };
+    req.onerror = () => { db.close(); reject(req.error); };
+  });
+}
+
 export async function setPendingCategoryStatus(
   localId: string,
   status: PendingCategoryItem['status'],

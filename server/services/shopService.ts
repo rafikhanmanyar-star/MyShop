@@ -1,7 +1,24 @@
+import {allowedFund,fundingPredicate,type ReservedFunds} from './fundingGuard.js';
+import { verifiedPosContact } from './verifiedBuyer.js';
+import { allocateSplit } from '../shared/splitTender.js';
+import { isCloud as hostedEdition } from '../config/edition.js';
+import { CashDrawerRefused, counterCashRuleApplies, openDay, resolveCounterDrawer, saleCashAmount } from './cashDrawer.js';
+import { routeJournalToSafe } from './safeCash.js';
+import { checkSaleTax } from './salesTaxService.js';
+import { bumpHeld, findHeld, heldRefusal, heldSaleReviewOn, HOLD_CODES, isOfflineReplay, recordHeld } from './heldSalesService.js';
+import { randomUUID } from 'node:crypto';
 import { getDatabaseService } from './databaseService.js';
+import { addDaysYmd, calendarDayBoundsForTenant, resolveTenantTimezone, tenantTodayYmd } from '../utils/shopTimezone.js';
+import { getCategoryService } from './categories/categoryService.js';
+import { readCoordinate } from '../utils/plainErrors.js';
+import { fetchSaleLineCategorySnapshot } from './categories/categorySnapshot.js';
+import { resolveCategoryRef } from './categories/categoryRefs.js';
 import { invalidateBranchGeoCache } from './mobileOrderBranchRouting.js';
 import { getAccountingService } from './accountingService.js';
+import { netWithCorrections } from './corrections/reportFilters.js';
 import { notifyDailyReportUpdated } from './dailyReportNotify.js';
+import { getInventorySkuList, inventoryListVersion, invalidateInventorySkuListCache, storeInventorySkuList } from './inventorySkuListCache.js';
+import { getCachedOverview, invalidateDashboardOverview, overviewVersion, storeOverview } from './dashboardOverviewCache.js';
 import { insertSystemLog } from './systemLogService.js';
 import { COA } from '../constants/accountCodes.js';
 import { fetchUnitCostForProduct } from '../utils/productUnitCost.js';
@@ -105,28 +122,18 @@ function normalizeProductAttributesInput(val: unknown): Record<string, string | 
   return out;
 }
 
-/** Short-lived cache for paginated inventory SKU list (reduces repeat load after tab switches). */
-const inventorySkuListCache = new Map<string, { expiresAt: number; payload: unknown }>();
-const INV_SKU_CACHE_TTL_MS = 25_000;
-const INV_SKU_CACHE_MAX_KEYS = 40;
+// The inventory-list and Dashboard-overview caches live in their own modules (cleared centrally after every committed change).
+export { invalidateInventorySkuListCache };
 
-/** Short-lived cache for dashboard overview KPIs (expensive multi-table aggregate for large tenants). */
-const dashboardOverviewCache = new Map<string, { expiresAt: number; payload: unknown }>();
-const DASHBOARD_OVERVIEW_CACHE_TTL_MS = 60_000; // 60 s — dashboard stats are not real-time
-
-function touchInventorySkuCacheSize() {
-  while (inventorySkuListCache.size > INV_SKU_CACHE_MAX_KEYS) {
-    const first = inventorySkuListCache.keys().next().value;
-    if (first === undefined) break;
-    inventorySkuListCache.delete(first);
-  }
-}
-
-export function invalidateInventorySkuListCache(tenantId: string) {
-  const prefix = `${tenantId}:`;
-  for (const k of [...inventorySkuListCache.keys()]) {
-    if (k.startsWith(prefix)) inventorySkuListCache.delete(k);
-  }
+/** Posting a held offline sale (see heldSalesService). */
+export interface HeldPosting {
+  heldId: string;
+  mode: 'closed_shift' | 'drawer' | 'safe' | 'no_cash';
+  ownerId: string;
+  shiftId: string | null;
+  note: string | null;
+  rungAt: string | Date | null;
+  inTransaction: (client: any, saleId: string) => Promise<void>;
 }
 
 export interface ShopSale {
@@ -134,6 +141,9 @@ export interface ShopSale {
   branchId?: string | null;
   terminalId?: string | null;
   userId?: string | null;
+  /** The signed-in user's role (set by the route from the session). */
+  userRole?: string | null;
+  /** The shift the client rang the sale in: a request only, checked on the server (UAT F11). */
   shiftId?: string | null;
   customerId?: string | null;
   loyaltyMemberId?: string | null;
@@ -166,7 +176,7 @@ export class ShopService {
   // --- Branch Methods ---
   async getBranches(tenantId: string) {
     const branches = await this.db.query('SELECT * FROM shop_branches WHERE tenant_id = $1 ORDER BY name ASC', [tenantId]);
-    if (branches.length === 0) {
+    if (!hostedEdition() && branches.length === 0) {
       const branchId = await this.createBranch(tenantId, {
         name: 'Main Store',
         code: 'MAIN',
@@ -185,14 +195,9 @@ export class ShopService {
       const contactNo = data.contactNo || data.contact || '';
       const branchCode = data.code || `BR-${Date.now().toString().slice(-4)}`;
 
-      const lat =
-        data.latitude !== undefined && data.latitude !== null && data.latitude !== ''
-          ? Number(data.latitude)
-          : null;
-      const lng =
-        data.longitude !== undefined && data.longitude !== null && data.longitude !== ''
-          ? Number(data.longitude)
-          : null;
+      // uat.29 R-4: checked before any write
+      const lat = readCoordinate(data.latitude, 'lat') ?? null;
+      const lng = readCoordinate(data.longitude, 'lng') ?? null;
       const addr =
         data.address !== undefined && data.address !== null
           ? String(data.address).trim() || null
@@ -205,12 +210,25 @@ export class ShopService {
       const branchActive =
         data.is_active === undefined || data.is_active === null ? true : Boolean(data.is_active);
 
+      // A branch owns the warehouse with the same id. If a warehouse with this code already exists
+      // and no branch owns it (e.g. the first product created "Main Warehouse"/MAIN before the default
+      // branch was provisioned), the branch adopts it instead of failing on (tenant_id, code) — so
+      // stock already received stays where the branch sells from.
+      const orphanWh = await client.query(
+        `SELECT w.id FROM shop_warehouses w
+          WHERE w.tenant_id = $1 AND w.code = $2
+            AND NOT EXISTS (SELECT 1 FROM shop_branches b WHERE b.id = w.id)
+          LIMIT 1`,
+        [tenantId, branchCode]
+      );
+      const adoptWarehouseId: string | null = orphanWh[0]?.id ?? null;
+
       const res = await client.query(`
         INSERT INTO shop_branches (
-          tenant_id, name, code, type, region,
+          id, tenant_id, name, code, type, region,
           manager_name, contact_no, timezone, open_time, close_time, location, slug,
           latitude, longitude, address, max_delivery_distance_km, is_active
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+        ) VALUES ($18, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
         RETURNING id
       `, [
         tenantId, data.name, branchCode, data.type || 'Express', data.region || '',
@@ -222,6 +240,7 @@ export class ShopService {
         addr,
         Number.isFinite(maxDel as number) && (maxDel as number) > 0 ? maxDel : null,
         branchActive,
+        adoptWarehouseId ?? randomUUID(),
       ]);
 
       const branchId = res[0].id;
@@ -232,10 +251,12 @@ export class ShopService {
         VALUES ($1, $2, 'Main Terminal', $3)
       `, [tenantId, branchId, `T-${branchCode}-01`]);
 
-      await client.query(`
-        INSERT INTO shop_warehouses (id, tenant_id, name, code, location)
-        VALUES ($1, $2, $3, $4, $5)
-      `, [branchId, tenantId, data.name, branchCode, data.location || 'Store']);
+      if (!adoptWarehouseId) {
+        await client.query(`
+          INSERT INTO shop_warehouses (id, tenant_id, name, code, location)
+          VALUES ($1, $2, $3, $4, $5)
+        `, [branchId, tenantId, data.name, branchCode, data.location || 'Store']);
+      }
 
       return branchId;
     });
@@ -274,14 +295,8 @@ export class ShopService {
         );
       }
 
-      const latU =
-        data.latitude !== undefined && data.latitude !== null && data.latitude !== ''
-          ? Number(data.latitude)
-          : null;
-      const lngU =
-        data.longitude !== undefined && data.longitude !== null && data.longitude !== ''
-          ? Number(data.longitude)
-          : null;
+      const latU = readCoordinate(data.latitude, 'lat') ?? null; // uat.29 R-4
+      const lngU = readCoordinate(data.longitude, 'lng') ?? null;
       const addrU =
         data.address !== undefined && data.address !== null ? String(data.address).trim() || null : null;
 
@@ -435,7 +450,7 @@ export class ShopService {
     const warehouses = await this.db.query('SELECT * FROM shop_warehouses WHERE tenant_id = $1 ORDER BY name ASC', [tenantId]);
     const branches = await this.db.query('SELECT * FROM shop_branches WHERE tenant_id = $1', [tenantId]);
 
-    if (warehouses.length < branches.length) {
+    if (!hostedEdition() && warehouses.length < branches.length) {
       for (const branch of branches) {
         const hasWh = warehouses.some((w: any) => w.id === branch.id);
         if (!hasWh) {
@@ -469,12 +484,16 @@ export class ShopService {
 
   // --- Terminal Methods ---
   async getTerminals(tenantId: string) {
-    const res = await this.db.query('SELECT * FROM shop_terminals WHERE tenant_id = $1 ORDER BY name ASC', [tenantId]);
+    // Provisioning belongs to control. Do not create devices on a cloud read or expose local pairing fields.
+    if (hostedEdition()) return this.db.query(`SELECT id, tenant_id, branch_id, name, code, status, version,
+      last_sync, health_score, requires_shift, created_at, updated_at FROM shop_terminals
+      WHERE tenant_id = $1 AND NOT restored_historical ORDER BY name`, [tenantId]);
+    const res = await this.db.query('SELECT * FROM shop_terminals WHERE tenant_id = $1 AND NOT restored_historical ORDER BY name ASC', [tenantId]);
     if (res.length === 0) {
       const branches = await this.getBranches(tenantId);
       if (branches.length > 0) {
         await this.createTerminal(tenantId, { branchId: branches[0].id, name: 'Terminal 1', code: 'T-01', status: 'Online' });
-        return this.db.query('SELECT * FROM shop_terminals WHERE tenant_id = $1 ORDER BY name ASC', [tenantId]);
+        return this.db.query('SELECT * FROM shop_terminals WHERE tenant_id = $1 AND NOT restored_historical ORDER BY name ASC', [tenantId]);
       }
     }
     return res;
@@ -547,7 +566,8 @@ export class ShopService {
     `, [tenantId]);
   }
 
-  async createProduct(tenantId: string, data: any) {
+  /** `opts.client`: create inside the CALLER's transaction (the migration package posts everything or nothing); the caller then refreshes the caches. */
+  async createProduct(tenantId: string, data: any, opts: { client?: any } = {}) {
     const name = String(data?.name ?? '').trim();
     if (!name) {
       await insertSystemLog({
@@ -559,23 +579,12 @@ export class ShopService {
       throw new Error('Product name is required.');
     }
 
-    const createdRow = await this.db.transaction(async (client) => {
+    const runIn = <T,>(cb: (c: any) => Promise<T>): Promise<T> => (opts.client ? cb(opts.client) : this.db.transaction(cb));
+    const createdRow = await runIn(async (client) => {
       let categoryId: string | null = data.category_id || null;
       let subcategoryId: string | null = data.subcategory_id ?? data.subcategoryId ?? null;
-      if (categoryId && String(categoryId).length < 32) {
-        const catRes = await client.query(
-          'SELECT id FROM categories WHERE tenant_id = $1 AND name ILIKE $2 LIMIT 1',
-          [tenantId, categoryId]
-        );
-        categoryId = catRes.length > 0 ? catRes[0].id : null;
-      }
-      if (subcategoryId && String(subcategoryId).length < 32) {
-        const subRes = await client.query(
-          'SELECT id FROM categories WHERE tenant_id = $1 AND name ILIKE $2 LIMIT 1',
-          [tenantId, subcategoryId]
-        );
-        subcategoryId = subRes.length > 0 ? subRes[0].id : null;
-      }
+      categoryId = await resolveCategoryRef(client, tenantId, categoryId);
+      subcategoryId = await resolveCategoryRef(client, tenantId, subcategoryId);
       if (subcategoryId) {
         const srows = await client.query(
           'SELECT parent_id FROM categories WHERE tenant_id = $1 AND id = $2',
@@ -677,6 +686,9 @@ export class ShopService {
         throw new Error(err.message || 'Unknown database error');
       }
     });
+    if (opts.client) return createdRow;
+    // The POS catalog list is cached per tenant: a new SKU must show in POS on the next load, not 25 s later.
+    invalidateInventorySkuListCache(tenantId);
     const { notifyDailyReportUpdated } = await import('./dailyReportNotify.js');
     notifyDailyReportUpdated(tenantId).catch(() => {});
     return createdRow;
@@ -706,20 +718,8 @@ export class ShopService {
             ? data.subcategory_id ?? data.subcategoryId
             : prev.subcategory_id;
 
-        if (categoryId && String(categoryId).length < 32) {
-          const catRes = await client.query(
-            'SELECT id FROM categories WHERE tenant_id = $1 AND name ILIKE $2 LIMIT 1',
-            [tenantId, categoryId]
-          );
-          categoryId = catRes.length > 0 ? catRes[0].id : null;
-        }
-        if (subcategoryId && String(subcategoryId).length < 32) {
-          const subRes = await client.query(
-            'SELECT id FROM categories WHERE tenant_id = $1 AND name ILIKE $2 LIMIT 1',
-            [tenantId, subcategoryId]
-          );
-          subcategoryId = subRes.length > 0 ? subRes[0].id : null;
-        }
+        categoryId = await resolveCategoryRef(client, tenantId, categoryId);
+        subcategoryId = await resolveCategoryRef(client, tenantId, subcategoryId);
         if (subcategoryId) {
           const srows = await client.query(
             'SELECT parent_id FROM categories WHERE tenant_id = $1 AND id = $2',
@@ -920,6 +920,7 @@ export class ShopService {
         throw new Error('Product not found or already deleted.');
       }
     });
+    invalidateInventorySkuListCache(tenantId);
   }
 
   // --- Inventory Methods ---
@@ -1030,11 +1031,12 @@ export class ShopService {
     const orderExpr = INVENTORY_SKU_SORT_SQL[sortKey];
     const sortDirSql = options.sortDir === 'desc' ? 'DESC' : 'ASC';
 
+    const listVersion = inventoryListVersion(tenantId); // read BEFORE the query: a change during it must not be cached as current
     const cacheKey = `${tenantId}:${page}:${limit}:${searchRaw}:${stockFilter}:${updatedSince || '—'}:${sortKey}:${sortDirSql}:${forPos ? 'pos' : 'full'}`;
     if (!skipCache && !updatedSince) {
-      const hit = inventorySkuListCache.get(cacheKey);
-      if (hit && hit.expiresAt > Date.now()) {
-        return { ...(hit.payload as object), _cache: 'hit' as const, serverMs: Date.now() - t0 };
+      const hit = getInventorySkuList<object>(cacheKey);
+      if (hit) {
+        return { ...hit, _cache: 'hit' as const, serverMs: Date.now() - t0 };
       }
     }
 
@@ -1074,21 +1076,34 @@ export class ShopService {
       p++;
     }
 
-    const includeExpiryAgg = !forPos || stockFilter === 'near_expiry';
+    const includeExpiryAgg = !hostedEdition() || !forPos || stockFilter === 'near_expiry';
     const nearestExpiryCte = includeExpiryAgg
       ? `,
-      nearest_expiry AS (
-        SELECT product_id,
-          MIN(expiry_date) FILTER (
-            WHERE expiry_date IS NOT NULL AND expiry_date >= CURRENT_DATE
-          ) AS nearest_expiry
-        FROM inventory_batches
-        WHERE tenant_id = $1 AND quantity_remaining > 0
-        GROUP BY product_id
+      expiry_lots AS (
+        -- The stock balance already subtracts holds once. Project the same
+        -- warehouse hold onto FEFO order only to find the first usable date.
+        SELECT b.product_id,b.warehouse_id,b.expiry_date,
+          COALESCE(i.quantity_reserved,0) AS held,
+          SUM(b.quantity_remaining) OVER (
+            PARTITION BY b.tenant_id,b.product_id,b.warehouse_id
+            ORDER BY b.expiry_date ASC NULLS LAST,b.created_at,b.id
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS through_lot
+        FROM inventory_batches b
+        JOIN i_enriched i ON i.tenant_id=b.tenant_id AND i.product_id=b.product_id AND i.warehouse_id=b.warehouse_id
+        WHERE b.tenant_id=$1 AND b.quantity_remaining>0 AND i.sellable_on_hand>0
+          AND (b.expiry_date IS NULL OR b.expiry_date>=CURRENT_DATE)
+      ), expiry_by_site AS (
+        SELECT product_id,warehouse_id,MIN(expiry_date) AS nearest
+        FROM expiry_lots WHERE through_lot>held
+        GROUP BY product_id,warehouse_id
+      ), nearest_expiry AS (
+        SELECT product_id,MIN(nearest) AS nearest_expiry,
+          jsonb_object_agg(warehouse_id::text,nearest::text) AS warehouse_expiry
+        FROM expiry_by_site GROUP BY product_id
       )`
       : '';
     const filteredFrom = includeExpiryAgg
-      ? `SELECT pa.*, ne.nearest_expiry
+      ? `SELECT pa.*, ne.nearest_expiry::text AS nearest_expiry, ne.warehouse_expiry
         FROM pa
         LEFT JOIN nearest_expiry ne ON ne.product_id = pa.id
         WHERE TRUE
@@ -1226,12 +1241,16 @@ export class ShopService {
       serverMs,
     };
 
-    if (!skipCache && !updatedSince) {
-      touchInventorySkuCacheSize();
-      inventorySkuListCache.set(cacheKey, { expiresAt: Date.now() + INV_SKU_CACHE_TTL_MS, payload });
-    }
+    if (!skipCache && !updatedSince) storeInventorySkuList(cacheKey, payload, listVersion);
 
     return payload;
+  }
+
+  async getAdjustmentLots(tenantId:string,productId:string,warehouseId:string){
+    return this.db.query(`SELECT id,batch_no,expiry_date::text expiry,quantity_remaining,
+      (expiry_date IS NULL OR expiry_date>=CURRENT_DATE) eligible
+      FROM inventory_batches WHERE tenant_id=$1 AND product_id=$2 AND warehouse_id=$3 AND quantity_remaining>0
+      ORDER BY expiry_date ASC NULLS LAST,created_at ASC`,[tenantId,productId,warehouseId]);
   }
 
   async getInventoryExpirySummary(tenantId: string) {
@@ -1296,9 +1315,19 @@ export class ShopService {
   }
 
   async getInventoryMovements(tenantId: string, productId?: string, maxRows = 5000) {
+    // Anchor the standalone register to the balance in this same PostgreSQL snapshot.
+    // The SKU catalog has its own lifetime and may not have observed a pickup yet.
+    const standalone = !hostedEdition();
     let query = `
       SELECT m.*, p.name as product_name, p.sku, w.name as warehouse_name
+             ${standalone ? `, i.quantity_on_hand AS warehouse_on_hand,
+          CASE WHEN m.type IN ('Hybrid pickup','Hybrid return') THEN 'H-'||upper(left(m.reference_id,8))
+               WHEN m.type='Sale' THEN sale.sale_number WHEN m.type='Purchase' THEN bill.bill_number END AS business_ref` : ''}
       FROM shop_inventory_movements m
+      ${standalone ? `LEFT JOIN shop_inventory i ON i.tenant_id=m.tenant_id
+        AND i.product_id=m.product_id AND i.warehouse_id=m.warehouse_id
+        LEFT JOIN shop_sales sale ON m.type='Sale' AND sale.tenant_id=m.tenant_id AND sale.id=m.reference_id
+        LEFT JOIN purchase_bills bill ON m.type='Purchase' AND bill.tenant_id=m.tenant_id AND bill.id=m.reference_id` : ''}
       JOIN shop_products p ON m.product_id = p.id AND p.tenant_id = $1
       JOIN shop_warehouses w ON m.warehouse_id = w.id AND w.tenant_id = $1
       WHERE m.tenant_id = $1
@@ -1308,7 +1337,7 @@ export class ShopService {
       query += ` AND m.product_id = $2`;
       params.push(productId);
     }
-    query += ` ORDER BY m.created_at DESC`;
+    query += ` ORDER BY m.created_at DESC${standalone ? ', m.id DESC' : ''}`;
     if (!productId) {
       const cap = Math.min(10000, Math.max(1, maxRows));
       params.push(cap);
@@ -1323,9 +1352,178 @@ export class ShopService {
 
   async adjustInventory(tenantId: string, data: {
     productId: string; warehouseId: string; quantity: number;
-    type: string; referenceId?: string; reason?: string; userId: string;
+    type: string; referenceId?: string; reason?: string; userId: string;expectedOnHand?:number;firstLot?:string;
+    /** uat.32: an opening load (Excel stock import, portable import): offset 31005. Never taken from the HTTP route. */
+    openingLoad?: boolean;
+    /** uat.33: a stock count line (countBatch): read as Reconciliation unless its reason names a loss. Never from HTTP. */
+    countLine?: boolean;
   }) {
-    const row = await this.db.transaction(async (client) => {
+    const row=await this.db.transaction(client=>this.adjustLocked(client,tenantId,data));
+    const { notifyDailyReportUpdated } = await import('./dailyReportNotify.js');
+    notifyDailyReportUpdated(tenantId).catch(() => {});
+    invalidateInventorySkuListCache(tenantId);
+    return row;
+  }
+
+  async reviewCounts(tenant:string,user:string,body:any){
+    const { countBatch }=await import('./countBatch.js')
+    const result=await countBatch(tenant,user,body,(tx,input)=>this.adjustLocked(tx,tenant,input))
+    if(body.action==='confirm'){
+      invalidateInventorySkuListCache(tenant)
+      const {notifyDailyReportUpdated}=await import('./dailyReportNotify.js')
+      notifyDailyReportUpdated(tenant).catch(()=>{})
+    }
+    return result
+  }
+  /**
+   * uat.32: a warehouse transfer, both legs in one transaction (the Stock screen used to send only the source leg, so the
+   * units left the source and never arrived). The source gives up its units FEFO; the destination receives batches with
+   * the same cost and expiry, so the stock value is unchanged and nothing is posted (11301 is one account for all
+   * warehouses). A retry with the same reference moves nothing twice. Refused, changing nothing: the same or an unknown
+   * warehouse, a quantity that is not above zero, or more than the source can give.
+   */
+  async transferStock(tenantId: string, data: {
+    productId: string; sourceWarehouseId: string; destinationWarehouseId: string; quantity: number;
+    referenceId?: string; reason?: string; userId: string;
+  }) {
+    const qty = Number(data.quantity);
+    const refuse = (m: string) => Object.assign(new Error(m), { statusCode: 400 });
+    if (!Number.isFinite(qty) || qty <= 0) throw refuse('Enter a transfer quantity above zero.');
+    if (!data.sourceWarehouseId || !data.destinationWarehouseId) throw refuse('Choose both warehouses.');
+    if (data.sourceWarehouseId === data.destinationWarehouseId) throw refuse('Choose a different destination warehouse.');
+    const ref = String(data.referenceId || `trf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+    const result = await this.db.transaction(async (client: any) => {
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [tenantId + ':transfer:' + ref]);
+      const whs = await client.query('SELECT id FROM shop_warehouses WHERE tenant_id = $1 AND id = ANY($2::text[])',
+        [tenantId, [data.sourceWarehouseId, data.destinationWarehouseId]]);
+      if (whs.length !== 2) throw refuse('Warehouse not found.');
+      const [product] = await client.query('SELECT id FROM shop_products WHERE tenant_id = $1 AND id = $2', [tenantId, data.productId]);
+      if (!product) throw refuse('Item not found.');
+      const prior = await client.query(`SELECT product_id, warehouse_id, quantity FROM shop_inventory_movements
+        WHERE tenant_id = $1 AND type = 'Transfer' AND reference_id = $2`, [tenantId, ref]);
+      if (prior.length) {
+        const same = prior.length === 2 && prior.every((m: any) => m.product_id === data.productId) &&
+          prior.some((m: any) => m.warehouse_id === data.sourceWarehouseId && Number(m.quantity) === -qty) &&
+          prior.some((m: any) => m.warehouse_id === data.destinationWarehouseId && Number(m.quantity) === qty);
+        if (!same) throw refuse('Transfer reference already used.');
+        return { repeated: true };
+      }
+      // Lock both stock rows in a fixed order (the destination row is created if missing).
+      await client.query(`INSERT INTO shop_inventory (tenant_id, product_id, warehouse_id, quantity_on_hand, updated_at)
+        VALUES ($1, $2, $3, 0, NOW()) ON CONFLICT (tenant_id, product_id, warehouse_id) DO NOTHING`,
+        [tenantId, data.productId, data.destinationWarehouseId]);
+      for (const w of [data.sourceWarehouseId, data.destinationWarehouseId].sort())
+        await client.query('SELECT 1 FROM shop_inventory WHERE tenant_id = $1 AND product_id = $2 AND warehouse_id = $3 FOR UPDATE', [tenantId, data.productId, w]);
+      let allocation;
+      try {
+        allocation = await deductInventoryFefo(client, tenantId, data.productId, data.sourceWarehouseId, qty, ref);
+      } catch (e: any) {
+        throw refuse(String(e?.message || 'Insufficient stock').replace(/^Insufficient stock/, 'Not enough stock in the source warehouse'));
+      }
+      const [src] = await client.query('SELECT quantity_on_hand, quantity_reserved FROM shop_inventory WHERE tenant_id = $1 AND product_id = $2 AND warehouse_id = $3',
+        [tenantId, data.productId, data.sourceWarehouseId]);
+      if (Number(src.quantity_on_hand) < Number(src.quantity_reserved ?? 0)) throw refuse('Not enough unreserved stock in the source warehouse.');
+      const productCost = Number(await fetchUnitCostForProduct(client, tenantId, data.productId)) || 0;
+      const destBatched = (await client.query('SELECT 1 FROM inventory_batches WHERE tenant_id = $1 AND product_id = $2 AND warehouse_id = $3 LIMIT 1',
+        [tenantId, data.productId, data.destinationWarehouseId])).length > 0;
+      let value = 0;
+      if (allocation.lines.length) {
+        // As uat.30 N-3: units already at the destination without a batch become one opening batch first.
+        const [dest] = await client.query('SELECT quantity_on_hand FROM shop_inventory WHERE tenant_id = $1 AND product_id = $2 AND warehouse_id = $3',
+          [tenantId, data.productId, data.destinationWarehouseId]);
+        if (!destBatched && Number(dest.quantity_on_hand) > 0)
+          await client.query(`INSERT INTO inventory_batches (tenant_id, product_id, warehouse_id, batch_no, expiry_date, quantity_received, quantity_remaining, cost_price, purchase_bill_id)
+            VALUES ($1, $2, $3, $4, NULL, $5, $5, $6, NULL)`,
+            [tenantId, data.productId, data.destinationWarehouseId, `OPENING-${ref.slice(0, 12)}`, Number(dest.quantity_on_hand), productCost]);
+        for (const l of allocation.lines) {
+          const [b] = await client.query('SELECT expiry_date, batch_no FROM inventory_batches WHERE tenant_id = $1 AND id = $2', [tenantId, l.batchId]);
+          await client.query(`INSERT INTO inventory_batches (tenant_id, product_id, warehouse_id, batch_no, expiry_date, quantity_received, quantity_remaining, cost_price, purchase_bill_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $6, $7, NULL)`,
+            [tenantId, data.productId, data.destinationWarehouseId, `TRF-${String(b?.batch_no ?? '').slice(0, 40)}`, b?.expiry_date ?? null, l.qty, l.unitCost]);
+          value += l.qty * l.unitCost;
+        }
+      } else {
+        value = qty * productCost;
+        if (destBatched) // review T-1: even with no known cost, so the units stay sellable there
+          await client.query(`INSERT INTO inventory_batches (tenant_id, product_id, warehouse_id, batch_no, expiry_date, quantity_received, quantity_remaining, cost_price, purchase_bill_id)
+            VALUES ($1, $2, $3, $4, NULL, $5, $5, $6, NULL)`,
+            [tenantId, data.productId, data.destinationWarehouseId, `TRF-${ref.slice(0, 12)}`, qty, productCost]);
+      }
+      await client.query(`UPDATE shop_inventory SET quantity_on_hand = quantity_on_hand + $1, updated_at = NOW()
+        WHERE tenant_id = $2 AND product_id = $3 AND warehouse_id = $4`, [qty, tenantId, data.productId, data.destinationWarehouseId]);
+      value = Math.round(value * 100) / 100;
+      const unit = value > 0 ? Math.round((value / qty) * 10000) / 10000 : null;
+      for (const [w, q, why] of [[data.sourceWarehouseId, -qty, data.reason || 'Transfer out'], [data.destinationWarehouseId, qty, 'Transfer in']] as const)
+        await client.query(`INSERT INTO shop_inventory_movements (tenant_id, product_id, warehouse_id, type, quantity, reference_id, user_id, reason, unit_cost, total_cost)
+          VALUES ($1, $2, $3, 'Transfer', $4, $5, $6, $7, $8, $9)`,
+          [tenantId, data.productId, w, q, ref, data.userId, why, unit, unit == null ? null : Math.round(Number(q) * value / qty * 100) / 100]);
+      return { repeated: false };
+    });
+    if (!result.repeated) {
+      invalidateInventorySkuListCache(tenantId);
+      const { notifyDailyReportUpdated } = await import('./dailyReportNotify.js');
+      notifyDailyReportUpdated(tenantId).catch(() => {});
+    }
+    return { referenceId: ref, repeated: result.repeated };
+  }
+
+  /**
+   * uat.32: the Excel opening stock import, all-or-nothing in one transaction. Imports are serialised per shop. Every line
+   * is re-checked inside the transaction: an item that already has stock or any stock movement in that warehouse refuses
+   * the whole file (rowErrors), so the same file never loads twice. Each line then posts like an opening adjustment.
+   */
+  async importOpeningStock(tenantId: string, userId: string,
+    lines: { productId: string; warehouseId: string; quantity: number; excelRow: number; sku: string; whCode: string }[]): Promise<number> {
+    const batch = `stock-import-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    await this.db.transaction(async (client: any) => {
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [tenantId + ':stock-import']);
+      const rowErrors: { row: number; field?: string; message: string }[] = [];
+      for (const l of lines) {
+        const [h] = await client.query(
+          `SELECT EXISTS (SELECT 1 FROM shop_inventory_movements m WHERE m.tenant_id=$1 AND m.product_id=$2 AND m.warehouse_id=$3)
+               OR EXISTS (SELECT 1 FROM shop_inventory i WHERE i.tenant_id=$1 AND i.product_id=$2 AND i.warehouse_id=$3 AND i.quantity_on_hand<>0) AS has_stock`,
+          [tenantId, l.productId, l.warehouseId]);
+        if (h?.has_stock) rowErrors.push({ row: l.excelRow, field: 'SKU',
+          message: `SKU "${l.sku}" already has stock or stock history in warehouse ${l.whCode}. The import is only for opening stock; use a stock count to change it.` });
+      }
+      if (rowErrors.length) throw Object.assign(new Error('Stock import refused'), { rowErrors });
+      for (const l of lines) {
+        try {
+          await this.adjustLocked(client, tenantId, { productId: l.productId, warehouseId: l.warehouseId, quantity: l.quantity,
+            type: 'Adjustment', reason: 'Opening stock (Excel import)', userId, referenceId: `${batch}-${l.excelRow}`, openingLoad: true });
+        } catch (e: any) {
+          throw Object.assign(e instanceof Error ? e : new Error(String(e)), { excelRow: l.excelRow });
+        }
+      }
+    });
+    invalidateInventorySkuListCache(tenantId);
+    const { notifyDailyReportUpdated } = await import('./dailyReportNotify.js');
+    notifyDailyReportUpdated(tenantId).catch(() => {});
+    return lines.length;
+  }
+
+  private async adjustLocked(client:any,tenantId:string,data:Parameters<ShopService['adjustInventory']>[1]){
+      if(!Number.isFinite(data.quantity)||data.quantity===0)throw Error('A nonzero stock quantity is required');
+      if(data.type==='Adjustment' && data.referenceId && !hostedEdition()){
+        // Retry keys are scoped to a single tenant and adjustment. Transfers may share a reference.
+        await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[tenantId+':adjust:'+data.referenceId]);
+        const prior=await client.query("SELECT * FROM shop_inventory_movements WHERE tenant_id=$1 AND type='Adjustment' AND reference_id=$2",[tenantId,data.referenceId]);
+        if(prior.length){
+          const m=prior[0];
+          if(prior.length!==1||m.warehouse_id!==data.warehouseId||m.product_id!==data.productId||Number(m.quantity)!==data.quantity||
+            m.user_id!==data.userId||(m.reason??'')!==(data.reason??''))throw Error('Adjustment reference already used');
+          return (await client.query('SELECT * FROM shop_inventory WHERE tenant_id=$1 AND product_id=$2 AND warehouse_id=$3',[tenantId,data.productId,data.warehouseId]))[0];
+        }
+      }
+      if(data.type==='Adjustment'&&data.expectedOnHand!=null&&!hostedEdition()){
+        const [basis]=await client.query('SELECT quantity_on_hand FROM shop_inventory WHERE tenant_id=$1 AND product_id=$2 AND warehouse_id=$3 FOR UPDATE',[tenantId,data.productId,data.warehouseId]);
+        if(!basis||Number(basis.quantity_on_hand)!==data.expectedOnHand)throw Error('Stock changed. Refresh the count before adjusting.');
+      }
+      // uat.32: the history the posting rule reads, taken before this change writes its movement (stockAdjustmentPosting.ts).
+      const { adjustmentOffsetCode, stockHistory } = await import('./stockAdjustmentPosting.js');
+      const history = data.type === 'Adjustment' && !data.openingLoad
+        ? await stockHistory(client, tenantId, data.productId, data.warehouseId)
+        : { shopSold: false, purchased: false, firstInWarehouse: false };
       const batchRows = await client.query(
         `SELECT 1 FROM inventory_batches WHERE tenant_id = $1 AND product_id = $2 AND warehouse_id = $3 LIMIT 1`,
         [tenantId, data.productId, data.warehouseId]
@@ -1333,8 +1531,8 @@ export class ShopService {
       const hasBatches = batchRows.length > 0;
 
       let updateRes: any[];
-      if (hasBatches && data.quantity < 0) {
-        await deductInventoryFefo(
+      if (data.quantity < 0 && (hasBatches || !hostedEdition())) {
+        const allocation=await deductInventoryFefo(
           client,
           tenantId,
           data.productId,
@@ -1342,6 +1540,8 @@ export class ShopService {
           -data.quantity,
           data.referenceId || `adj-${Date.now()}`
         );
+        if(data.type==='Adjustment'&&!hostedEdition()&&data.firstLot!=null&&
+           (allocation.lines[0]?.batchId??'')!==data.firstLot)throw Error('Batch changed. Refresh the stock and review the adjustment.');
         updateRes = await client.query(
           `SELECT * FROM shop_inventory WHERE tenant_id = $1 AND product_id = $2 AND warehouse_id = $3`,
           [tenantId, data.productId, data.warehouseId]
@@ -1368,27 +1568,35 @@ export class ShopService {
         }
       }
 
+      if(!hostedEdition()&&data.quantity<0 && Number(updateRes[0].quantity_on_hand)<Number(updateRes[0].quantity_reserved??0))
+        throw Error('Insufficient unreserved stock');
+      // UAT25 I-02: record on the movement the unit cost the journal below uses (the existing rule: the product's unit
+      // cost), so stock reports can value it. With no known cost, nothing is posted and the movement stays unpriced
+      // (a missing cost is never treated as zero). Earlier movements are not rewritten.
+      const adjUnitCost = await fetchUnitCostForProduct(client, tenantId, data.productId);
+      const movementCost = Number(adjUnitCost) > 0 ? Number(adjUnitCost) : null;
       await client.query(`
-        INSERT INTO shop_inventory_movements (tenant_id, product_id, warehouse_id, type, quantity, reference_id, user_id, reason)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        INSERT INTO shop_inventory_movements (tenant_id, product_id, warehouse_id, type, quantity, reference_id, user_id, reason, unit_cost, total_cost)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
       `, [tenantId, data.productId, data.warehouseId, data.type, data.quantity,
-        data.referenceId || `adj-${Date.now()}`, data.userId, data.reason]);
+        data.referenceId || `adj-${Date.now()}`, data.userId, data.reason,
+        movementCost, movementCost == null ? null : Math.round(Number(data.quantity) * movementCost * 100) / 100]);
 
       // Post the stock change to the General Ledger so the Merchandise Inventory account stays in
-      // sync with real stock. Manual adjustments / stock-in previously bypassed accounting, which
-      // is why the inventory asset read as 0. Offset goes to Opening Balance Equity (balance-sheet
-      // only) so adjustments never distort revenue / COGS / profit. (Sales and purchase bills post
-      // their own inventory entries; this method is only reached from manual adjustments / imports.)
-      const adjUnitCost = await fetchUnitCostForProduct(client, tenantId, data.productId);
+      // sync with real stock. The other side follows stockAdjustmentPosting.ts (uat.32, Rafi 27-Dec): opening stock and
+      // transfers against Opening Balance Equity (31005), stock losses and gains to Inventory Shrinkage (51002).
+      // (Sales and purchase bills post their own inventory entries; this method is only reached from manual
+      // adjustments, counts, transfers and imports.)
       const adjValue = Math.round(Math.abs(Number(data.quantity)) * (Number(adjUnitCost) || 0) * 100) / 100;
       if (adjValue > 0) {
         const accounting = getAccountingService();
         const invAccId = await accounting.getOrCreateAccountByCode(
           tenantId, COA.MERCHANDISE_INVENTORY, 'Merchandise Inventory', 'Asset', client
         );
-        const equityAccId = await accounting.getOrCreateAccountByCode(
-          tenantId, COA.OPENING_BALANCE_EQUITY, 'Opening Balance Equity', 'Equity', client
-        );
+        const offsetCode = adjustmentOffsetCode({ type: data.type, reason: data.reason, quantity: Number(data.quantity), ...history, openingLoad: data.openingLoad, countLine: data.countLine });
+        const equityAccId = offsetCode === COA.INVENTORY_SHRINKAGE
+          ? await accounting.getOrCreateAccountByCode(tenantId, COA.INVENTORY_SHRINKAGE, 'Inventory Shrinkage', 'Expense', client)
+          : await accounting.getOrCreateAccountByCode(tenantId, COA.OPENING_BALANCE_EQUITY, 'Opening Balance Equity', 'Equity', client);
         const ref = `INV-ADJ-${data.referenceId || Date.now()}`;
         const desc = `Inventory ${data.quantity >= 0 ? 'increase' : 'decrease'} (${data.type})${data.reason ? `: ${data.reason}` : ''}`;
         const jRes = await client.query(`
@@ -1411,15 +1619,14 @@ export class ShopService {
       }
 
       return updateRes[0];
-    });
-    const { notifyDailyReportUpdated } = await import('./dailyReportNotify.js');
-    notifyDailyReportUpdated(tenantId).catch(() => {});
-    invalidateInventorySkuListCache(tenantId);
-    return row;
   }
 
   // --- Sales Methods ---
-  async createSale(tenantId: string, saleData: ShopSale) {
+  /**
+   * `internal.held` is only for posting a held offline sale (heldSalesService.post): the owner's chosen cash source,
+   * and a callback run inside this sale's transaction. Routes never pass it.
+   */
+  async createSale(tenantId: string, saleData: ShopSale, internal: { held?: HeldPosting } = {}) {
     if (!saleData?.items?.length) {
       throw new Error('Sale must have at least one item');
     }
@@ -1427,6 +1634,8 @@ export class ShopService {
     if (customerId === 'walk-in' || customerId === '') customerId = null;
     const salePayload = { ...saleData, customerId };
 
+    // WP-08-Q6: the sale's tax follows the shop's rule (off unless registered). A held offline sale posts as it was rung.
+    if (!internal.held) await checkSaleTax(this.db, tenantId, salePayload as any);
     const saleProductIds = [...new Set(salePayload.items.map((i) => i.productId))];
     const blockedForSale = await this.db.query(
       `SELECT name FROM shop_products WHERE tenant_id = $1 AND id = ANY($2::text[]) AND COALESCE(sales_deactivated, FALSE) = TRUE`,
@@ -1438,7 +1647,24 @@ export class ShopService {
         `Cannot sell deactivated SKU(s): ${names}. Open the product in Inventory and turn off "Deactivate for sales" to sell it again.`
       );
     }
-    const paymentDetails = Array.isArray(salePayload.paymentDetails) ? salePayload.paymentDetails : [];
+    let paymentDetails = Array.isArray(salePayload.paymentDetails) ? salePayload.paymentDetails : [];
+    // Normalize padding only at new checkout, before allocation, posting and storage.
+    if (!internal.held) {
+      if (typeof salePayload.paymentMethod === 'string') salePayload.paymentMethod = salePayload.paymentMethod.trim();
+      paymentDetails = paymentDetails.map((p: any) => ({
+        ...p,
+        ...(typeof p.method === 'string' ? {method:p.method.trim()} : {}),
+        ...(typeof p.type === 'string' ? {type:p.type.trim()} : {}),
+      }));
+      if (Array.isArray(salePayload.paymentDetails)) salePayload.paymentDetails = paymentDetails;
+    }
+    // UAT F16: khata is the whole sale or nothing. A khata tender beside cash/online ("Multiple") was booked to Cash on
+    // Hand with no khata debit (the POS screen always puts the whole amount on khata, but the API took a split).
+    const tenderIsKhata = (t: any) => /khata/i.test(String(t?.method ?? t?.type ?? '')) || String(t?.method ?? '') === 'Credit';
+    const saleIsKhata = /khata/i.test(String(salePayload.paymentMethod ?? '')) || salePayload.paymentMethod === 'Credit';
+    if (paymentDetails.some(tenderIsKhata) && (!saleIsKhata || paymentDetails.some((t: any) => !tenderIsKhata(t)))) {
+      throw new Error('Khata cannot be combined with another payment method in one sale: put the whole sale on khata, or take a payment first.');
+    }
     const barcodeValue = `SALE|${tenantId}|${salePayload.saleNumber}`;
 
     let resolvedLoyaltyMemberId: string | null = salePayload.loyaltyMemberId ?? null;
@@ -1460,7 +1686,96 @@ export class ShopService {
       return { id: row.id, barcode_value: bc, duplicate: true as const };
     }
 
-    const result = await this.db.transaction(async (client) => {
+    // A queued offline sale already held for the owner: answer from the held entry (never post it twice).
+    if (!internal.held && heldSaleReviewOn() && isOfflineReplay(salePayload.saleNumber)) {
+      const held = await findHeld(this.db, tenantId, salePayload.saleNumber);
+      if (held) {
+        await bumpHeld(this.db, tenantId, held.id);
+        if (held.status === 'posted' && held.posted_sale_id) return { id: held.posted_sale_id, barcode_value: barcodeValue, duplicate: true as const };
+        throw heldRefusal(held);
+      }
+    }
+
+    // Validate before any mutation. Already held sales keep their original allocation.
+    const split = internal.held ? null : allocateSplit(paymentDetails, salePayload.grandTotal,
+      salePayload.totalPaid, salePayload.changeDue);
+    if (!internal.held && paymentDetails.some((p:any) => p.grossTender !== undefined &&
+      (!split || String(p.method ?? p.type).trim().toLowerCase() !== 'cash'))) {
+      throw Error('Unexpected gross tender metadata.');
+    }
+    if (split) salePayload.paymentDetails = paymentDetails = split;
+
+    let result: { id: string; barcode_value: string };
+    try {
+    result = await this.db.transaction(async (client) => {
+      // Pin one active tenant-owned link per split leg. Never fall back to cash for an unknown card.
+      if (split) for (const p of [...paymentDetails].sort((a,b) =>
+        String(a.bankAccountId ?? a.chartAccountId).localeCompare(String(b.bankAccountId ?? b.chartAccountId)))) {
+        const cash = String(p.method ?? p.type).trim().toLowerCase() === 'cash';
+        if (!cash && !p.bankAccountId && !p.chartAccountId) throw Error('Select a linked noncash payment account.');
+        const links = await client.query(
+          `SELECT b.id FROM shop_bank_accounts b JOIN accounts a ON a.tenant_id=b.tenant_id AND a.id=b.chart_account_id
+           WHERE b.tenant_id=$1 AND b.is_active AND COALESCE(a.is_active, TRUE) AND a.type='Asset'
+             AND (b.account_type='Cash')=$2 AND ($3::text IS NULL OR b.id::text=$3)
+             AND ($4::text IS NULL OR a.id::text=$4) FOR SHARE OF a FOR NO KEY UPDATE OF b`,
+          [tenantId, cash, p.bankAccountId ?? null, p.chartAccountId ?? null]);
+        if (links.length !== 1) throw Error('Check the linked split payment account.');
+        p.bankAccountId = links[0].id;
+      }
+      // UAT F11 (Simple): a sale's cash goes into exactly one drawer, derived and checked here (the client's shiftId is a
+      // request: unknown → 400, closed → 409, another cashier's → 403; none → the seller's own open shift, else refused).
+      // A non-cash sale needs no shift; one it names is checked the same way. Shift and terminal come from the shift row.
+      let shiftId: string | null = salePayload.shiftId ?? null;
+      let terminalId: string | null = salePayload.terminalId ?? null;
+      let heldSource: { cashSource: string | null; note: string | null } | null = null;
+      if (internal.held) {
+        // Posting a held offline sale: where the owner says its cash is. Never the closed shift it was rung in.
+        const hp = internal.held;
+        shiftId = null;
+        terminalId = null;
+        if (hp.mode === 'drawer') {
+          const drawer = await resolveCounterDrawer(client, tenantId, hp.ownerId, 'admin', hp.shiftId, 'sale');
+          shiftId = drawer.id;
+          terminalId = drawer.terminal_id;
+          heldSource = { cashSource: 'drawer', note: null };
+        } else if (hp.mode === 'safe') {
+          heldSource = { cashSource: 'safe', note: hp.note };
+        } else if (hp.mode === 'closed_shift') {
+          heldSource = { cashSource: 'closed_shift', note: 'Cash counted in the overage of the closed shift it was rung in' };
+        } else {
+          heldSource = { cashSource: null, note: null };
+        }
+      } else if (counterCashRuleApplies()) {
+        const cashIn = await saleCashAmount(client, tenantId, { paymentMethod: salePayload.paymentMethod, paymentDetails, grandTotal: Number(salePayload.grandTotal) || 0 });
+        if (cashIn > 0 || shiftId) {
+          const drawer = await resolveCounterDrawer(client, tenantId, salePayload.userId, salePayload.userRole, shiftId, 'sale');
+          shiftId = drawer.id;
+          terminalId = drawer.terminal_id ?? terminalId;
+        } else if (salePayload.userId) {
+          const own = await client.query(
+            `SELECT id, terminal_id FROM cashier_shifts WHERE tenant_id = $1 AND cashier_id = $2 AND status = 'open'`,
+            [tenantId, salePayload.userId]
+          );
+          if (own.length === 1) {
+            shiftId = own[0].id;
+            terminalId = own[0].terminal_id ?? terminalId;
+          } else if (!own.length) {
+            // WP-21: a non-cash sale still belongs to the open day (its Day Summary), when there is one.
+            const day = await openDay(client, tenantId);
+            if (day) {
+              shiftId = day.id;
+              terminalId = day.terminal_id ?? terminalId;
+            }
+          }
+        }
+      } else if (shiftId) {
+        // Optional shift in Cloud and Network. A named drawer must still be
+        // open at commit. Existing sale numbers have already returned above.
+        const drawer = await resolveCounterDrawer(client, tenantId, salePayload.userId, salePayload.userRole, shiftId, 'sale');
+        if (terminalId && drawer.terminal_id && drawer.terminal_id !== terminalId)
+          throw new CashDrawerRefused('DRAWER_MISMATCH', 'The shift belongs to another counter.', 409);
+        terminalId = drawer.terminal_id ?? terminalId;
+      }
       const saleRes = await client.query(`
         INSERT INTO shop_sales (
           tenant_id, branch_id, terminal_id, user_id, customer_id,
@@ -1472,7 +1787,7 @@ export class ShopService {
       `, [
         tenantId,
         salePayload.branchId ?? null,
-        salePayload.terminalId ?? null,
+        terminalId,
         salePayload.userId ?? null,
         customerId,
         resolvedLoyaltyMemberId,
@@ -1485,7 +1800,7 @@ export class ShopService {
         salePayload.changeDue,
         salePayload.paymentMethod ?? 'Cash',
         JSON.stringify(paymentDetails),
-        salePayload.shiftId ?? null,
+        shiftId,
         barcodeValue
       ]);
 
@@ -1530,6 +1845,7 @@ export class ShopService {
         }
 
         let unitCostForLine = fallbackUnitCost;
+        let batchLines: { batchId: string; qty: number; unitCost: number }[] = [];
         try {
           const fefo = await deductInventoryFefo(
             client,
@@ -1542,6 +1858,7 @@ export class ShopService {
           if (fefo.weightedUnitCost != null && fefo.weightedUnitCost > 0) {
             unitCostForLine = fefo.weightedUnitCost;
           }
+          batchLines = fefo.lines;
         } catch (e: any) {
           throw new Error(e?.message || String(e));
         }
@@ -1550,10 +1867,23 @@ export class ShopService {
 
         const costSnapshot =
           Number.isFinite(unitCostForLine) && unitCostForLine >= 0 ? unitCostForLine : null;
-        await client.query(`
-          INSERT INTO shop_sale_items (tenant_id, sale_id, product_id, quantity, unit_price, tax_amount, discount_amount, subtotal, unit_cost_at_sale)
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        `, [tenantId, saleId, item.productId, item.quantity, item.unitPrice, item.taxAmount, item.discountAmount, item.subtotal, costSnapshot]);
+        const cat = await fetchSaleLineCategorySnapshot(client, tenantId, item.productId);
+        const itemRow = await client.query(`
+          INSERT INTO shop_sale_items (tenant_id, sale_id, product_id, quantity, unit_price, tax_amount, discount_amount, subtotal, unit_cost_at_sale,
+            category_id_at_sale, category_name_at_sale, subcategory_id_at_sale, subcategory_name_at_sale, category_snapshot_source)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'sale')
+          RETURNING id
+        `, [tenantId, saleId, item.productId, item.quantity, item.unitPrice, item.taxAmount, item.discountAmount, item.subtotal, costSnapshot,
+          cat.categoryId, cat.categoryName, cat.subcategoryId, cat.subcategoryName]);
+        // WP-17b: keep the batches FEFO chose, so a reversal puts the units back where they came from.
+        // This only records the decision; stock, costs and the journal are unchanged.
+        for (const bl of batchLines) {
+          if (!(bl.qty > 0) || !warehouseId) continue;
+          await client.query(
+            `INSERT INTO sale_batch_allocations (tenant_id, sale_item_id, batch_id, warehouse_id, quantity, unit_cost) VALUES ($1, $2, $3, $4, $5, $6)`,
+            [tenantId, itemRow[0].id, bl.batchId, warehouseId, bl.qty, bl.unitCost]
+          );
+        }
 
         if (warehouseId) {
           const unitCost: number | null = unitCostForLine > 0 ? unitCostForLine : null;
@@ -1585,6 +1915,7 @@ export class ShopService {
         let remainingToAllocate = salePayload.grandTotal;
         for (const payment of salePayload.paymentDetails) {
           if (remainingToAllocate <= 0) break;
+          if (payment.grossTender != null && payment.amount === 0) continue;
           const effectiveAmount = Math.min(payment.amount, remainingToAllocate);
           remainingToAllocate -= effectiveAmount;
           let bankId = payment.bankAccountId as string | undefined;
@@ -1612,7 +1943,7 @@ export class ShopService {
       if (customerId) {
         try {
           const { getBudgetService } = await import('./budgetService.js');
-          await getBudgetService().updateActualsFromOrder(client, tenantId, customerId, salePayload.items.map(i => ({
+          await getBudgetService().updatePosActuals(client, tenantId, customerId, salePayload.items.map(i => ({
             productId: i.productId,
             quantity: i.quantity,
             subtotal: i.subtotal
@@ -1632,8 +1963,28 @@ export class ShopService {
         );
       }
 
+      if (internal.held) {
+        await client.query(
+          `UPDATE shop_sales SET rung_at = $1, held_sale_id = $2, cash_source = $3, cash_source_note = $4 WHERE tenant_id = $5 AND id = $6`,
+          [internal.held.rungAt ?? null, internal.held.heldId, heldSource?.cashSource ?? null, heldSource?.note ?? null, tenantId, saleId]
+        );
+        if (heldSource?.cashSource === 'safe') {
+          // WP-21-D5: the owner says this sale's cash is in the safe: it goes to Cash in Safe, not a drawer's cash account.
+          const js = await client.query(`SELECT id FROM journal_entries WHERE tenant_id = $1 AND source_module = 'POS' AND source_id = $2`, [tenantId, saleId]);
+          for (const j of js) await routeJournalToSafe(client, tenantId, j.id);
+        }
+        await internal.held.inTransaction(client, saleId);
+      }
+
       return { id: saleId, barcode_value: barcodeValue };
     });
+    } catch (e) {
+      // A queued offline sale no drawer can take now (its shift closed meanwhile, …): hold it for the owner, book nothing.
+      if (!internal.held && heldSaleReviewOn() && e instanceof CashDrawerRefused && HOLD_CODES.has(e.code) && isOfflineReplay(salePayload.saleNumber)) {
+        throw heldRefusal(await recordHeld(this.db, tenantId, salePayload, e));
+      }
+      throw e;
+    }
 
     // Fire-and-forget: update popularity scores outside the transaction
     this.recalculatePopularityScores(tenantId).catch(err => console.error('PopScore Error:', err));
@@ -1665,12 +2016,21 @@ export class ShopService {
     const isCredit = saleData.paymentMethod === 'Credit';
     const isKhata = (saleData.paymentMethod || '').toLowerCase().includes('khata');
 
-    // Revenue Ledger (Credit) – 41001 Retail Sales
+    // Revenue Ledger (Credit) – 41001 Retail Sales: the sale net of its sales tax; the tax (WP-08-Q6, only when the
+    // shop is registered, checked in createSale) to 21104 Sales Tax Payable. An untaxed sale posts as before.
+    const saleTax = Math.round((Number(saleData.taxTotal) || 0) * 100) / 100;
     const revenueAcc = await getAcc(COA.RETAIL_SALES, 'Retail Sales', 'Income');
     await client.query(
       'INSERT INTO ledger_entries (tenant_id, journal_entry_id, account_id, debit, credit) VALUES ($1, $2, $3, 0, $4)',
-      [tenantId, journalId, revenueAcc, saleData.grandTotal]
+      [tenantId, journalId, revenueAcc, Math.round((Number(saleData.grandTotal) - saleTax) * 100) / 100]
     );
+    if (saleTax > 0) {
+      const taxAcc = await getAcc(COA.TAX_PAYABLE, 'Sales Tax Payable', 'Liability');
+      await client.query(
+        'INSERT INTO ledger_entries (tenant_id, journal_entry_id, account_id, debit, credit) VALUES ($1, $2, $3, 0, $4)',
+        [tenantId, journalId, taxAcc, saleTax]
+      );
+    }
 
     // Asset/Cash Ledger (Debit)
     if (isCredit || isKhata) {
@@ -1693,6 +2053,7 @@ export class ShopService {
 
       for (const p of payments) {
         if (remainingToAllocate <= 0) break;
+        if (p.grossTender != null && p.amount === 0) continue;
         const effectiveAmount = Math.min(p.amount, remainingToAllocate);
         remainingToAllocate -= effectiveAmount;
 
@@ -1767,7 +2128,7 @@ export class ShopService {
     await client.query('DELETE FROM report_aggregates WHERE tenant_id = $1', [tenantId]);
   }
 
-  async getSales(tenantId: string, options?: { days?: number | null }) {
+  async getSales(tenantId: string, options?: { days?: number | null; hybridBuyer?:boolean; branch?:string }) {
     const d = options?.days;
     const hasWindow = d != null && Number.isFinite(d) && d > 0;
     const since = hasWindow
@@ -1779,8 +2140,16 @@ export class ShopService {
         })()
       : null;
     const posDateClause = hasWindow && since ? 'AND s.created_at >= $2' : '';
+    const showBuyer=options?.hybridBuyer && process.env.MYSHOP_HYBRID_ENABLED==='true' &&
+      ['simple','network-main'].includes(process.env.MYSHOP_MODE||'') &&
+      (await this.db.query("SELECT to_regclass('hybrid.dispatch') IS NOT NULL AS installed"))[0]?.installed;
     const mobileDateClause = hasWindow && since ? 'AND o.created_at >= $2' : '';
     const params: unknown[] = hasWindow && since ? [tenantId, since] : [tenantId];
+    const buyer=showBuyer?`COALESCE(c.name,(SELECT o.request->'contact'->>'name'
+      FROM hybrid.orders o JOIN hybrid.dispatch d USING(tenant,branch,id) JOIN hybrid.mapping m USING(tenant,branch)
+      WHERE m.local_tenant=s.tenant_id AND m.local_branch=s.branch_id AND d.stage='invoiced'
+        AND d.ticket->>'sale'=s.id::text AND s.payment_method='Hybrid COD'
+        AND ($${params.push(options?.branch||null)}::text IS NULL OR s.branch_id=$${params.length})))`:'c.name';
     return this.db.query(
       `
       SELECT 
@@ -1793,8 +2162,9 @@ export class ShopService {
         s.status, s.points_earned as "pointsEarned", s.points_redeemed as "pointsRedeemed", 
         s.created_at as "createdAt", s.updated_at as "updatedAt",
         s.barcode_value as "barcodeValue", s.reprint_count as "reprintCount", s.printed_at as "printedAt",
-        c.name as "customerName", b.name as "branchName", u.name as "cashierName", 
+        ${buyer} as "customerName", b.name as "branchName", u.name as "cashierName",
         COALESCE(cs.id, s.shift_id) as "shiftId", 'POS' as source,
+        s.correction_status as "correctionStatus", s.reverses_id as "reversesId", s.reversed_by_id as "reversedById",
         COALESCE((
           SELECT json_agg(json_build_object(
             'productId', si.product_id,
@@ -1831,6 +2201,7 @@ export class ShopService {
         NULL as "barcodeValue", 0 as "reprintCount", NULL as "printedAt",
         mc.name as "customerName", b.name as "branchName", NULL as "cashierName",
         NULL as "shiftId", 'Mobile' as source,
+        NULL as "correctionStatus", NULL as "reversesId", NULL as "reversedById",
         COALESCE((
           SELECT json_agg(json_build_object(
             'productId', oi.product_id,
@@ -2094,7 +2465,7 @@ export class ShopService {
   }
 
   /**
-   * Current loyalty balance for a mobile customer (phone → contact → shop_loyalty_members).
+   * Current loyalty balance for a mobile customer (verified POS identity only).
    * points_value uses shop_policies.loyalty_redemption_ratio (PKR equivalent for outstanding points).
    */
   async getLoyaltyPointsForMobileCustomer(
@@ -2108,45 +2479,23 @@ export class ShopService {
     last_updated: string | null;
     tier: string | null;
   }> {
-    const mcRows = await this.db.query(
-      `SELECT COALESCE(c.phone_number, mc.phone) AS phone
+    const identities = await this.db.query(
+      `SELECT mc.id, m.points_balance, m.updated_at, m.tier
        FROM mobile_customers mc
-       LEFT JOIN customers c ON c.id = mc.id AND c.tenant_id = mc.tenant_id
-       WHERE mc.tenant_id = $1 AND mc.id = $2`,
+       LEFT JOIN shop_loyalty_members m ON m.tenant_id=mc.tenant_id
+          AND m.customer_id=(${verifiedPosContact}) AND m.status='Active'
+       WHERE mc.tenant_id=$1 AND mc.id=$2`,
       [tenantId, mobileCustomerId]
     );
-    if (!mcRows.length) {
-      throw new Error('Customer not found');
-    }
-    const phone = String(mcRows[0].phone ?? '').trim();
-
+    if (!identities.length) throw new Error('Customer not found');
     let totalPoints = 0;
     let lastUpdated: string | null = null;
     let tier: string | null = null;
-    if (phone) {
-      const memberRows = await this.db.query(
-        `SELECT m.points_balance, m.updated_at, m.tier
-         FROM shop_loyalty_members m
-         INNER JOIN contacts c ON c.id = m.customer_id AND c.tenant_id = m.tenant_id
-         WHERE m.tenant_id = $1
-           AND (
-             c.contact_no = $2
-             OR (
-               length(regexp_replace(COALESCE(c.contact_no, ''), '[^0-9]', '', 'g')) > 0
-               AND regexp_replace(COALESCE(c.contact_no, ''), '[^0-9]', '', 'g')
-                 = regexp_replace($2, '[^0-9]', '', 'g')
-             )
-           )
-         ORDER BY m.updated_at DESC NULLS LAST
-         LIMIT 1`,
-        [tenantId, phone]
-      );
-      if (memberRows.length) {
-        totalPoints = Math.max(0, parseInt(String(memberRows[0].points_balance), 10) || 0);
-        const u = memberRows[0].updated_at;
-        lastUpdated = u ? new Date(u).toISOString() : null;
-        tier = memberRows[0].tier ? String(memberRows[0].tier) : null;
-      }
+    if (identities.length === 1 && identities[0].points_balance != null) {
+      const member = identities[0];
+      totalPoints = Math.max(0, parseInt(String(member.points_balance), 10) || 0);
+      lastUpdated = member.updated_at ? new Date(member.updated_at).toISOString() : null;
+      tier = member.tier ? String(member.tier) : null;
     }
 
     const policyRows = await this.db.query(
@@ -2211,14 +2560,17 @@ export class ShopService {
    */
   async awardLoyaltyForMobileOrderDelivered(tenantId: string, orderId: string) {
     const orderRows = await this.db.query(
-      `SELECT id, customer_id, grand_total, status, COALESCE(points_earned, 0)::int AS points_earned
+      `SELECT id, customer_id, grand_total, status, converted_from_voice_order_id, loyalty_member_id,
+              COALESCE(points_earned, 0)::int AS points_earned
        FROM mobile_orders WHERE id = $1 AND tenant_id = $2`,
       [orderId, tenantId]
     );
     if (!orderRows.length) return { awarded: false as const, reason: 'order_not_found' };
     const o = orderRows[0];
     if (o.status !== 'Delivered') return { awarded: false as const, reason: 'not_delivered' };
-    if (o.points_earned > 0) return { awarded: false as const, reason: 'already_awarded' };
+    // Linked POS invoices already own the reward. A zero-point visit still records spend.
+    if (o.converted_from_voice_order_id) return { awarded: false as const, reason: 'linked_pos_sale' };
+    if (o.loyalty_member_id || o.points_earned > 0) return { awarded: false as const, reason: 'already_awarded' };
 
     const grandTotal = parseFloat(String(o.grand_total));
     if (!Number.isFinite(grandTotal) || grandTotal <= 0) return { awarded: false as const, reason: 'invalid_total' };
@@ -2242,10 +2594,12 @@ export class ShopService {
 
     return this.db.transaction(async (client) => {
       const lock = await client.query(
-        `SELECT status, COALESCE(points_earned, 0)::int AS points_earned FROM mobile_orders WHERE id = $1 AND tenant_id = $2 FOR UPDATE`,
+        `SELECT status, converted_from_voice_order_id, loyalty_member_id,
+                COALESCE(points_earned, 0)::int AS points_earned FROM mobile_orders WHERE id = $1 AND tenant_id = $2 FOR UPDATE`,
         [orderId, tenantId]
       );
-      if (!lock.length || lock[0].status !== 'Delivered' || lock[0].points_earned > 0) {
+      if (!lock.length || lock[0].status !== 'Delivered' || lock[0].converted_from_voice_order_id ||
+          lock[0].loyalty_member_id || lock[0].points_earned > 0) {
         return { awarded: false as const, reason: 'race_or_duplicate' };
       }
 
@@ -2290,8 +2644,7 @@ export class ShopService {
       ON CONFLICT (tenant_id) DO UPDATE SET
         allow_negative_stock = EXCLUDED.allow_negative_stock,
         universal_pricing = EXCLUDED.universal_pricing,
-        tax_inclusive = EXCLUDED.tax_inclusive,
-        default_tax_rate = EXCLUDED.default_tax_rate,
+        -- WP-08-Q6: the sales-tax settings change only through Settings › Accounting (PUT /sales-tax, audited), never here.
         require_manager_approval = EXCLUDED.require_manager_approval,
         loyalty_redemption_ratio = EXCLUDED.loyalty_redemption_ratio,
         updated_at = NOW()
@@ -2301,35 +2654,13 @@ export class ShopService {
     return res[0];
   }
 
-  // --- Category Methods ---
+  // --- Category Methods (WP-20: implemented in services/categories/categoryService.ts) ---
   async getShopCategories(tenantId: string) {
-    return this.db.query(
-      `SELECT id, name, type, parent_id, mobile_icon_url, created_at FROM categories
-       WHERE tenant_id = $1 AND type = 'product' AND deleted_at IS NULL ORDER BY name`,
-      [tenantId]
-    );
+    return getCategoryService().list(tenantId);
   }
 
   async createShopCategory(tenantId: string, data: { name: string; parentId?: string | null }) {
-    let parentId: string | null = data.parentId ?? null;
-    if (parentId) {
-      const parentRows = await this.db.query(
-        `SELECT id FROM categories WHERE id = $1 AND tenant_id = $2 AND type = 'product'
-         AND deleted_at IS NULL AND parent_id IS NULL`,
-        [parentId, tenantId]
-      );
-      if (parentRows.length === 0) {
-        const err: any = new Error('Parent category not found or must be a main category.');
-        throw err;
-      }
-    }
-    const id = `shop_cat_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
-    await this.db.query(
-      `INSERT INTO categories (id, tenant_id, name, type, parent_id, created_at, updated_at)
-       VALUES ($1, $2, $3, 'product', $4, NOW(), NOW())`,
-      [id, tenantId, data.name, parentId]
-    );
-    return id;
+    return getCategoryService().create(tenantId, data);
   }
 
   async updateShopCategory(
@@ -2337,75 +2668,11 @@ export class ShopService {
     categoryId: string,
     data: { name: string; parentId?: string | null; mobileIconUrl?: string | null }
   ) {
-    if ('parentId' in data) {
-      const parentId = data.parentId ?? null;
-      if (parentId && parentId === categoryId) {
-        const err: any = new Error('A category cannot be its own parent.');
-        throw err;
-      }
-      if (parentId) {
-        const parentRows = await this.db.query(
-          `SELECT id FROM categories WHERE id = $1 AND tenant_id = $2 AND type = 'product'
-           AND deleted_at IS NULL AND parent_id IS NULL`,
-          [parentId, tenantId]
-        );
-        if (parentRows.length === 0) {
-          const err: any = new Error('Parent category not found or must be a main category.');
-          throw err;
-        }
-      }
-    }
-
-    let q = 'UPDATE categories SET name = $1';
-    const params: (string | null)[] = [data.name];
-    let n = 2;
-    if ('parentId' in data) {
-      q += `, parent_id = $${n}`;
-      params.push(data.parentId ?? null);
-      n++;
-    }
-    if (data.mobileIconUrl !== undefined) {
-      q += `, mobile_icon_url = $${n}`;
-      params.push(data.mobileIconUrl);
-      n++;
-    }
-    q += `, updated_at = NOW() WHERE id = $${n} AND tenant_id = $${n + 1} AND type = 'product'`;
-    params.push(categoryId, tenantId);
-    await this.db.query(q, params);
+    return getCategoryService().update(tenantId, categoryId, data, 'parentId' in data);
   }
 
   async deleteShopCategory(tenantId: string, categoryId: string) {
-    const existing = await this.db.query(
-      `SELECT id FROM categories WHERE id = $1 AND tenant_id = $2 AND type = 'product' AND deleted_at IS NULL`,
-      [categoryId, tenantId]
-    );
-    if (existing.length === 0) {
-      const err: any = new Error('Category not found or already deleted.');
-      err.statusCode = 404;
-      throw err;
-    }
-
-    const countRows = await this.db.query<{ count: string | number }>(
-      `SELECT COUNT(*) AS count FROM shop_products
-       WHERE tenant_id = $1 AND (category_id = $2 OR subcategory_id = $2)`,
-      [tenantId, categoryId]
-    );
-    const rawCount = countRows[0]?.count;
-    const productCount =
-      typeof rawCount === 'number' ? rawCount : parseInt(String(rawCount ?? '0'), 10);
-    if (productCount > 0) {
-      const err: any = new Error(
-        `This category cannot be deleted because ${productCount} product(s) still reference it. Move those products to another category first.`
-      );
-      err.statusCode = 400;
-      throw err;
-    }
-
-    await this.db.query(
-      `UPDATE categories SET deleted_at = NOW(), updated_at = NOW()
-       WHERE id = $1 AND tenant_id = $2 AND type = 'product'`,
-      [categoryId, tenantId]
-    );
+    return getCategoryService().remove(tenantId, categoryId);
   }
 
   // --- Shop brands (for POS SKU + mobile filter) ---
@@ -2468,44 +2735,27 @@ export class ShopService {
   // --- Bank Accounts (Chart of Accounts for POS) ---
   // Only returns bank accounts linked to the chart of accounts (user-created in Settings).
   // Unlinked/test accounts are excluded so POS and Collect Payment show only AST-100, AST-101, etc.
-  async getBankAccounts(tenantId: string, activeOnly = true) {
-    const clause = activeOnly ? 'AND sba.is_active = TRUE' : '';
-    let accounts = await this.db.query(
-      `SELECT sba.id, sba.name, sba.code, sba.account_type, sba.currency, sba.balance,
-              sba.is_active, sba.created_at, sba.updated_at,
-              a.code AS chart_code
-       FROM shop_bank_accounts sba
-       INNER JOIN accounts a ON a.id = sba.chart_account_id AND a.tenant_id = sba.tenant_id
-       WHERE sba.tenant_id = $1 AND sba.chart_account_id IS NOT NULL ${clause}
-       ORDER BY sba.name`,
-      [tenantId]
-    );
-
-    // Ensure at least one Cash account exists for POS (creates one linked to chart)
-    if (accounts.length === 0 && activeOnly) {
-      await this.createBankAccount(tenantId, {
-        name: 'Main Cash Account',
-        code: 'CASH-01',
-        account_type: 'Cash',
-        currency: 'PKR'
-      });
-      accounts = await this.db.query(
-        `SELECT sba.id, sba.name, sba.code, sba.account_type, sba.currency, sba.balance,
-                sba.is_active, sba.created_at, sba.updated_at,
-                a.code AS chart_code
-         FROM shop_bank_accounts sba
-         INNER JOIN accounts a ON a.id = sba.chart_account_id AND a.tenant_id = sba.tenant_id
-         WHERE sba.tenant_id = $1 AND sba.chart_account_id IS NOT NULL ${clause}
-         ORDER BY sba.name`,
-        [tenantId]
-      );
-    }
-
-    return accounts;
+  async getBankAccounts(tenantId: string, activeOnly = true, roles?:ReservedFunds) {
+    const rows=await this.db.query(`
+      SELECT b.id, b.name, b.code, b.account_type, b.currency, b.balance,b.chart_account_id,
+             b.is_active, b.created_at, b.updated_at, a.code AS chart_code,
+             (${fundingPredicate}) AS available
+      FROM shop_bank_accounts b JOIN accounts a ON a.tenant_id=b.tenant_id AND a.id=b.chart_account_id
+      WHERE b.tenant_id=$1 ORDER BY b.name,b.id`,[tenantId]);
+    return rows.map((r:any)=>({...r,available:r.available && allowedFund(tenantId,r.chart_code,roles)}))
+      .filter((r:any)=>!activeOnly||r.available);
   }
 
   async createBankAccount(tenantId: string, data: { name: string; code?: string; account_type?: string; currency?: string }) {
+    // UAT25 MD-02: only real, user-entered accounts; a name is required and the type is Cash, Bank or Wallet.
+    const cleanName = String(data?.name ?? '').trim().slice(0, 120);
+    if (!cleanName) throw Object.assign(new Error('Enter the account name.'), { statusCode: 400 });
+    if (data.account_type && !['Cash', 'Bank', 'Wallet'].includes(data.account_type)) {
+      throw Object.assign(new Error('Choose Cash, Bank or Wallet.'), { statusCode: 400 });
+    }
+    data = { ...data, name: cleanName };
     return this.db.transaction(async (client) => {
+      await client.query(`SELECT pg_advisory_xact_lock(hashtext('myshop:payment-account:' || $1))`, [tenantId]);
       // Reject if a bank account with the same name already exists (case-insensitive)
       const existingBank = await client.query(
         `SELECT id FROM shop_bank_accounts WHERE tenant_id = $1 AND LOWER(TRIM(name)) = LOWER(TRIM($2)) LIMIT 1`,
@@ -2522,7 +2772,7 @@ export class ShopService {
       // Link to enterprise CoA: 11101–11105 for Cash/Bank; prefer first unused by type
       const cashCodes = [COA.CASH_ON_HAND, COA.PETTY_CASH, COA.MOBILE_WALLET];
       const bankCodes = [COA.MAIN_BANK, COA.SECONDARY_BANK];
-      const codesForType = accountType === 'Cash' ? cashCodes : bankCodes;
+      const codesForType = accountType === 'Cash' ? cashCodes : accountType === 'Wallet' ? [COA.MOBILE_WALLET] : bankCodes;
       const linkedIds = await client.query(
         `SELECT chart_account_id FROM shop_bank_accounts WHERE tenant_id = $1 AND chart_account_id IS NOT NULL`,
         [tenantId]
@@ -2540,16 +2790,33 @@ export class ShopService {
           break;
         }
       }
-      if (!chartAccId) {
-        const code = codesForType[0];
-        const name = accountType === 'Cash' ? 'Cash on Hand' : 'Main Bank Account';
+      if (!chartAccId && accsByCode.length < codesForType.length) {
+        const code = codesForType.find((c: string) => !accsByCode.some((a: any) => a.code === c))!;
+        const name = accountType === 'Cash' ? 'Cash on Hand' : accountType === 'Wallet' ? 'Mobile Wallet' : 'Main Bank Account';
         chartAccId = await getAccountingService().getOrCreateAccountByCode(tenantId, code, name, 'Asset', client);
       }
+      if (!chartAccId) {
+        // Every standard leaf is already linked: give this account its own leaf under Cash & Cash Equivalents
+        // (11110-11179), so no two payment accounts share a ledger and none becomes ambiguous.
+        const parent = await client.query(`SELECT id FROM accounts WHERE tenant_id=$1 AND code='11100'`, [tenantId]);
+        const used = await client.query(`SELECT code FROM accounts WHERE tenant_id=$1 AND code ~ '^111[1-7][0-9]$'`, [tenantId]);
+        const taken = new Set(used.map((r: any) => r.code));
+        let code = '';
+        for (let n = 11110; n <= 11179; n++) if (!taken.has(String(n))) { code = String(n); break; }
+        if (!code) throw Object.assign(new Error('No free account code for another payment account. Ask your accountant.'), { statusCode: 409 });
+        const made = await client.query(
+          `INSERT INTO accounts (tenant_id, name, code, type, normal_balance, level, parent_account_id, is_active, balance)
+           VALUES ($1, $2, $3, 'Asset', 'debit', 4, $4, TRUE, 0) RETURNING id`,
+          [tenantId, `${data.name} (${code})`, code, parent[0]?.id ?? null]
+        );
+        chartAccId = made[0].id;
+      }
+      const [settings] = await client.query(`SELECT currency FROM shop_settings WHERE tenant_id=$1`, [tenantId]);
 
       const res = await client.query(
         `INSERT INTO shop_bank_accounts (tenant_id, name, code, account_type, currency, chart_account_id)
          VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-        [tenantId, data.name, data.code || null, accountType, data.currency || 'BDT', chartAccId]
+        [tenantId, data.name, data.code || null, accountType, data.currency || settings?.currency || 'PKR', chartAccId]
       );
       return res[0].id;
     });
@@ -2619,7 +2886,7 @@ export class ShopService {
   // --- User Management ---
   async getUsers(tenantId: string) {
     return this.db.query(
-      `SELECT id, username, name, role, email, is_active, login_status, created_at
+      `SELECT id, username, name, role, email, is_active, login_status, created_at, day_control
        FROM users WHERE tenant_id = $1 ORDER BY name ASC`,
       [tenantId]
     );
@@ -2645,9 +2912,10 @@ export class ShopService {
     const hashedPassword = await bcrypt.default.hash(data.password, 10);
 
     await this.db.execute(
-      `INSERT INTO users (id, tenant_id, username, name, role, password, email, is_active)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE)`,
-      [userId, tenantId, data.username, data.name, data.role, hashedPassword, data.email]
+      `INSERT INTO users (id, tenant_id, username, name, role, password, email, is_active, day_control)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE, $8)`,
+      // WP-21: only a cashier can be "allowed to open and close the day"; the owner always can.
+      [userId, tenantId, data.username, data.name, data.role, hashedPassword, data.email, data.role === "pos_cashier" && data.day_control === true]
     );
     return userId;
   }
@@ -2666,9 +2934,10 @@ export class ShopService {
            email = COALESCE($3, email),
            is_active = COALESCE($4, is_active),
            password = COALESCE($5, password),
+           day_control = COALESCE($8, day_control),
            updated_at = NOW()
        WHERE id = $6 AND tenant_id = $7`,
-      [data.name, data.role, data.email, data.is_active, hashedPassword, userId, tenantId]
+      [data.name, data.role, data.email, data.is_active, hashedPassword, userId, tenantId, typeof data.day_control === "boolean" ? data.day_control : null]
     );
   }
 
@@ -2707,8 +2976,8 @@ export class ShopService {
     };
   }
 
-  async updateTenantBranding(tenantId: string, data: any) {
-    const existing = await this.db.query(
+  async updateTenantBranding(tenantId: string, data: any, database:Pick<typeof this.db,'query'> = this.db) {
+    const existing = await database.query(
       `SELECT home_promo_slides, home_promo_interval_seconds FROM tenant_branding WHERE tenant_id = $1`,
       [tenantId]
     );
@@ -2721,7 +2990,7 @@ export class ShopService {
         ? clampHomePromoIntervalSeconds(data.home_promo_interval_seconds)
         : clampHomePromoIntervalSeconds(existing[0]?.home_promo_interval_seconds);
 
-    const res = await this.db.query(
+    const res = await database.query(
       `INSERT INTO tenant_branding (
         tenant_id, logo_url, logo_dark_url, primary_color, secondary_color,
         accent_color, font_family, theme_mode, address, lat, lng,
@@ -2776,14 +3045,15 @@ export class ShopService {
       return Math.min(3650, Math.max(1, n));
     })();
     const res = await this.db.query(
-      `INSERT INTO pos_settings (tenant_id, auto_print_receipt, default_printer_name, receipt_copies, auto_logout_minutes, archive_history_days, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, NOW())
+      `INSERT INTO pos_settings (tenant_id, auto_print_receipt, default_printer_name, receipt_copies, auto_logout_minutes, archive_history_days, quick_pin_enabled, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, FALSE), NOW())
        ON CONFLICT (tenant_id) DO UPDATE SET
          auto_print_receipt = EXCLUDED.auto_print_receipt,
          default_printer_name = EXCLUDED.default_printer_name,
          receipt_copies = EXCLUDED.receipt_copies,
          auto_logout_minutes = EXCLUDED.auto_logout_minutes,
          archive_history_days = EXCLUDED.archive_history_days,
+         quick_pin_enabled = COALESCE($7, pos_settings.quick_pin_enabled),
          updated_at = NOW()
        RETURNING *`,
       [
@@ -2792,7 +3062,9 @@ export class ShopService {
         data.default_printer_name || null,
         data.receipt_copies !== undefined ? data.receipt_copies : 1,
         data.auto_logout_minutes !== undefined ? parseInt(data.auto_logout_minutes, 10) || 0 : 0,
-        archiveDays
+        archiveDays,
+        // WP-08 Quick PIN switch (owner): kept when the form does not send it.
+        typeof data.quick_pin_enabled === 'boolean' ? data.quick_pin_enabled : null
       ]
     );
     return res[0];
@@ -2992,6 +3264,7 @@ export class ShopService {
   }
 
   private static readonly SETTINGS_LOCK_TTL_MS = 90_000;
+  private static readonly LEGACY_LOCK_MAX_HOLD_MS = 30 * 60_000;
 
   /** Remove stale settings edit locks (call before acquire/heartbeat). */
   async purgeExpiredSettingsEditLocks(tenantId: string) {
@@ -3025,9 +3298,16 @@ export class ShopService {
     await this.purgeExpiredSettingsEditLocks(tenantId);
     const expiresAt = new Date(Date.now() + ShopService.SETTINGS_LOCK_TTL_MS);
     const rows = await this.db.query(
-      `SELECT user_id, user_name FROM settings_edit_locks WHERE tenant_id = $1`,
+      `SELECT user_id, user_name, acquired_at FROM settings_edit_locks WHERE tenant_id = $1`,
       [tenantId]
     );
+    // WP-10: an older client left open on Settings heartbeats forever. After LEGACY_LOCK_MAX_HOLD_MS
+    // another owner may take the legacy lock over, so nobody is blocked indefinitely.
+    const stale = rows.length && Date.now() - new Date((rows[0] as any).acquired_at).getTime() > ShopService.LEGACY_LOCK_MAX_HOLD_MS;
+    if (stale && (rows[0] as any).user_id !== userId) {
+      await this.db.execute(`DELETE FROM settings_edit_locks WHERE tenant_id = $1`, [tenantId]);
+      rows.length = 0;
+    }
     if (!rows.length) {
       await this.db.execute(
         `INSERT INTO settings_edit_locks (tenant_id, user_id, user_name, acquired_at, expires_at)
@@ -3199,35 +3479,78 @@ export class ShopService {
    * Aggregated dashboard KPIs + alert rows in one round-trip (replaces loading full product/sales/inventory lists on the client).
    */
   async getDashboardOverview(tenantId: string) {
-    const cacheKey = tenantId;
-    const hit = dashboardOverviewCache.get(cacheKey);
-    if (hit && hit.expiresAt > Date.now()) {
-      return hit.payload as Awaited<ReturnType<typeof this._computeDashboardOverview>>;
-    }
+    const hit = getCachedOverview<Awaited<ReturnType<typeof this._computeDashboardOverview>>>(tenantId);
+    if (hit) return hit;
+    const startedAt = overviewVersion(tenantId); // a change while this runs must not be cached as current
     const result = await this._computeDashboardOverview(tenantId);
-    dashboardOverviewCache.set(cacheKey, { expiresAt: Date.now() + DASHBOARD_OVERVIEW_CACHE_TTL_MS, payload: result });
+    storeOverview(tenantId, result, startedAt);
     return result;
   }
 
-  /** Bust the dashboard overview cache for a tenant (call after a sale is recorded). */
+  /**
+   * Dashboard "activity today" (1.2.14): how many sales the shop made on its current business day and how many DIFFERENT identified customers they were
+   * made to. Never cached: it is a single indexed count and the Dashboard shows it the moment a sale or a return lands.
+   *
+   *  - the day is the shop's own calendar day (tenant timezone, Asia/Karachi by default), as instants: not the PC's zone, not the UTC date
+   *  - a sale counts when it is COMPLETED (or has since been fully refunded: the sale still happened; the return is its own document and is
+   *    never counted as a new sale). Voided sales (status Void), the originals a correction reversed and the mirror rows (correction_status
+   *    set) are not sales of the day
+   *  - unique customers = COUNT(DISTINCT customer_id) over those sales. A walk-in sale has no customer_id: it is a sale, not a customer
+   */
+  async getDailyActivity(tenantId: string, branchId: string | null = null) {
+    const tz = await resolveTenantTimezone(tenantId);
+    const today = await tenantTodayYmd(tenantId);
+    const yesterday = addDaysYmd(today, -1);
+    const [t, y] = await Promise.all([calendarDayBoundsForTenant(tenantId, today), calendarDayBoundsForTenant(tenantId, yesterday)]);
+    const sql = `
+      SELECT COUNT(*)::int AS sales,
+             COUNT(DISTINCT customer_id)::int AS customers,
+             COUNT(*) FILTER (WHERE customer_id IS NULL)::int AS anonymous
+      FROM shop_sales
+      WHERE tenant_id = $1
+        AND created_at >= $2::timestamptz AND created_at < $3::timestamptz
+        AND status IN ('Completed', 'Refunded')
+        AND correction_status IS NULL
+        AND ($4::text IS NULL OR branch_id::text = $4::text)`;
+    const [a, b] = await Promise.all([
+      this.db.query(sql, [tenantId, t.start, t.end, branchId]),
+      this.db.query(sql, [tenantId, y.start, y.end, branchId]),
+    ]);
+    return {
+      date: today,
+      timezone: tz,
+      salesToday: Number(a[0]?.sales) || 0,
+      uniqueCustomersToday: Number(a[0]?.customers) || 0,
+      anonymousSalesToday: Number(a[0]?.anonymous) || 0,
+      salesYesterday: Number(b[0]?.sales) || 0,
+      uniqueCustomersYesterday: Number(b[0]?.customers) || 0,
+    };
+  }
+
+  /** Bust the dashboard overview cache for a tenant (every committed change does this through notifyDailyReportUpdated). */
   invalidateDashboardOverviewCache(tenantId: string) {
-    dashboardOverviewCache.delete(tenantId);
+    invalidateDashboardOverview(tenantId);
   }
 
   private async _computeDashboardOverview(tenantId: string) {
+    // "Today" is the shop's own day, as instants (WP-17b); CURRENT_DATE would be the database session's day.
+    const today = await calendarDayBoundsForTenant(tenantId, await tenantTodayYmd(tenantId));
     const [statsRows, lowStockRows, pendingRows] = await Promise.all([
       this.db.query(
         `
         WITH sales_union AS (
-          SELECT grand_total, created_at FROM shop_sales WHERE tenant_id = $1
+          SELECT grand_total, created_at, (correction_status = 'reversal') AS is_mirror FROM shop_sales WHERE tenant_id = $1
           UNION ALL
-          SELECT grand_total, created_at FROM mobile_orders
+          SELECT grand_total, created_at, FALSE AS is_mirror FROM mobile_orders
             WHERE tenant_id = $1 AND status = 'Delivered'
         )
         SELECT
           (SELECT COUNT(*)::int FROM shop_products
             WHERE tenant_id = $1 AND COALESCE(is_active, TRUE) = TRUE) AS "totalProducts",
-          (SELECT COUNT(*)::int FROM sales_union) AS "totalSales",
+          (SELECT COUNT(*)::int FROM sales_union WHERE is_mirror IS NOT TRUE) AS "totalSales",
+          (SELECT COALESCE(SUM(grand_total::numeric), 0)::float8 FROM sales_union WHERE is_mirror) AS "mirrorRevenue",
+          (SELECT COALESCE(SUM(total_return_amount::numeric), 0)::float8
+            FROM shop_sales_returns WHERE tenant_id = $1 AND correction_status = 'reversal') AS "mirrorReturns",
           (SELECT COALESCE(SUM(grand_total::numeric), 0)::float8 FROM sales_union) AS "totalRevenue",
           (SELECT COALESCE(SUM(total_return_amount::numeric), 0)::float8
             FROM shop_sales_returns WHERE tenant_id = $1) AS "totalReturns",
@@ -3243,13 +3566,13 @@ export class ShopService {
           (SELECT COUNT(*)::int FROM categories
             WHERE tenant_id = $1 AND type = 'product' AND deleted_at IS NULL) AS "categoriesCount",
           (SELECT COUNT(*)::int FROM shop_vendors WHERE tenant_id = $1) AS "vendorsCount",
-          (SELECT COUNT(*)::int FROM sales_union WHERE created_at >= CURRENT_DATE) AS "todaySalesCount",
+          (SELECT COUNT(*)::int FROM sales_union WHERE created_at >= $2::timestamptz AND created_at < $3::timestamptz AND is_mirror IS NOT TRUE) AS "todaySalesCount",
           (SELECT COALESCE(SUM(grand_total::numeric), 0)::float8 FROM sales_union
-            WHERE created_at >= CURRENT_DATE) AS "todayRevenue",
+            WHERE created_at >= $2::timestamptz AND created_at < $3::timestamptz) AS "todayRevenue",
           (SELECT COUNT(*)::int FROM mobile_orders
             WHERE tenant_id = $1 AND LOWER(COALESCE(status, '')) = 'pending') AS "mobileOrdersPending"
         `,
-        [tenantId]
+        [tenantId, today.start, today.end]
       ),
       this.db.query(
         `
@@ -3283,7 +3606,11 @@ export class ShopService {
     const totalRevenue = Number(row.totalRevenue) || 0;
     const totalReturns = Number(row.totalReturns) || 0;
     const totalSales = Number(row.totalSales) || 0;
-    const netRevenue = Math.max(0, totalRevenue - totalReturns);
+    // WP-17b: today's figure without corrections; with them, their effect is added unclamped.
+    const netRevenue = netWithCorrections(totalRevenue, totalReturns, {
+      salesValue: Number(row.mirrorRevenue) || 0,
+      returnsValue: Number(row.mirrorReturns) || 0,
+    });
 
     return {
       stats: {

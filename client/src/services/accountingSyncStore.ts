@@ -18,7 +18,8 @@ export interface PendingAccountingItem {
   action: PendingAccountingAction;
   payload: any;
   createdAt: string;
-  status: 'pending' | 'syncing' | 'synced' | 'failed';
+  /** rejected: the server refused it for good (4xx); kept for the user, never retried. */
+  status: 'pending' | 'syncing' | 'synced' | 'failed' | 'rejected';
   error?: string;
 }
 
@@ -59,6 +60,17 @@ export async function getAllPendingAccounting(): Promise<PendingAccountingItem[]
   });
 }
 
+/** CB-2: items a page left 'syncing' when it closed or reloaded mid-send (read under the outbox lock). */
+export async function getInterruptedAccounting(): Promise<PendingAccountingItem[]> {
+  const db = await openPosOfflineDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readonly');
+    const req = tx.objectStore(STORE_NAME).getAll();
+    req.onsuccess = () => { db.close(); resolve((req.result as PendingAccountingItem[]).filter((i) => i.status === 'syncing')); };
+    req.onerror = () => { db.close(); reject(req.error); };
+  });
+}
+
 export async function setPendingAccountingStatus(
   localId: string,
   status: PendingAccountingItem['status'],
@@ -88,5 +100,19 @@ export async function removePendingAccounting(localId: string): Promise<void> {
     tx.objectStore(STORE_NAME).delete(localId);
     tx.oncomplete = () => { db.close(); resolve(); };
     tx.onerror = () => { db.close(); reject(tx.error); };
+  });
+}
+
+/** Items the server refused for good: kept until the user discards them (never silently dropped). */
+export async function getRejectedAccounting(): Promise<PendingAccountingItem[]> {
+  const db = await openPosOfflineDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readonly');
+    const req = tx.objectStore(STORE_NAME).getAll();
+    req.onsuccess = () => {
+      db.close();
+      resolve((req.result as PendingAccountingItem[]).filter((i) => i.status === 'rejected'));
+    };
+    req.onerror = () => { db.close(); reject(req.error); };
   });
 }

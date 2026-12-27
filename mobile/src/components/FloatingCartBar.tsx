@@ -5,9 +5,9 @@ export default function FloatingCartBar() {
     const { shopSlug } = useParams();
     const { pathname } = useLocation();
     const { cartTotal, cartCount } = useApp();
-    const isCartPage = !!shopSlug && pathname === `/${shopSlug}/cart`;
+    const hideBar = ['cart', 'checkout'].some(page => pathname.replace(/\/$/, '') === '/' + shopSlug + '/' + page);
 
-    if (!shopSlug || cartCount <= 0 || isCartPage) return null;
+    if (!shopSlug || cartCount <= 0 || hideBar) return null;
 
     return (
         <Link

@@ -1,10 +1,15 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import {staffOperation} from '../../../services/hybridOrderCenter';
+import {useAuth} from '../../../context/AuthContext';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { X, Map, Bike, Settings, RefreshCw, UserCheck } from 'lucide-react';
 import { useMobileOrders } from '../../../context/MobileOrdersContext';
 import { mobileOrdersApi, type MobileOrder, type PosRidersOverview } from '../../../services/mobileOrdersApi';
+import {DeliveryMap} from './DeliveryMap';
+import {tracking} from './tracking';
 import { MobileOrdersLiveMap } from '../MobileOrdersLiveMap';
-import { MobileSettingsPanel } from '../MobileOrdersPage';
+import { useConfirm } from '../../ui/ConfirmDialog';
+import { OrderCenterMobileSettings, type UnsavedGuard } from './OrderCenterMobileSettings';
 import { fetchRidersOverview } from './CartRiderAssign';
 import { orderCenterApi } from '../../../services/orderCenterApi';
 import { useOrderCenter } from '../../../context/OrderCenterContext';
@@ -35,8 +40,28 @@ export function OrderCenterOpsSlideOver({
     mapOrder,
     onMapOrderRefresh,
 }: Props) {
-    const { branding, loadBranding, loadSettings } = useMobileOrders();
-    const { subscribeDetailRefresh } = useOrderCenter();
+    const mobile=useMobileOrders();
+    const {user}=useAuth();
+    const [hostBrand,setHostBrand]=useState<any>(null);
+    const [unavailable,setUnavailable]=useState(false);
+    const loadBranding=mobile?.loadBranding,loadSettings=mobile?.loadSettings;
+    const { hybrid,subscribeDetailRefresh } = useOrderCenter();
+    const confirm = useConfirm();
+    const settingsGuard: UnsavedGuard = useRef(null);
+    // Mobile settings with unsaved changes: ask before closing the panel or switching tab (as Settings does).
+    const leaveSettings = useCallback(
+        async (then: () => void) => {
+            const f = tab === 'settings' ? settingsGuard.current?.() : null;
+            if (f?.dirty) {
+                const ok = await confirm({ title: 'Leave without saving?', body: 'Your changes in Mobile settings will be lost.', confirmLabel: 'Leave', cancelLabel: 'Keep editing', tone: 'danger' });
+                if (!ok) return;
+                f.discard();
+            }
+            then();
+        },
+        [tab, confirm]
+    );
+    const close = () => void leaveSettings(onClose);
     const [ridersOverview, setRidersOverview] = useState<PosRidersOverview | null>(null);
     const [liveRiderPositions, setLiveRiderPositions] = useState<
         Record<string, { lat: number; lng: number; status: string }>
@@ -44,11 +69,18 @@ export function OrderCenterOpsSlideOver({
     const [ridersLoading, setRidersLoading] = useState(false);
     const [liveMapOrder, setLiveMapOrder] = useState<MobileOrder | null>(mapOrder);
 
+    const [fixes,setFixes]=useState<any[]>([]);
+    const poll=useRef(0);
     const loadRiders = useCallback(async () => {
+        const seq=++poll.current;
         setRidersLoading(true);
         try {
-            setRidersOverview(await fetchRidersOverview());
-            const live = await orderCenterApi.getRidersLiveLocations();
+            const hosted=hybrid?await staffOperation('fleet'):null;
+            if(seq!==poll.current)return;
+            if(hybrid){setHostBrand(hosted.branding);setFixes(hosted.positions??[]);}
+            setRidersOverview(hybrid?hosted:await fetchRidersOverview());
+            const live = hybrid?{riders:hosted.positions}:await orderCenterApi.getRidersLiveLocations();
+            setUnavailable(false);
             const map: Record<string, { lat: number; lng: number; status: string }> = {};
             for (const r of live.riders) {
                 if (r.latitude != null && r.longitude != null) {
@@ -56,15 +88,18 @@ export function OrderCenterOpsSlideOver({
                 }
             }
             setLiveRiderPositions(map);
+        } catch {
+            if(seq!==poll.current)return;
+            setFixes([]);
+            setUnavailable(true);setRidersOverview(null);setLiveRiderPositions({});
         } finally {
             setRidersLoading(false);
         }
-    }, []);
+    }, [hybrid]);
 
     useEffect(() => {
         if (!open) return;
-        void loadBranding();
-        void loadSettings();
+        if(!hybrid){void loadBranding?.();void loadSettings?.();}
         void loadRiders();
     }, [open, loadBranding, loadSettings, loadRiders]);
 
@@ -73,7 +108,7 @@ export function OrderCenterOpsSlideOver({
     }, [mapOrder]);
 
     useEffect(() => {
-        if (!open || tab !== 'map' || !mapOrder?.id) return;
+        if (hybrid||!open || tab !== 'map' || !mapOrder?.id) return;
         const refresh = () => {
             mobileOrdersApi
                 .getOrder(mapOrder.id)
@@ -121,10 +156,11 @@ export function OrderCenterOpsSlideOver({
         { id: 'map', label: 'Live map', icon: Map },
         { id: 'riders', label: 'Riders', icon: Bike },
         { id: 'users', label: 'Mobile users', icon: UserCheck },
-        { id: 'settings', label: 'Mobile settings', icon: Settings },
+        ...(!hybrid||user?.role==='admin'?[{ id: 'settings' as const, label: 'Mobile settings', icon: Settings }]:[]),
     ];
 
-    const widePanel = tab === 'map' || tab === 'users';
+    // Mobile settings is the full Settings section (two columns at desktop widths), so it gets the wide panel too.
+    const widePanel = tab === 'map' || tab === 'users' || tab === 'settings';
 
     return (
         <AnimatePresence>
@@ -135,7 +171,7 @@ export function OrderCenterOpsSlideOver({
                         initial={{ opacity: 0 }}
                         animate={{ opacity: 1 }}
                         exit={{ opacity: 0 }}
-                        onClick={onClose}
+                        onClick={close}
                     />
                     <motion.aside
                         className={`fixed top-0 right-0 z-50 h-full flex flex-col bg-white dark:bg-slate-950 shadow-2xl border-l border-slate-200 dark:border-slate-800 ${
@@ -152,7 +188,7 @@ export function OrderCenterOpsSlideOver({
                                     <button
                                         key={t.id}
                                         type="button"
-                                        onClick={() => onTabChange(t.id)}
+                                        onClick={() => void leaveSettings(() => onTabChange(t.id))}
                                         className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
                                             tab === t.id
                                                 ? 'bg-primary-600 text-white shadow-sm'
@@ -177,7 +213,7 @@ export function OrderCenterOpsSlideOver({
                                 )}
                                 <button
                                     type="button"
-                                    onClick={onClose}
+                                    onClick={close}
                                     className="p-2 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800"
                                     aria-label="Close panel"
                                 >
@@ -187,9 +223,15 @@ export function OrderCenterOpsSlideOver({
                         </div>
 
                         <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
+                            {unavailable&&<p role="alert">Fleet data unavailable</p>}
                             {tab === 'map' && (
                                 <div className="flex-1 min-h-0 flex flex-col p-3 gap-2">
-                                    {!liveMapOrder ? (
+                                    {hybrid && mapOrder ? (()=>{
+                                      const {label,fix,show}=tracking(mapOrder,fixes);
+                                      return <><p role="status">{mapOrder.order_number} · {label}</p>
+                                        {show&&<DeliveryMap key={String(mapOrder.id)} lat={mapOrder.delivery_lat??NaN} lng={mapOrder.delivery_lng??NaN}
+                                          fix={fix} offline={unavailable}/>}</>
+                                    })() : hybrid || !liveMapOrder ? (
                                         <div className="flex-1 flex flex-col items-center justify-center text-center text-muted-foreground p-8">
                                             <Map className="w-12 h-12 opacity-25 mb-3" />
                                             <p className="font-medium">Select a delivery cart order</p>
@@ -208,7 +250,7 @@ export function OrderCenterOpsSlideOver({
                                             </p>
                                             <div className="flex-1 min-h-[min(50vh,480px)] rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
                                                 <MobileOrdersLiveMap
-                                                    branding={branding}
+                                                    branding={hybrid?hostBrand:mobile?.branding}
                                                     selectedOrder={liveMapOrder}
                                                     riders={ridersOverview?.riders ?? []}
                                                     liveRiderPositions={liveRiderPositions}
@@ -277,7 +319,7 @@ export function OrderCenterOpsSlideOver({
 
                             {tab === 'settings' && (
                                 <div className="flex-1 overflow-y-auto p-4 sm:p-6">
-                                    <MobileSettingsPanel />
+                                    <OrderCenterMobileSettings hybrid={hybrid} guardRef={settingsGuard} />
                                 </div>
                             )}
                         </div>

@@ -1,0 +1,36 @@
+import React from 'react'
+import {render,screen,fireEvent,waitFor} from '@testing-library/react'
+import {it,vi,expect} from 'vitest'
+const api=vi.hoisted(()=>({listTemplates:vi.fn(),upsertTemplate:vi.fn()}))
+vi.mock('../../../services/reportsApi',()=>({reportsApi:api}))
+import Builder from './CustomReportBuilder'
+it('saves reordered layout only, reloads, guards drafts and rejects unsupported definitions',async()=>{
+ const items:any[]=[{id:'other',moduleKey:'sales',name:'Unsafe',definition:{fields:['sale_id'],formula:'ignored'}}]
+ api.listTemplates.mockResolvedValue({items})
+ api.upsertTemplate.mockRejectedValueOnce(Error('offline')).mockImplementationOnce(async v=>{items.push({...v,id:'layout'})})
+ const x=render(<Builder/>)
+ const title=screen.getByPlaceholderText('e.g. Weekly branch margin')
+ fireEvent.change(title,{target:{value:'Counter review'}})
+ fireEvent.click(screen.getByLabelText(/Move Line Total left/i))
+ const save=()=>fireEvent.click(screen.getByText('Save column template'))
+ save()
+ await screen.findByText(/Save failed/)
+ expect(title).toHaveValue('Counter review')
+ save()
+ await screen.findByText(/Column template saved/)
+ expect(items[1].definition).toEqual({fields:['sale_id','line_total','sold_at']})
+ x.unmount()
+ render(<Builder/>)
+ await screen.findByText('Counter review')
+ expect(screen.queryByText('Unsafe')).toBeNull()
+ const confirm=vi.spyOn(window,'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
+ const select=screen.getByLabelText(/Load column template/)
+ const load=()=>fireEvent.change(select,{target:{value:'layout'}})
+ const fields=()=>screen.getAllByLabelText(/^Move .* left/).map(n=>n.getAttribute('aria-label'))
+ const before=fields()
+ load()
+ expect(fields()).toEqual(before)
+ load()
+ await waitFor(()=>expect(fields()).toEqual([before[0],before[2],before[1]]))
+ confirm.mockRestore()
+})

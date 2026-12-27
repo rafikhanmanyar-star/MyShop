@@ -63,11 +63,13 @@ export function useReportFilters() {
 
   const commitFiltersToUrl = useCallback(
     (full: ReportFilterState) => {
+      if (debounceRef.current) clearTimeout(debounceRef.current);
       setFilters(full);
       setSearchParams(
         () => {
           const n = new URLSearchParams();
           n.set('cat', category);
+          if(searchParams.get('view')==='yearly')n.set('view','yearly');
           n.set('preset', full.datePreset);
           if (full.datePreset === 'custom') {
             if (full.dateFrom) n.set('from', full.dateFrom);
@@ -96,7 +98,7 @@ export function useReportFilters() {
         { replace: true }
       );
     },
-    [category, setSearchParams]
+    [category, searchParams, setSearchParams]
   );
 
   const setSearchDebounced = useCallback(

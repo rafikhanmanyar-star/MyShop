@@ -21,7 +21,7 @@ export class RiderAnalyticsService {
          COUNT(*)::int AS total_deliveries,
          SUM(CASE WHEN d.status = 'DELIVERED' THEN 1 ELSE 0 END)::int AS completed,
          SUM(CASE WHEN d.status = 'FAILED' THEN 1 ELSE 0 END)::int AS failed,
-         SUM(CASE WHEN d.status = 'DELIVERED' THEN COALESCE(d.cod_collected, d.cod_expected, o.grand_total, 0) ELSE 0 END)::numeric AS cod_collected,
+         SUM(CASE WHEN d.status = 'DELIVERED' THEN COALESCE(d.cod_collected, 0) ELSE 0 END)::numeric AS cod_collected,
          AVG(
            CASE WHEN d.delivered_at IS NOT NULL AND d.assigned_at IS NOT NULL
              THEN EXTRACT(EPOCH FROM (d.delivered_at - d.assigned_at)) / 60
@@ -37,7 +37,7 @@ export class RiderAnalyticsService {
          COUNT(*) AS total_deliveries,
          SUM(CASE WHEN d.status = 'DELIVERED' THEN 1 ELSE 0 END) AS completed,
          SUM(CASE WHEN d.status = 'FAILED' THEN 1 ELSE 0 END) AS failed,
-         SUM(CASE WHEN d.status = 'DELIVERED' THEN COALESCE(d.cod_collected, d.cod_expected, o.grand_total, 0) ELSE 0 END) AS cod_collected,
+         SUM(CASE WHEN d.status = 'DELIVERED' THEN COALESCE(d.cod_collected, 0) ELSE 0 END) AS cod_collected,
          NULL AS avg_delivery_minutes
        FROM delivery_orders d
        INNER JOIN mobile_orders o ON o.id = d.order_id AND o.tenant_id = d.tenant_id
@@ -87,7 +87,7 @@ export class RiderAnalyticsService {
             isPg
                 ? `SELECT DATE(d.delivered_at) AS day,
               COUNT(*)::int AS deliveries,
-              SUM(COALESCE(d.cod_collected, d.cod_expected, o.grand_total, 0))::numeric AS cod
+              SUM(COALESCE(d.cod_collected, 0))::numeric AS cod
          FROM delivery_orders d
          INNER JOIN mobile_orders o ON o.id = d.order_id AND o.tenant_id = d.tenant_id
          WHERE d.tenant_id = $1 AND d.rider_id = $2 AND d.status = 'DELIVERED' AND ${sinceClause}
@@ -95,7 +95,7 @@ export class RiderAnalyticsService {
          ORDER BY day DESC`
                 : `SELECT date(d.delivered_at) AS day,
               COUNT(*) AS deliveries,
-              SUM(COALESCE(d.cod_collected, d.cod_expected, o.grand_total, 0)) AS cod
+              SUM(COALESCE(d.cod_collected, 0)) AS cod
          FROM delivery_orders d
          INNER JOIN mobile_orders o ON o.id = d.order_id AND o.tenant_id = d.tenant_id
          WHERE d.tenant_id = $1 AND d.rider_id = $2 AND d.status = 'DELIVERED' AND ${sinceClause}

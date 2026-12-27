@@ -1,3 +1,4 @@
+import { hybrid } from '../services/channel'
 import { useEffect, useState, useCallback, useRef, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { useParams, useSearchParams, useNavigate, useLocation } from 'react-router-dom';
@@ -749,7 +750,8 @@ export default function Products() {
         (product: ProductListProduct, qtyDelta = 1) => {
             const stock = Number(product.stock ?? product.available_stock ?? 0);
             const existing = state.cart.find((i) => i.productId === product.id);
-            const nextQty = (existing?.quantity ?? 0) + qtyDelta;
+            const step=Number(product.hybridQuote?.increment)||1;
+            const nextQty = product.hybridQuote?Number(((existing?.quantity??0)+qtyDelta*step).toFixed(2)):(existing?.quantity??0)+qtyDelta;
             if (!product.is_pre_order && stock > 0 && nextQty > stock) {
                 showToast(`Only ${stock} available`);
                 return;
@@ -770,10 +772,11 @@ export default function Products() {
                         type: 'ADD_TO_CART',
                         item: {
                             productId: product.id,
+                            hybridQuote: product.hybridQuote,
                             name: product.name,
                             sku: product.sku || '',
                             price: product.price,
-                            quantity: 1,
+                            quantity: step,
                             image_url: getProductImagePath(product),
                             available_stock: stock,
                             tax_rate: parseFloat(String(product.tax_rate)) || 0,
@@ -833,7 +836,7 @@ export default function Products() {
             price_high_low: 'Price ↓',
             newest: 'Newest',
             popularity: 'Popular',
-            best_selling: 'Best selling',
+            best_selling: hybrid(shopSlug)?'Catalogue order':'Best selling',
             top_rated: 'Top rated',
             biggest_discount: 'Biggest discount',
             fastest_delivery: 'Fast delivery',
@@ -1339,7 +1342,7 @@ export default function Products() {
 
             </div>
 
-            <FilterPanel
+            <FilterPanel catalogueOrder={hybrid(shopSlug)}
                 isOpen={isFilterOpen}
                 onClose={() => setIsFilterOpen(false)}
                 categories={categories}

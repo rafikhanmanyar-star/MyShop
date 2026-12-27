@@ -18,7 +18,7 @@ function OrderCardInner({ item, selected, onSelect }: Props) {
     const accent = cardAccentClass(item);
 
     return (
-        <motion.button
+        <motion.button data-queue-id={item.id}
             type="button"
             layout
             onClick={onSelect}

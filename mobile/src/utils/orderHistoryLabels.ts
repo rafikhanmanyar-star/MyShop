@@ -3,6 +3,9 @@
 export type OrderChannel = 'cart' | 'voice';
 
 export interface OrderHistoryRow {
+    cancellation?: string;
+    outcomeTime?: string;
+    collection?: number;
     id: string;
     order_number?: string;
     status: string;
@@ -59,6 +62,7 @@ const VOICE_STATUS: Record<string, string> = {
 
 export function orderStatusLabel(row: OrderHistoryRow): string {
     const ch = orderChannel(row);
+    if (row.cancellation) return row.cancellation;
     const s = row.status;
     if (ch === 'voice') return VOICE_STATUS[s] || MOBILE_STATUS[s] || s;
     return MOBILE_STATUS[s] || s;

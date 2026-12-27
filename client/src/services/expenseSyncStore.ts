@@ -14,11 +14,14 @@ export interface PendingExpenseItem {
     accountId: string;
     amount: number;
     description?: string;
+    payeeName?: string;
+    attachmentUrl?: string;
     referenceNumber?: string;
     paymentAccountId?: string;
   };
   createdAt: string;
-  status: 'pending' | 'syncing' | 'synced' | 'failed';
+  /** rejected: the server refused it for good (4xx); kept for the user, never retried. */
+  status: 'pending' | 'syncing' | 'synced' | 'failed' | 'rejected';
   serverId?: string;
   error?: string;
 }
@@ -88,6 +91,17 @@ export async function getAllPending(): Promise<PendingExpenseItem[]> {
   });
 }
 
+/** CB-2: items a page left 'syncing' when it closed or reloaded mid-send (read under the outbox lock). */
+export async function getInterruptedExpenses(): Promise<PendingExpenseItem[]> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readonly');
+    const req = tx.objectStore(STORE_NAME).getAll();
+    req.onsuccess = () => { db.close(); resolve((req.result as PendingExpenseItem[]).filter((i) => i.status === 'syncing')); };
+    req.onerror = () => { db.close(); reject(req.error); };
+  });
+}
+
 export async function setStatus(
   localId: string,
   status: PendingExpenseItem['status'],
@@ -130,4 +144,18 @@ export async function removePending(localId: string): Promise<void> {
 export async function getPendingCount(): Promise<number> {
   const items = await getAllPending();
   return items.length;
+}
+
+/** Items the server refused for good: kept until the user discards them (never silently dropped). */
+export async function getRejectedExpenses(): Promise<PendingExpenseItem[]> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readonly');
+    const req = tx.objectStore(STORE_NAME).getAll();
+    req.onsuccess = () => {
+      db.close();
+      resolve((req.result as PendingExpenseItem[]).filter((i) => i.status === 'rejected'));
+    };
+    req.onerror = () => { db.close(); reject(req.error); };
+  });
 }

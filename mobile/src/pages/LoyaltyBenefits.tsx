@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { hybrid } from '../services/channel'
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
 import { customerApi } from '../api';
@@ -88,12 +89,13 @@ export default function LoyaltyBenefits() {
                             )}
                         </div>
 
+                        {shopSlug && hybrid(shopSlug) ? <p className="card">This app shows your orders from this shop account and recorded awards only. A walk-in receipt or matching phone number cannot link a purchase. Automatic points for Hybrid deliveries and redemption at online checkout are unavailable here.</p> : <>
                         <section className="loyalty-benefits__section card">
                             <h2>Earn points</h2>
                             <ul>
-                                <li>Earn <strong>1 point</strong> for every <strong>Rs. 100</strong> spent on delivered orders.</li>
-                                <li>Points are added when your order is marked delivered.</li>
-                                <li>In-store purchases at the shop also count toward your balance.</li>
+                                <li>Check your recorded points for eligible purchases.</li>
+                                <li>Delivery alone does not guarantee points.</li>
+                                <li>Only eligible purchases linked to this shop account can count. Unlinked receipts do not count.</li>
                             </ul>
                         </section>
 
@@ -109,6 +111,7 @@ export default function LoyaltyBenefits() {
                             </ul>
                         </section>
 
+                        </>}
                         <section className="loyalty-benefits__section card">
                             <h2>More ways to save</h2>
                             <p style={{ fontSize: 14, color: 'var(--text-secondary)', marginBottom: 12 }}>

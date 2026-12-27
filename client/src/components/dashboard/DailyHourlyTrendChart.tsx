@@ -10,6 +10,7 @@ import {
 } from 'recharts';
 import Card from '../ui/Card';
 import { CURRENCY } from '../../constants';
+import { hasFeature } from '../../config/edition';
 
 const CHART_BLUE = '#4A90E2';
 
@@ -39,7 +40,7 @@ export default function DailyHourlyTrendChart({ loading, data, dateLabel }: Dail
       <div className="border-b border-gray-100 px-5 py-4 dark:border-gray-700">
         <h2 className="text-base font-semibold text-[#212529] dark:text-foreground">Hourly sales trend</h2>
         <p className="mt-0.5 text-xs text-[#6C757D] dark:text-muted-foreground">
-          POS + mobile revenue by hour · {dateLabel}
+          {hasFeature('mobileOrders') ? 'POS + mobile revenue by hour' : 'Sales by hour'} · {dateLabel}
         </p>
       </div>
       <div className="p-4 pt-2">

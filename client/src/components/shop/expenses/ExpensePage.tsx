@@ -1,25 +1,62 @@
+/**
+ * Expenses (prototype PAGES.expenses; brief §5.6), all editions: KPI row, then tabs Expenses · Categories & budgets ·
+ * Recurring · Approvals · Reports. N opens "Add expense". Expense approval is not enforced in this version, so the
+ * Approvals tab explains that and everything posts directly.
+ */
 import React, { useState, useEffect, useCallback } from 'react';
-import { BarChart3, Settings, Receipt } from 'lucide-react';
 import ExpensesTab from './ExpensesTab';
 import ExpenseReportsTab from './ExpenseReportsTab';
-import ExpenseSettingsTab from './ExpenseSettingsTab';
+import ExpenseCategoriesTab from './ExpenseCategoriesTab';
+import ExpenseRecurringTab from './ExpenseRecurringTab';
+import ExpenseKpis from './ExpenseKpis';
 import { processQueue, subscribeToOnline, isOnline } from '../../../services/expenseSyncService';
+import PageLayout from '../../ui/PageLayout';
+import SegmentedTabs from '../../ui/SegmentedTabs';
+import EmptyState from '../../ui/EmptyState';
+import { Unavailable } from '../../../pages/settings/SettingsKit';
+import { useShellAction } from '../../shell/ShellContext';
 
-type TabId = 'expenses' | 'reports' | 'settings';
+type TabId = 'expenses' | 'categories' | 'recurring' | 'approvals' | 'reports';
 
-const tabs: { id: TabId; label: string; icon: React.ElementType }[] = [
-  { id: 'expenses', label: 'Expenses', icon: Receipt },
-  { id: 'reports', label: 'Reports', icon: BarChart3 },
-  { id: 'settings', label: 'Settings', icon: Settings },
+const tabs: { id: TabId; label: string }[] = [
+  { id: 'expenses', label: 'Expenses' },
+  { id: 'categories', label: 'Categories & budgets' },
+  { id: 'recurring', label: 'Recurring' },
+  { id: 'approvals', label: 'Approvals' },
+  { id: 'reports', label: 'Reports' },
 ];
 
 const ExpensePage: React.FC = () => {
   const [activeTab, setActiveTab] = useState<TabId>('expenses');
   const [listKey, setListKey] = useState(0);
+  const [openAddSignal, setOpenAddSignal] = useState(0);
 
   const bumpList = useCallback(() => {
     setListKey((k) => k + 1);
   }, []);
+
+  const openAdd = useCallback(() => {
+    setActiveTab('expenses');
+    setOpenAddSignal((n) => n + 1);
+  }, []);
+
+  // Command palette → "Add expense"
+  useShellAction('new', openAdd);
+
+  // N → Add expense (not while typing, and not over another dialog)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'n' && e.key !== 'N') return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const t = e.target instanceof Element ? e.target : null;
+      if (t?.closest('input, select, textarea, [contenteditable="true"]')) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      e.preventDefault();
+      openAdd();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [openAdd]);
 
   useEffect(() => {
     const runSync = () => {
@@ -33,40 +70,38 @@ const ExpensePage: React.FC = () => {
   }, [bumpList]);
 
   return (
-    <div className="flex w-full min-w-0 flex-col h-full bg-muted/80 dark:bg-slate-800">
-      <div className="bg-card dark:bg-slate-900 border-b border-border dark:border-slate-700 px-8 pt-6 shadow-sm z-10">
-        <div className="mb-6">
-          <p className="text-muted-foreground dark:text-slate-400 text-sm font-medium">
-            Record shop spending, tie each line to the chart of accounts, and review trends by category and month.
-          </p>
-        </div>
-        <div className="flex gap-6">
-          {tabs.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setActiveTab(tab.id)}
-              className={`pb-4 text-sm font-bold transition-all relative flex items-center gap-2 ${
-                activeTab === tab.id
-                  ? 'text-indigo-600 dark:text-indigo-400'
-                  : 'text-muted-foreground hover:text-muted-foreground dark:hover:text-slate-300'
-              }`}
-            >
-              <tab.icon className="w-5 h-5" />
-              {tab.label}
-              {activeTab === tab.id && (
-                <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-indigo-600 dark:bg-indigo-500 rounded-t-full" />
-              )}
-            </button>
-          ))}
+    <PageLayout subtitle="Every expense goes to a category, and every category posts to one ledger head. Owner drawings are kept out of profit.">
+      <div className="flex min-h-0 flex-1 flex-col gap-3">
+        <ExpenseKpis refreshKey={listKey} />
+        <SegmentedTabs
+          label="Expense sections"
+          idPrefix="expenses"
+          value={activeTab}
+          onChange={setActiveTab}
+          className="self-start"
+          items={tabs}
+        />
+        <div id={`expenses-panel-${activeTab}`} role="tabpanel" aria-labelledby={`expenses-tab-${activeTab}`} className="min-h-0 flex-1">
+          {activeTab === 'expenses' && <ExpensesTab refreshKey={listKey} openAddSignal={openAddSignal} onChanged={bumpList} />}
+          {activeTab === 'categories' && <ExpenseCategoriesTab refreshKey={listKey} />}
+          {activeTab === 'recurring' && <ExpenseRecurringTab onPosted={bumpList} />}
+          {activeTab === 'approvals' && (
+            <div className="rounded-[14px] border border-border bg-surface-1 shadow-sm" data-owner="WP-16">
+              <EmptyState
+                title="Expense approvals are off"
+                description={
+                  <>
+                    Expenses entered by the owner or accountant post straight to the books.{' '}
+                    <Unavailable owner="WP-16">Not available yet: holding cashier expenses as pending until the owner or accountant approves them.</Unavailable>
+                  </>
+                }
+              />
+            </div>
+          )}
+          {activeTab === 'reports' && <ExpenseReportsTab />}
         </div>
       </div>
-      <div className="flex-1 overflow-y-auto p-8">
-        {activeTab === 'expenses' && <ExpensesTab refreshKey={listKey} />}
-        {activeTab === 'reports' && <ExpenseReportsTab />}
-        {activeTab === 'settings' && <ExpenseSettingsTab />}
-      </div>
-    </div>
+    </PageLayout>
   );
 };
 

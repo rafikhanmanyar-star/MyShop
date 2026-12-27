@@ -1,3 +1,6 @@
+import { hybrid } from '../services/channel';
+import { history } from '../services/bridge';
+import { getAuthTokenForShop } from '../services/mobileSession';
 import { useEffect, useRef } from 'react';
 import { useParams } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
@@ -34,11 +37,14 @@ export default function CustomerNotificationsBridge() {
             return;
         }
 
+        const token = getAuthTokenForShop(slug);
+        if (!token) return;
         if (!budgetFetchedRef.current) {
             budgetFetchedRef.current = true;
             void customerApi
                 .getBudgetAlerts()
                 .then((data: { alerts?: { type: string; message: string; severity: string }[]; month?: number; year?: number }) => {
+                    if (token !== getAuthTokenForShop(slug)) return;
                     const alerts = data.alerts || [];
                     const month = data.month ?? new Date().getMonth() + 1;
                     const year = data.year ?? new Date().getFullYear();
@@ -49,8 +55,27 @@ export default function CustomerNotificationsBridge() {
                 });
         }
 
-        const token = localStorage.getItem('mobile_token');
-        if (!token) return;
+        let live = true, busy = false;
+        const seen = new Map<string, string>();
+        const poll = async () => {
+            if (!live || busy || !navigator.onLine) return;
+            busy = true;
+            try {
+                const orders = await history(slug);
+                if (!live || token !== getAuthTokenForShop(slug)) return;
+                for (const o of orders) {
+                    const status = o.delivery_status || o.status;
+                    if (seen.has(o.id) && seen.get(o.id) !== status) appendOrderNotification(slug, {
+                        id: o.id + ':' + status, kind: 'order', title: 'Order ' + o.order_number,
+                        body: status.replaceAll('_', ' '), createdAt: new Date().toISOString(), orderId: o.id,
+                    });
+                    seen.set(o.id, status);
+                }
+            } catch { /* retain last confirmed state until reconnection */ }
+            finally { busy = false; }
+        };
+        const timer = hybrid(slug) ? window.setInterval(poll, 10000) : undefined;
+        if (timer) void poll();
 
         const base = getApiBaseUrl();
         const qs = new URLSearchParams({ access_token: token });
@@ -60,6 +85,7 @@ export default function CustomerNotificationsBridge() {
         esRef.current = es;
 
         es.onmessage = (ev) => {
+            if (token !== getAuthTokenForShop(slug)) return;
             try {
                 const d = JSON.parse(ev.data);
                 if (d.type === 'feedback_event' && d.payload) {
@@ -97,10 +123,12 @@ export default function CustomerNotificationsBridge() {
         };
 
         return () => {
+            live = false;
+            window.clearInterval(timer);
             es.close();
             if (esRef.current === es) esRef.current = null;
         };
-    }, [slug, state.isLoggedIn]);
+    }, [slug, state.isLoggedIn, state.customerId]);
 
     return null;
 }

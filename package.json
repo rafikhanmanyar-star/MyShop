@@ -1,6 +1,6 @@
 {
   "name": "myshop",
-  "version": "1.1.33",
+  "version": "1.2.16",
   "description": "MyShop - POS & Inventory Management",
   "main": "electron/main.js",
   "private": true,
@@ -14,6 +14,7 @@
     "dev:stop": "node scripts/kill-dev-ports.mjs",
     "dev:server": "cd server && npm run dev",
     "dev:client": "cd client && npm run dev",
+    "dev:client:standalone": "cd client && npm run dev:standalone",
     "dev:pos:cloud": "cd client && npm run dev:cloud",
     "dev:mobile": "cd mobile && npm run dev",
     "dev:rider": "cd rider && npm run dev",
@@ -24,21 +25,33 @@
     "build:server": "cd server && npm run build",
     "migrate": "cd server && npm run migrate",
     "check:typography": "cd client && npm run check:typography",
+    "lint:electron": "node scripts/lint-electron.mjs",
+    "test:offline": "node --test scripts/offline-guard/offline-guard.test.cjs",
+    "test:layout": "node --test scripts/layout-guard/dashboard-layout.test.cjs",
+    "check:secrets": "node scripts/check-secrets.mjs --all",
+    "check:secrets:history": "node scripts/check-secrets.mjs --history",
+    "test:scripts": "node --test scripts/check-secrets.test.mjs",
     "build:client": "cd client && npm run build",
     "build:client:cloud": "cd client && npm run build:cloud",
-    "electron": "npm run build && electron .",
+    "build:client:standalone": "cd client && npm run build:standalone",
+    "build:standalone": "npm run build:server && npm run build:client:standalone",
+    "electron": "npm run build:standalone && electron .",
     "electron:dev": "node scripts/run-dev.mjs electron",
     "electron:cloud": "npm run build:client:cloud && electron . --cloud",
     "pack": "npm run build:client:cloud && electron-builder --dir -c electron-builder.cloud.json",
-    "pack:local": "npm run build && electron-builder --dir",
+    "fetch:runtime": "node scripts/fetch-runtime.mjs",
+    "pack:standalone": "npm run lint:electron && npm run build:standalone && node scripts/stage-server-prod.mjs && node scripts/fetch-runtime.mjs --verify && node scripts/fetch-prereq.mjs && electron-builder --dir -c electron-builder.standalone.json",
+    "pack:local": "npm run pack:standalone",
     "dist": "npm run build:client:cloud && electron-builder -c electron-builder.cloud.json",
     "dist:win": "npm run build:client:cloud && electron-builder --win -c electron-builder.cloud.json",
-    "dist:local": "npm run build && electron-builder",
-    "dist:win:local": "npm run build && electron-builder --win",
+    "dist:win:standalone": "npm run lint:electron && npm run build:standalone && node scripts/stage-server-prod.mjs && node scripts/fetch-runtime.mjs --verify && node scripts/fetch-prereq.mjs && electron-builder --win -c electron-builder.standalone.json",
+    "dist:local": "npm run dist:win:standalone",
+    "dist:win:local": "npm run dist:win:standalone",
     "release": "powershell -ExecutionPolicy Bypass -File ./build-and-push.ps1",
     "release:minor": "powershell -ExecutionPolicy Bypass -File ./build-and-push.ps1 -BumpType minor",
     "release:major": "powershell -ExecutionPolicy Bypass -File ./build-and-push.ps1 -BumpType major",
-    "postinstall": "cd server && npm install && cd ../client && npm install && cd ../mobile && npm install && cd ../rider && npm install && cd ../website && npm install"
+    "postinstall": "cd server && npm install && cd ../client && npm install && cd ../mobile && npm install && cd ../rider && npm install && cd ../website && npm install",
+    "test:electron": "node --test electron/runtime/runtime.test.js electron/runtime/printJob.test.js electron/runtime/verify.test.js electron/runtime/verify.modes.test.js electron/runtime/preflight.test.js electron/runtime/elevate.test.js electron/runtime/watchdog.test.js electron/runtime/verifyDeps.test.js electron/runtime/installer.test.js electron/runtime/pgStart.test.js electron/runtime/helpers.test.js electron/runtime/rollback.test.js electron/runtime/rollbackAncestry.test.js electron/runtime/prereq.test.js electron/runtime/prereqInstaller.test.js electron/runtime/lint.test.js electron/runtime/artifact.test.js"
   },
   "devDependencies": {
     "concurrently": "^8.2.2",
@@ -49,48 +62,5 @@
   },
   "dependencies": {
     "electron-updater": "^6.3.9"
-  },
-  "build": {
-    "appId": "com.myshop.app",
-    "productName": "MyShop",
-    "icon": "build/icon.png",
-    "afterPack": "scripts/afterPack.js",
-    "directories": {
-      "output": "release"
-    },
-    "files": [
-      "package.json",
-      "electron/**/*"
-    ],
-    "extraResources": [
-      {
-        "from": "server",
-        "to": "server",
-        "filter": [
-          "dist/**/*",
-          "migrations/**/*",
-          "package.json",
-          "node_modules/**/*",
-          ".env"
-        ]
-      },
-      {
-        "from": "client/dist",
-        "to": "client/dist",
-        "filter": [
-          "**/*"
-        ]
-      }
-    ],
-    "win": {
-      "target": [
-        "nsis"
-      ]
-    },
-    "nsis": {
-      "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
-      "shortcutName": "MyShop"
-    }
   }
 }

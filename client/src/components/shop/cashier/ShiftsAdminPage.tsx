@@ -2,6 +2,10 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { ClipboardList, RefreshCw, AlertCircle, UserCheck, RotateCcw } from 'lucide-react';
 import { shiftsApi } from '../../../services/shopApi';
 import { CURRENCY } from '../../../constants';
+import { useAuth } from '../../../context/AuthContext';
+import { EDITION, hasFeature } from '../../../config/edition';
+import TerminalCloseModal from './TerminalCloseModal';
+import { printShiftZ } from './shiftZSlip';
 
 export default function ShiftsAdminPage() {
   const [shifts, setShifts] = useState<any[]>([]);
@@ -31,6 +35,30 @@ export default function ShiftsAdminPage() {
   useEffect(() => {
     load();
   }, [load]);
+
+  // WP-11: reprint a closed shift's Z-slip; the row says whether it printed and, if not, why.
+  const { tenant, user } = useAuth();
+  const canCloseLegacy = hasFeature('daySummary') && user?.role === 'admin';
+  const [reading, setReading] = useState(false);
+  const [closing, setClosing] = useState<Pick<React.ComponentProps<typeof TerminalCloseModal>, 'shiftId' | 'stats'> | null>(null);
+
+  const countLegacy = async (id: string, opening: number) => {
+    setReading(true);
+    try {
+      const stats = await shiftsApi.getStats(id);
+      setClosing({ shiftId: id, stats: { ...stats, opening_cash: Number(opening) } });
+    } catch (e: any) {
+      alert(e?.message || 'Could not read drawer totals.');
+    } finally {
+      setReading(false);
+    }
+  };
+  const [zPrint, setZPrint] = useState<Record<string, string>>({});
+  const handleReprint = async (shiftId: string) => {
+    setZPrint((m) => ({ ...m, [shiftId]: 'printing' }));
+    const o = await printShiftZ(tenant?.company_name || tenant?.name || '', shiftId);
+    setZPrint((m) => ({ ...m, [shiftId]: o.ok ? `✓ Printed${o.printer ? ` on ${o.printer}` : ''}` : o.needsConfirm ? '✓ Print dialog shown' : `✗ Not printed: ${o.reason}` }));
+  };
 
   const handleReopen = async (shiftId: string) => {
     if (!confirm('Reopen this shift? This will allow the cashier to add sales again. Audit trail will be recorded.')) return;
@@ -145,7 +173,7 @@ export default function ShiftsAdminPage() {
                     <th className="p-3">Opened</th>
                     <th className="p-3">Closed</th>
                     <th className="p-3">Status</th>
-                    <th className="p-3">Variance</th>
+                    <th className="p-3">{EDITION==='cloud'?'Variance':'Cash Shortage / Excess'}</th>
                     <th className="p-3">Actions</th>
                   </tr>
                 </thead>
@@ -170,6 +198,25 @@ export default function ShiftsAdminPage() {
                         ) : '—'}
                       </td>
                       <td className="p-3">
+                        {canCloseLegacy && s.status === 'open' && s.is_day === false && !s.restored_historical && (
+                          <button type="button" className="rounded-lg border px-2 py-1 text-xs font-medium"
+                            disabled={reading || !!closing} onClick={() => void countLegacy(s.id, s.opening_cash)}>
+                            {EDITION==='network'?'Close Counter Shift':'Close shift'}
+                          </button>
+                        )}
+                        {s.status === 'closed' && (
+                          <button
+                            type="button"
+                            onClick={() => handleReprint(s.id)}
+                            disabled={zPrint[s.id] === 'printing'}
+                            className="mr-2 inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-border text-xs font-medium hover:bg-muted/50 disabled:opacity-50"
+                          >
+                            {EDITION==='cloud'?'Z-slip':'Print Closing Report'}
+                          </button>
+                        )}
+                        {zPrint[s.id] && zPrint[s.id] !== 'printing' && (
+                          <span className={`mr-2 text-xs ${zPrint[s.id].startsWith('✓') ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-600 dark:text-rose-400'}`} role="status">{zPrint[s.id]}</span>
+                        )}
                         {s.status === 'closed' && (
                           <button
                             type="button"
@@ -190,6 +237,9 @@ export default function ShiftsAdminPage() {
           )}
         </div>
       </div>
+      {canCloseLegacy && closing && (
+        <TerminalCloseModal {...closing} onClose={() => setClosing(null)} onSuccess={() => void load()} />
+      )}
     </div>
   );
 }

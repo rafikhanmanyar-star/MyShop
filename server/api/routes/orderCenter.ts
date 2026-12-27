@@ -1,3 +1,5 @@
+import { notificationStream } from '../notificationStream.js';
+import { editionRouter } from '../editionRouter.js';
 import express from 'express';
 import { getDatabaseService } from '../../services/databaseService.js';
 import { getOrderCenterService } from '../../services/orderCenterService.js';
@@ -9,7 +11,7 @@ import { getRiderAnalyticsService } from '../../services/riderAnalyticsService.j
 import { checkRole } from '../../middleware/roleMiddleware.js';
 import type { OrderCenterKind, OrderCenterQueueFilter } from '../../services/orderCenterService.js';
 
-export const shopOrderCenterRouter = express.Router();
+export const shopOrderCenterRouter = editionRouter('shop/order-center');
 
 console.log('✅ Order Center router initialized');
 
@@ -18,52 +20,24 @@ const QUEUE_FILTERS = new Set([
 ]);
 
 shopOrderCenterRouter.get('/stream', checkRole(['admin', 'pos_cashier']), async (req: any, res) => {
-    const tenantId = req.tenantId;
-    res.writeHead(200, {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        Connection: 'keep-alive',
-        'X-Accel-Buffering': 'no',
-    });
-    res.write(`data: ${JSON.stringify({ type: 'connected', tenantId })}\n\n`);
-    const heartbeat = setInterval(() => {
-        res.write(`data: ${JSON.stringify({ type: 'heartbeat', timestamp: new Date().toISOString() })}\n\n`);
-    }, 30000);
-
-    const db = getDatabaseService();
-    const pool = db.getPool();
-    let pgClient: any = null;
-    if (pool) {
-        try {
-            pgClient = await pool.connect();
-            const channels = [
-                'new_mobile_order',
-                'mobile_order_updated',
-                'new_voice_order',
-                'voice_order_updated',
-                'order_center_updated',
-            ];
-            for (const ch of channels) await pgClient.query(`LISTEN ${ch}`);
-            pgClient.on('notification', (msg: any) => {
-                try {
-                    const payload = JSON.parse(msg.payload);
-                    if (payload.tenantId !== tenantId) return;
-                    let type = 'order_center_updated';
-                    if (msg.channel === 'new_mobile_order') type = 'new_order';
-                    else if (msg.channel === 'new_voice_order') type = 'new_voice_order';
-                    else if (msg.channel === 'mobile_order_updated') type = 'order_updated';
-                    else if (msg.channel === 'voice_order_updated') type = 'voice_order_updated';
-                    res.write(`data: ${JSON.stringify({ type, ...payload })}\n\n`);
-                } catch { /* ignore */ }
-            });
-        } catch (err) {
-            console.error('Order Center SSE error:', err);
-        }
-    }
-    req.on('close', () => {
-        clearInterval(heartbeat);
-        if (pgClient) pgClient.release();
-    });
+  const tenantId = req.tenantId;
+  return notificationStream(req, res, {
+    pool: () => getDatabaseService().getPool(),
+    connected: { tenantId },
+    channels: ['new_mobile_order', 'mobile_order_updated', 'new_voice_order', 'voice_order_updated', 'order_center_updated'],
+    receive(msg, send) {
+      try {
+          const payload = JSON.parse(msg.payload ?? '');
+          if (payload.tenantId !== tenantId) return;
+          let type = 'order_center_updated';
+          if (msg.channel === 'new_mobile_order') type = 'new_order';
+          else if (msg.channel === 'new_voice_order') type = 'new_voice_order';
+          else if (msg.channel === 'mobile_order_updated') type = 'order_updated';
+          else if (msg.channel === 'voice_order_updated') type = 'voice_order_updated';
+          send({ type, ...payload });
+      } catch { /* ignore */ }
+    },
+  });
 });
 
 shopOrderCenterRouter.get('/queue', checkRole(['admin', 'pos_cashier']), async (req: any, res) => {

@@ -67,6 +67,7 @@ export default function ShopLoader() {
     const [permissionOnboarding, setPermissionOnboarding] = useState(true);
 
     useEffect(() => {
+        let active=true;
         if (!shopSlug) return;
         if (state.shopSlug === shopSlug && state.shop) {
             setLoading(false);
@@ -80,9 +81,10 @@ export default function ShopLoader() {
 
         Promise.all([
             publicApi.getShopInfo(shopSlug),
-            publicApi.getBranding(shopSlug)
+            publicApi.getBranding(shopSlug).catch(()=>null)
         ])
             .then(([shopData, brandingData]) => {
+                if(!active)return;
                 const branding = normalizeBrandingFromApi(brandingData) ?? DEFAULT_BRANDING;
                 dispatch({
                     type: 'SET_SHOP',
@@ -100,7 +102,8 @@ export default function ShopLoader() {
             })
             .catch(async () => {
                 const cached = await getShop(shopSlug);
-                if (cached) {
+                if(!active)return;
+                if (cached && (isOffline || !navigator.onLine)) {
                     dispatch({
                         type: 'SET_SHOP',
                         slug: shopSlug,
@@ -118,10 +121,11 @@ export default function ShopLoader() {
                     setError(isOffline ? 'This shop isn\'t available offline. Open a shop you\'ve visited before.' : 'Shop not found');
                 }
             })
-            .finally(() => setLoading(false));
+            .finally(() => {if(active)setLoading(false)});
+        return ()=>{active=false};
     }, [shopSlug]);
 
-    if (loading) {
+    if (loading || (!error && state.shopSlug!==shopSlug)) {
         return (
             <div className="loading-page fade-in">
                 <img

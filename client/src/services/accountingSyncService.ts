@@ -3,19 +3,24 @@
  */
 
 import { accountingApi } from './shopApi';
+import { canReachServer } from '../config/connectivity';
+import { recordOnServer, writeQueueAllowed } from '../offline/browserQueue';
 import {
   addPendingAccounting,
   getAllPendingAccounting,
   setPendingAccountingStatus,
   removePendingAccounting,
+  getInterruptedAccounting,
   type PendingAccountingItem,
   type PendingAccountingAction,
 } from './accountingSyncStore';
 import { setAccountingCache, getAccountingCache, type AccountingCacheData } from './accountingOfflineCache';
 import { getTenantId } from './posOfflineDb';
+import { INTERRUPTED_TEXT, withOutboxLock } from '../offline/outboxLock';
+import { isPermanentRejection, notifySyncIssuesChanged, rejectionMessage } from '../offline/syncIssues';
 
 export function isOnline(): boolean {
-  return typeof navigator !== 'undefined' && navigator.onLine;
+  return canReachServer();
 }
 
 function isRetryableError(err: any): boolean {
@@ -51,6 +56,12 @@ async function refreshAndCache(): Promise<void> {
 }
 
 export async function createAccountOfflineFirst(data: any): Promise<{ synced: boolean; result?: any; localId?: string }> {
+  // Simple / Network (Option A): the local API or the Main PC records it, or nothing is recorded. Never queued here.
+  if (!writeQueueAllowed()) {
+    const result = await recordOnServer(() => accountingApi.createAccount(data));
+    await refreshAndCache();
+    return { synced: true, result };
+  }
   if (isOnline()) {
     try {
       const result = await accountingApi.createAccount(data);
@@ -69,6 +80,12 @@ export async function createAccountOfflineFirst(data: any): Promise<{ synced: bo
 }
 
 export async function updateAccountOfflineFirst(id: string, data: any): Promise<{ synced: boolean; result?: any; localId?: string }> {
+  // Simple / Network (Option A): the local API or the Main PC records it, or nothing is recorded. Never queued here.
+  if (!writeQueueAllowed()) {
+    const result = await recordOnServer(() => accountingApi.updateAccount(id, data));
+    await refreshAndCache();
+    return { synced: true, result };
+  }
   if (isOnline()) {
     try {
       const result = await accountingApi.updateAccount(id, data);
@@ -87,6 +104,12 @@ export async function updateAccountOfflineFirst(id: string, data: any): Promise<
 }
 
 export async function deleteAccountOfflineFirst(id: string): Promise<{ synced: boolean; localId?: string }> {
+  // Simple / Network (Option A): the local API or the Main PC records it, or nothing is recorded. Never queued here.
+  if (!writeQueueAllowed()) {
+    await recordOnServer(() => accountingApi.deleteAccount(id));
+    await refreshAndCache();
+    return { synced: true };
+  }
   if (isOnline()) {
     try {
       await accountingApi.deleteAccount(id);
@@ -105,6 +128,12 @@ export async function deleteAccountOfflineFirst(id: string): Promise<{ synced: b
 }
 
 export async function postJournalEntryOfflineFirst(data: any): Promise<{ synced: boolean; result?: any; localId?: string }> {
+  // Simple / Network (Option A): the local API or the Main PC records it, or nothing is recorded. Never queued here.
+  if (!writeQueueAllowed()) {
+    const result = await recordOnServer(() => accountingApi.postJournalEntry(data));
+    await refreshAndCache();
+    return { synced: true, result };
+  }
   if (isOnline()) {
     try {
       const result = await accountingApi.postJournalEntry(data);
@@ -122,7 +151,16 @@ export async function postJournalEntryOfflineFirst(data: any): Promise<{ synced:
   return { synced: false, localId };
 }
 
-export async function processPendingAccountingQueue(): Promise<{ processed: number; succeeded: number; failed: number }> {
+export function processPendingAccountingQueue(): Promise<{ processed: number; succeeded: number; failed: number }> {
+  if (!writeQueueAllowed()) return Promise.resolve({ processed: 0, succeeded: 0, failed: 0 }); // offline editions never replay
+  return withOutboxLock('accounting', processPendingAccountingQueueLocked);
+}
+
+async function processPendingAccountingQueueLocked(): Promise<{ processed: number; succeeded: number; failed: number }> {
+  for (const i of await getInterruptedAccounting()) {
+    await setPendingAccountingStatus(i.localId, 'rejected', INTERRUPTED_TEXT);
+    notifySyncIssuesChanged();
+  }
   const pending = await getAllPendingAccounting();
   let succeeded = 0;
   let failed = 0;
@@ -150,7 +188,12 @@ export async function processPendingAccountingQueue(): Promise<{ processed: numb
       await removePendingAccounting(item.localId);
       succeeded++;
     } catch (err: any) {
-      await setPendingAccountingStatus(item.localId, 'failed', err?.message ?? 'Sync failed');
+      if (isPermanentRejection(err)) {
+        await setPendingAccountingStatus(item.localId, 'rejected', rejectionMessage(err));
+        notifySyncIssuesChanged();
+      } else {
+        await setPendingAccountingStatus(item.localId, 'failed', err?.message ?? 'Sync failed');
+      }
       failed++;
     }
   }

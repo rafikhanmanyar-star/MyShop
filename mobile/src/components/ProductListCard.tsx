@@ -13,6 +13,7 @@ import {
 } from './productCard/productCardUtils';
 
 export type ProductListProduct = {
+    hybridQuote?: import('../services/bridge').CartQuote;
     id: string;
     name: string;
     price: number;
@@ -73,7 +74,7 @@ function ProductListCard({
     const location = useLocation();
     const suppressClick = useRef(false);
     const stock = getProductStock(p);
-    const canPurchase = stock > 0 || Boolean(p.is_pre_order);
+    const canPurchase = (p.hybridQuote ? stock >= (Number(p.hybridQuote.increment)||1) : stock>0) || Boolean(p.is_pre_order);
     const maxOrderQty = stock > 0 ? stock : p.is_pre_order ? 99 : 0;
 
     const openDetail = () => {

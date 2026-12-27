@@ -1,3 +1,4 @@
+import { hybrid } from '../services/channel'
 import { useEffect, useState, useMemo, useCallback, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
@@ -75,7 +76,8 @@ export default function Home() {
         (product: ProductListProduct, qtyDelta = 1) => {
             const stock = Number(product.stock ?? product.available_stock ?? 0);
             const existing = state.cart.find((i) => i.productId === product.id);
-            const nextQty = (existing?.quantity ?? 0) + qtyDelta;
+            const step=Number(product.hybridQuote?.increment)||1;
+            const nextQty = product.hybridQuote?Number(((existing?.quantity??0)+qtyDelta*step).toFixed(2)):(existing?.quantity??0)+qtyDelta;
             if (!product.is_pre_order && stock > 0 && nextQty > stock) {
                 showToast(`Only ${stock} available`);
                 return;
@@ -96,10 +98,11 @@ export default function Home() {
                         type: 'ADD_TO_CART',
                         item: {
                             productId: product.id,
+                            hybridQuote: product.hybridQuote,
                             name: product.name,
                             sku: product.sku || '',
                             price: product.price,
-                            quantity: 1,
+                            quantity: step,
                             image_url: getProductImagePath(product),
                             available_stock: stock,
                             tax_rate: parseFloat(String(product.tax_rate)) || 0,
@@ -142,7 +145,7 @@ export default function Home() {
         [state.branding?.home_promo_slides],
     );
     const promoIntervalSec = state.branding?.home_promo_interval_seconds ?? 5;
-    const deliveryMins = state.settings?.estimated_delivery_minutes || 30;
+    const deliveryMins = state.settings?.estimated_delivery_minutes ?? 0;
 
     /** Pick up POS branding changes; promo images re-fetch only when slide URLs change. */
     const brandingRefreshRef = useRef(false);
@@ -262,7 +265,7 @@ export default function Home() {
             ) : shopSlug ? (
                 <>
                     <HomeProductSection
-                        title="Best Sellers"
+                        title={hybrid(shopSlug)?'Shop catalogue':'Best Sellers'}
                         items={bestSellers}
                         viewAllQuery="?sortBy=best_selling"
                         shopSlug={shopSlug}

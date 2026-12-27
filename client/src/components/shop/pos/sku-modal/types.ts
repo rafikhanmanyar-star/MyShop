@@ -40,6 +40,7 @@ export interface SkuFormValues {
 
 export interface AddOrEditSkuModalProps {
     isOpen: boolean;
+    page?: {active:boolean; dirty:(value:boolean)=>void; closing:boolean; cancelClose:()=>void};
     onClose: () => void;
     initialSkuOrBarcode?: string;
     openInAddMode?: boolean;

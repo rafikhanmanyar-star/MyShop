@@ -1,6 +1,57 @@
-import { getDatabaseService } from './databaseService.js';
+import { expenseHead, structural, refuse } from './postingRoles.js';
+import { ensureStorageTimezone, getDatabaseService } from './databaseService.js';
+import { localDaySql } from '../utils/storageTime.js';
+import { resolveTenantTimezone } from '../utils/shopTimezone.js';
+import { REPORT_CATEGORY_LABEL_SQL, REPORT_CATEGORY_SNAPSHOT_JOIN } from './categories/categorySnapshot.js';
 import { COA, LEGACY_TO_COA } from '../constants/accountCodes.js';
-import { isPayFromEligibleAssetAccount } from '../utils/payFromAccounts.js';
+import {allowedFund,fundingPredicate} from './fundingGuard.js';
+import { UseCorrectionsError } from './corrections/types.js';
+import { netWithCorrections } from './corrections/reportFilters.js';
+import { stockValueRows } from './reporting/stockValue.js';
+
+// A refund follows its originating invoice, on the date of the refund.
+const onlineReturn = "EXISTS (SELECT FROM shop_sales original WHERE original.tenant_id=$1 AND original.id=original_sale_id AND original.payment_method='Hybrid COD')";
+const hybridReporting = () => process.env.MYSHOP_HYBRID_ENABLED==='true' && ['simple','network-main'].includes(process.env.MYSHOP_MODE||'');
+
+/** Journals posted by a document (POS, purchases, expenses, khata, returns, shift close…) — read-only in Accounting. */
+export function isSystemJournal(sourceModule: string | null | undefined): boolean {
+  return sourceModule != null && sourceModule !== '' && sourceModule !== 'Manual';
+}
+
+function systemJournalError(journalId: string, sourceModule: string): UseCorrectionsError {
+  return new UseCorrectionsError(
+    'journal',
+    journalId,
+    `This entry was posted automatically (${sourceModule}) and is read-only. Open the source document and choose Correct… there; the correction posts its own entry and keeps this one.`
+  );
+}
+
+/**
+ * Recompute accounts.balance for one account from all its ledger lines (natural sign: debit for Asset and
+ * Expense, credit otherwise). The aggregate is grouped by the account's type — without the GROUP BY PostgreSQL
+ * refused the statement ("a2.type must appear in the GROUP BY clause"), so manual journals could not be posted,
+ * edited or deleted there.
+ */
+export async function recomputeAccountBalance(client: any, tenantId: string, accountId: string): Promise<void> {
+  await client.query(
+    `UPDATE accounts
+     SET balance = COALESCE((
+       SELECT CASE
+         WHEN a2.type IN ('Asset', 'Expense')
+           THEN COALESCE(SUM(le.debit), 0) - COALESCE(SUM(le.credit), 0)
+         ELSE
+           COALESCE(SUM(le.credit), 0) - COALESCE(SUM(le.debit), 0)
+       END
+       FROM accounts a2
+       LEFT JOIN ledger_entries le ON le.account_id = a2.id AND le.tenant_id = $1
+       WHERE a2.id = $2 AND a2.tenant_id = $1
+       GROUP BY a2.type
+     ), 0),
+     updated_at = NOW()
+     WHERE id = $2 AND tenant_id = $1`,
+    [tenantId, accountId]
+  );
+}
 
 export class AccountingService {
   private db = getDatabaseService();
@@ -75,6 +126,7 @@ export class AccountingService {
     return this.db.query(`
       SELECT
         a.id, a.name, a.code, a.type, a.description, a.is_active,
+        a.control_protected, ${expenseHead} AS expense_eligible, EXISTS(SELECT 1 FROM expense_categories c WHERE c.tenant_id=a.tenant_id AND c.account_id=a.id AND c.is_active AND NOT c.entry_hidden) AS expense_visible, ${structural} AS structural_editable,
         a.parent_account_id, a.normal_balance, a.level,
         COALESCE(SUM(le.debit), 0) as total_debit,
         COALESCE(SUM(le.credit), 0) as total_credit,
@@ -103,6 +155,7 @@ export class AccountingService {
       offset: number;
       search?: string;
       sourceModule?: string;
+      accountId?: string;
       /** Inclusive ISO date YYYY-MM-DD (compared against journal posting date portion). */
       dateFrom?: string;
       /** Inclusive ISO date YYYY-MM-DD */
@@ -129,20 +182,27 @@ export class AccountingService {
       }
     }
 
-    if (opts.sourceModule && ['POS', 'MobileApp', 'Manual'].includes(opts.sourceModule)) {
+    if (opts.sourceModule && ['POS', 'MobileApp', 'Manual','Hybrid'].includes(opts.sourceModule)) {
       conditions.push(`je.source_module = $${next}`);
       params.push(opts.sourceModule);
       next++;
     }
 
+    const accountIndex=next;
+    if(opts.accountId){
+      conditions.push(`EXISTS (SELECT FROM ledger_entries f WHERE f.tenant_id=je.tenant_id AND f.journal_entry_id=je.id AND f.account_id=$${next++})`);
+      params.push(opts.accountId);
+    }
+    const local=['simple','network-main'].includes(process.env.MYSHOP_MODE||'') && this.db.getType()!=='sqlite';
+    const daySql=local?localDaySql('je.date',await resolveTenantTimezone(tenantId)):'substr(cast(je.date as text), 1, 10)';
     const isoDay = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/;
     if (opts.dateFrom && isoDay.test(opts.dateFrom)) {
-      conditions.push(`substr(cast(je.date as text), 1, 10) >= $${next}`);
+      conditions.push(`${daySql} >= $${next}`);
       params.push(opts.dateFrom);
       next++;
     }
     if (opts.dateTo && isoDay.test(opts.dateTo)) {
-      conditions.push(`substr(cast(je.date as text), 1, 10) <= $${next}`);
+      conditions.push(`${daySql} <= $${next}`);
       params.push(opts.dateTo);
       next++;
     }
@@ -158,15 +218,24 @@ export class AccountingService {
     const limIdx = next;
     const offIdx = next + 1;
     const dataParams = [...params, limit, offset];
+    const movement=opts.accountId && local;
     const entries = await this.db.query(
       `
       SELECT
-        je.id, je.date, je.reference, je.description,
+        je.id, je.date, ${daySql} business_day, je.reference, je.description,
+        ${movement?'m.dr,m.cr,m.running,':''}
         je.status, je.source_module, je.source_id,
         je.created_at
       FROM journal_entries je
+      ${movement?`JOIN (
+        SELECT j.id,sum(l.debit) dr,sum(l.credit) cr,
+          sum(sum(l.debit-l.credit)) OVER(ORDER BY j.date,j.created_at,j.id) running
+        FROM journal_entries j JOIN ledger_entries l ON l.tenant_id=j.tenant_id AND l.journal_entry_id=j.id
+        WHERE j.tenant_id=$1 AND l.account_id=$${accountIndex}
+        GROUP BY j.id,j.date,j.created_at
+      ) m ON m.id=je.id`:''}
       WHERE ${whereClause}
-      ORDER BY je.date DESC, je.created_at DESC
+      ORDER BY je.date DESC, je.created_at DESC, je.id DESC
       LIMIT $${limIdx} OFFSET $${offIdx}
     `,
       dataParams
@@ -208,14 +277,24 @@ export class AccountingService {
       });
     }
 
+    const related=entries.filter((e:any)=>e.source_module==='Hybrid').map((e:any)=>e.source_id);
+    const links=new Map<string,string>();
+    if(related.length && process.env.MYSHOP_HYBRID_ENABLED==='true' && ['simple','network-main'].includes(process.env.MYSHOP_MODE||'')){
+      const refs=await this.db.query(`SELECT id::text AS source,payment_details::jsonb->>'order' AS order_id
+          FROM shop_sales WHERE tenant_id=$1 AND payment_method='Hybrid COD' AND id::text=ANY($2::text[])
+          UNION ALL SELECT receipt::text,id::text FROM hybrid.receipts WHERE tenant_id=$1 AND receipt::text=ANY($2::text[])`,[tenantId,related]);
+      for(const r of refs)links.set(r.source,r.order_id);
+    }
     const items = entries.map((e: any) => ({
       id: e.id,
-      date: e.date,
+      date: local?e.business_day:e.date,
+      ...(movement?{selectedLine:{debit:+e.dr,credit:+e.cr,opening:+e.running-e.dr+Number(e.cr),closing:+e.running}}:{}),
       reference: e.reference,
       description: e.description,
       status: e.status,
       sourceModule: e.source_module,
       sourceId: e.source_id,
+      ...(e.source_module==='Hybrid'?{orderRef:links.get(e.source_id)}:{}),
       createdAt: e.created_at,
       lines: linesByEntry[e.id] || [],
     }));
@@ -329,20 +408,12 @@ export class AccountingService {
     totalAssets = totalAssets + customerAdvances;
     totalLiabilities = totalLiabilities + customerAdvances;
 
-    // Live inventory valuation (stock on hand × cost). Stock added through opening balances or
-    // manual stock adjustments updates shop_inventory WITHOUT any GL entry — only purchase bills
-    // debit the Merchandise Inventory GL account and sales credit it. So the GL balance can sit at
-    // ~0 even when real stock exists. Surface the live valuation and offset the gap to equity
-    // (effectively opening-balance capital) so the accounting page reflects the inventory the
-    // business actually holds while the balance sheet still foots (assets = liabilities + equity).
+    // uat.30 N-4 (owner decision 26-Dec): the balance sheet shows inventory as booked in 11301. Adjustments, opening stock,
+    // purchases and sales all post to it now. The stock on hand at the cost the books use (batches at their cost) is still
+    // computed, and any difference from the books is reported as its own visible figure, never added to assets and equity.
     let inventoryValuation = 0;
     try {
-      const invVal = await this.db.query(`
-        SELECT COALESCE(SUM(i.quantity_on_hand * COALESCE(NULLIF(p.average_cost, 0), p.cost_price, 0)), 0) AS total_value
-        FROM shop_products p
-        JOIN shop_inventory i ON i.product_id = p.id AND i.tenant_id = $1
-        WHERE p.tenant_id = $1 AND p.is_active = TRUE
-      `, [tenantId]);
+      const invVal = await this.db.query(`SELECT COALESCE(SUM(v.value), 0) AS total_value FROM (${stockValueRows('$1')}) v`, [tenantId]);
       inventoryValuation = parseFloat(invVal[0]?.total_value) || 0;
     } catch {
       inventoryValuation = 0;
@@ -362,9 +433,10 @@ export class AccountingService {
       glInventory = 0;
     }
 
-    const inventoryEquityAdjustment = Math.round((inventoryValuation - glInventory) * 100) / 100;
-    totalAssets = totalAssets + inventoryEquityAdjustment;
-    totalEquity = totalEquity + inventoryEquityAdjustment;
+    /** Stock on hand at book cost minus 11301: shown, not posted (0 when the stock records and the books agree). */
+    const inventoryBookDifference = Math.round((inventoryValuation - glInventory) * 100) / 100;
+    /** Kept for older screens; nothing is added to the totals any more. */
+    const inventoryEquityAdjustment = 0;
 
     const grossProfit = totalRevenue - totalCOGS;
     const netProfit = totalRevenue - totalExpenses;
@@ -384,6 +456,8 @@ export class AccountingService {
       customerAdvances,
       inventoryValuation,
       inventoryEquityAdjustment,
+      inventoryBookDifference,
+      inventoryBooked: Math.round(glInventory * 100) / 100,
     };
   }
 
@@ -393,41 +467,16 @@ export class AccountingService {
    * such as HBL or NayaPay). Balances come from the GL so POS, procurement, expenses,
    * and khata payments stay in sync.
    */
-  async getBankBalances(tenantId: string) {
-    const shopRows = await this.db.query(`
-      SELECT
-        id, name, code, account_type, currency, balance, is_active, created_at, updated_at,
-        chart_account_id
-      FROM shop_bank_accounts
-      WHERE tenant_id = $1 AND is_active = TRUE
-      ORDER BY name ASC
-    `, [tenantId]);
-
-    const linkedChartIds = new Set(
-      shopRows.map((r: any) => r.chart_account_id).filter(Boolean)
-    );
-
-    const allAssetRows = await this.db.query(`
-      SELECT id, name, code, type, level, parent_account_id, is_active
-      FROM accounts
-      WHERE tenant_id = $1 AND COALESCE(is_active, TRUE) = TRUE AND type = 'Asset'
-      ORDER BY code ASC, name ASC
-    `, [tenantId]);
-
-    const childCount = new Map<string, number>();
-    for (const a of allAssetRows) {
-      if (a.parent_account_id) {
-        childCount.set(a.parent_account_id, (childCount.get(a.parent_account_id) || 0) + 1);
-      }
-    }
-
-    const chartRows = allAssetRows.filter((a: any) =>
-      isPayFromEligibleAssetAccount(a, {
-        hasChildren: (childCount.get(a.id) || 0) > 0,
-        linkedToBank: linkedChartIds.has(a.id),
-      })
-    );
-
+  async getBankBalances(tenantId: string, roles?:{tenant:string;cashCode:string;differenceCode:string}) {
+    const role=(code:string)=>roles && roles.tenant===tenantId
+      ? code===roles.cashCode?'Rider custody':code===roles.differenceCode?'COD under review':null
+      : null;
+    const all = await this.db.query(`
+      SELECT a.id, a.name, a.code, b.id AS link, b.name AS bank_name, b.currency,
+             b.account_type, b.created_at, b.updated_at
+      FROM accounts a LEFT JOIN shop_bank_accounts b ON ${fundingPredicate}
+      WHERE a.tenant_id=$1 AND a.is_active AND a.type='Asset' ORDER BY a.code,a.id`,[tenantId]);
+    const chartRows=all.filter((a:any)=>a.code===COA.CASH_IN_SAFE || role(a.code) || (a.link && allowedFund(tenantId,a.code,roles)));
     if (chartRows.length === 0) return [];
 
     const chartIds = chartRows.map((r: any) => r.id);
@@ -453,63 +502,15 @@ export class AccountingService {
       };
     }
 
-    const shopByChart = new Map<string, any>();
-    for (const s of shopRows) {
-      if (s.chart_account_id) shopByChart.set(s.chart_account_id, s);
-    }
-
-    const cashFirst = (a: any, b: any) => {
-      const shopA = shopByChart.get(a.id);
-      const shopB = shopByChart.get(b.id);
-      const codeA = String(a.code || shopA?.code || '');
-      const codeB = String(b.code || shopB?.code || '');
-      const isCashA =
-        shopA?.account_type === 'Cash' ||
-        codeA === COA.CASH_ON_HAND ||
-        codeA === COA.MOBILE_WALLET ||
-        codeA === COA.PETTY_CASH ||
-        codeA === 'AST-100' ||
-        /cash/i.test(String(a.name || shopA?.name || ''));
-      const isCashB =
-        shopB?.account_type === 'Cash' ||
-        codeB === COA.CASH_ON_HAND ||
-        codeB === COA.MOBILE_WALLET ||
-        codeB === COA.PETTY_CASH ||
-        codeB === 'AST-100' ||
-        /cash/i.test(String(b.name || shopB?.name || ''));
-      if (isCashA !== isCashB) return isCashA ? -1 : 1;
-      const codeCmp = codeA.localeCompare(codeB);
-      if (codeCmp !== 0) return codeCmp;
-      return String(a.name || '').localeCompare(String(b.name || ''));
-    };
-
-    return [...chartRows].sort(cashFirst).map((c: any) => {
-      const shop = shopByChart.get(c.id);
-      const ledger = ledgerByChart[c.id];
-      const code = c.code || shop?.code || '';
-      const isCash =
-        shop?.account_type === 'Cash' ||
-        code === COA.CASH_ON_HAND ||
-        code === COA.MOBILE_WALLET ||
-        code === COA.PETTY_CASH ||
-        code === 'AST-100' ||
-        /cash/i.test(String(c.name || shop?.name || ''));
-
+    return chartRows.map((c:any)=>{
+      const ledger=ledgerByChart[c.id];
       return {
-        id: shop?.id ?? c.id,
-        chart_account_id: c.id,
-        name: shop?.name ?? c.name,
-        chart_name: c.name,
-        code,
-        account_type: shop?.account_type ?? (isCash ? 'Cash' : 'Bank'),
-        currency: shop?.currency ?? null,
-        is_active: shop?.is_active ?? true,
-        created_at: shop?.created_at ?? null,
-        updated_at: shop?.updated_at ?? null,
-        balance: ledger?.balance ?? (shop ? parseFloat(shop.balance) || 0 : 0),
-        total_debit: ledger?.total_debit ?? 0,
-        total_credit: ledger?.total_credit ?? 0,
-        has_shop_bank_link: Boolean(shop),
+        id:c.link??c.id,chart_account_id:c.id,name:c.bank_name??c.name,chart_name:c.name,
+        code:c.code,account_type:c.code===COA.CASH_IN_SAFE?'Safe':role(c.code)??c.account_type,
+        available:!!c.link && allowedFund(tenantId,c.code,roles),
+        currency:c.currency??null,is_active:true,created_at:c.created_at??null,updated_at:c.updated_at??null,
+        balance:ledger?.balance??0,total_debit:ledger?.total_debit??0,total_credit:ledger?.total_credit??0,
+        has_shop_bank_link:Boolean(c.link),
       };
     });
   }
@@ -524,25 +525,35 @@ export class AccountingService {
    */
   async getSalesBySource(tenantId: string, range?: { from: string; to: string } | null) {
     const mobileStatusList = ['Confirmed', 'Packed', 'OutForDelivery', 'Delivered'];
-    const posDateClause = range ? 'AND created_at >= $2 AND created_at <= $3' : '';
+    const posDateClause = range ? 'AND created_at >= $2::timestamptz AND created_at <= $3::timestamptz' : '';
     const posParams: unknown[] = range ? [tenantId, range.from, range.to] : [tenantId];
 
+    const standalone = hybridReporting();
+    const hybrid=standalone && (await this.db.query("SELECT to_regclass('hybrid.receipts') IS NOT NULL AS installed"))[0]?.installed;
     // POS sales (completed only)
     const posSales = await this.db.query(`
       SELECT
-        COUNT(*) as total_orders,
+        COUNT(*) FILTER (WHERE correction_status IS DISTINCT FROM 'reversal') as total_orders,
         COALESCE(SUM(grand_total), 0) as total_revenue,
-        COALESCE(AVG(grand_total), 0) as avg_order_value,
+        COALESCE(AVG(grand_total) FILTER (WHERE correction_status IS DISTINCT FROM 'reversal'), 0) as avg_order_value,
         'POS' as source
       FROM shop_sales
       WHERE tenant_id = $1 AND status IN ('Completed', 'Refunded')
+      ${hybrid?"AND payment_method IS DISTINCT FROM 'Hybrid COD'":''}
       ${posDateClause}
     `, posParams);
+    // WP-17b: sale and return reversals in the same range (they net into the totals above).
+    const posMirrors = await this.db.query(
+      `SELECT
+         (SELECT COALESCE(SUM(grand_total), 0) FROM shop_sales WHERE tenant_id = $1 AND correction_status = 'reversal' ${hybrid?"AND payment_method IS DISTINCT FROM 'Hybrid COD'":''} ${posDateClause}) AS sales,
+         (SELECT COALESCE(SUM(total_return_amount), 0) FROM shop_sales_returns WHERE tenant_id = $1 AND correction_status = 'reversal' ${hybrid?'AND NOT '+onlineReturn:''} ${range ? 'AND return_date >= $2::timestamptz AND return_date <= $3::timestamptz' : ''}) AS returns`,
+      posParams
+    );
 
-    const returnsDateClause = range ? 'AND return_date >= $2 AND return_date <= $3' : '';
+    const returnsDateClause = range ? 'AND return_date >= $2::timestamptz AND return_date <= $3::timestamptz' : '';
     const returnsParams: unknown[] = range ? [tenantId, range.from, range.to] : [tenantId];
     const posReturnsAgg = await this.db.query(
-      `SELECT COALESCE(SUM(total_return_amount), 0) as total_returns FROM shop_sales_returns WHERE tenant_id = $1 ${returnsDateClause}`,
+      `SELECT COALESCE(SUM(total_return_amount), 0) as total_returns FROM shop_sales_returns WHERE tenant_id = $1 ${hybrid?'AND NOT '+onlineReturn:''} ${returnsDateClause}`,
       returnsParams
     );
 
@@ -578,7 +589,7 @@ export class AccountingService {
     const mobileRow = row(mobileSales[0]);
 
     let mobileRevenue = toNum(mobileRow.total_revenue ?? mobileRow.totalRevenue);
-    const mobileOrders = Math.max(0, parseInt(String(mobileRow.total_orders ?? mobileRow.totalOrders), 10) || 0);
+    let mobileOrders = Math.max(0, parseInt(String(mobileRow.total_orders ?? mobileRow.totalOrders), 10) || 0);
     let mobileAvg = toNum(mobileRow.avg_order_value ?? mobileRow.avgOrderValue);
 
     // If order-level revenue is still 0 but we have orders, derive from mobile_order_items
@@ -612,14 +623,43 @@ export class AccountingService {
       FROM mobile_orders
       WHERE tenant_id = $1 AND status = 'Delivered' AND payment_status = 'Unpaid'
     `, [tenantId]);
+    let movements, onlineRefunds=0;
+    if(hybrid){
+      const [h]=await this.db.query(`SELECT count(*) FILTER(WHERE correction_status IS DISTINCT FROM 'reversal') n,
+        COALESCE(sum(grand_total),0) sales FROM shop_sales WHERE tenant_id=$1 AND payment_method='Hybrid COD'
+        AND status IN ('Completed','Refunded') ${posDateClause}`,posParams);
+      const [refund]=await this.db.query(`SELECT coalesce(sum(total_return_amount),0) amount
+        FROM shop_sales_returns WHERE tenant_id=$1 AND ${onlineReturn} ${returnsDateClause}`,returnsParams);
+      onlineRefunds=toNum(refund.amount);
+      mobileRevenue+=toNum(h.sales);mobileOrders+=Number(h.n);
+      mobileAvg=mobileOrders?mobileRevenue/mobileOrders:0;
+      const during=(col:string)=>range?' AND '+col+' >= $2::timestamptz AND '+col+' <= $3::timestamptz':'';
+      const [cash]=await this.db.query(`SELECT
+        (SELECT coalesce(sum((d.ticket->>'collected')::bigint-coalesce((d.ticket->>'handed')::bigint,0)),0)/100.0
+         FROM hybrid.dispatch d JOIN hybrid.mapping m USING (tenant,branch)
+         WHERE m.local_tenant=$1 AND d.stage='invoiced') rider_held,
+        (SELECT coalesce(sum(amount),0)/100.0 FROM hybrid.receipts WHERE tenant_id=$1 ${during('received')}) handovers,
+        (SELECT coalesce(sum(CASE WHEN type='credit' THEN amount ELSE -amount END),0)
+         FROM khata_ledger WHERE tenant_id=$1 AND cash_source IN ('drawer','safe') ${during('created_at')}) khata,
+        coalesce(sum(le.debit-le.credit) FILTER(WHERE a.code='31004'),0) drawings,
+        coalesce(sum(le.debit-le.credit) FILTER(WHERE a.code='11101'),0) net
+        FROM ledger_entries le JOIN accounts a ON a.id=le.account_id AND a.tenant_id=le.tenant_id
+        JOIN journal_entries j ON j.id=le.journal_entry_id AND j.tenant_id=le.tenant_id
+        WHERE le.tenant_id=$1 AND j.status='Posted' ${during('j.date')}`,posParams);
+      movements={riderHeld:Number(cash.rider_held),handovers:Number(cash.handovers),drawings:Number(cash.drawings),net:Number(cash.net),khata:Number(cash.khata)};
+    }
     const unpaidRow = unpaidRes[0] ?? {};
     const totalReturnsPos = toNum((posReturnsAgg[0] as any)?.total_returns ?? (posReturnsAgg[0] as any)?.totalReturns);
     const posGross = toNum(posRow.total_revenue ?? posRow.totalRevenue);
-    const posNet = Math.max(0, posGross - totalReturnsPos);
+    const posNet = netWithCorrections(posGross, totalReturnsPos, {
+      salesValue: toNum((posMirrors[0] as any)?.sales),
+      returnsValue: toNum((posMirrors[0] as any)?.returns),
+    });
     const posOrders = Math.max(0, parseInt(String(posRow.total_orders ?? posRow.totalOrders), 10) || 0);
     const posAvgNet = posOrders > 0 ? posNet / posOrders : 0;
 
     return {
+      ...(movements?{movements}:{}),
       pos: {
         totalOrders: posOrders,
         totalRevenue: posGross,
@@ -629,6 +669,7 @@ export class AccountingService {
         avgNetOrderValue: posAvgNet,
       },
       mobile: {
+        ...(hybrid ? {totalReturns:onlineRefunds,netRevenue:mobileRevenue-onlineRefunds} : {}),
         totalOrders: mobileOrders,
         totalRevenue: mobileRevenue,
         avgOrderValue: mobileAvg,
@@ -660,47 +701,68 @@ export class AccountingService {
       toIso = end.toISOString();
     }
 
+    // WP-17b: the bounds are instants and the days are the shop's own. created_at is read through the database's
+    // storage zone (utils/storageTime.ts), so a sale after 19:00 in Karachi is still today's.
+    await ensureStorageTimezone();
+    const shopTz = await resolveTenantTimezone(tenantId);
+    const posDay = `(${localDaySql('created_at', shopTz)})::date`;
+    const hybrid=hybridReporting();
     const posTrend = await this.db.query(`
       SELECT
-        DATE(created_at) as day,
-        COUNT(*) as order_count,
-        COALESCE(SUM(grand_total), 0) as revenue
+        ${posDay} as day,
+        COUNT(*) FILTER (WHERE correction_status IS DISTINCT FROM 'reversal') as order_count,
+        COALESCE(SUM(grand_total), 0) as revenue,
+        COALESCE(SUM(grand_total) FILTER (WHERE correction_status = 'reversal'), 0) as mirror_revenue
       FROM shop_sales
       WHERE tenant_id = $1 AND status IN ('Completed', 'Refunded')
-        AND created_at >= $2 AND created_at <= $3
-      GROUP BY DATE(created_at)
+        ${hybrid?"AND payment_method IS DISTINCT FROM 'Hybrid COD'":''}
+        AND created_at >= $2::timestamptz AND created_at <= $3::timestamptz
+      GROUP BY 1
       ORDER BY day ASC
     `, [tenantId, fromIso, toIso]);
 
     const returnsByDay = await this.db.query(`
-      SELECT DATE(return_date) as day, COALESCE(SUM(total_return_amount), 0) as returns_amt
+      SELECT (${localDaySql('return_date', shopTz, 'timestamptz')})::date as day, COALESCE(SUM(total_return_amount), 0) as returns_amt,
+        COALESCE(SUM(total_return_amount) FILTER (WHERE correction_status = 'reversal'), 0) as mirror_returns
       FROM shop_sales_returns
-      WHERE tenant_id = $1 AND return_date >= $2 AND return_date <= $3
-      GROUP BY DATE(return_date)
+      WHERE tenant_id = $1 ${hybrid?'AND NOT '+onlineReturn:''} AND return_date >= $2::timestamptz AND return_date <= $3::timestamptz
+      GROUP BY 1
     `, [tenantId, fromIso, toIso]);
     const retMap = new Map<string, number>();
+    const retMirrorMap = new Map<string, number>();
     for (const r of returnsByDay as any[]) {
       const k = r.day instanceof Date ? r.day.toISOString().slice(0, 10) : String(r.day).slice(0, 10);
       retMap.set(k, toNum(r.returns_amt));
+      retMirrorMap.set(k, toNum(r.mirror_returns));
     }
     for (const row of posTrend as any[]) {
       const k = row.day instanceof Date ? row.day.toISOString().slice(0, 10) : String(row.day).slice(0, 10);
       const sub = retMap.get(k) || 0;
-      row.revenue = Math.max(0, toNum(row.revenue) - sub);
+      // WP-17b: today's figure without corrections; with them, their effect is added unclamped.
+      row.revenue = netWithCorrections(toNum(row.revenue), sub, { salesValue: toNum(row.mirror_revenue), returnsValue: retMirrorMap.get(k) || 0 });
+      delete row.mirror_revenue;
     }
 
     const mobileStatusList = ['Confirmed', 'Packed', 'OutForDelivery', 'Delivered'];
     const mobileTrendPlaceholders = mobileStatusList.map((_, i) => `$${i + 2}`).join(', ');
     const mobileTrend = await this.db.query(`
+      SELECT day,sum(order_count)::bigint AS order_count,sum(revenue) AS revenue FROM (
       SELECT
-        DATE(created_at) as day,
+        ${posDay} as day,
         COUNT(*) as order_count,
         COALESCE(SUM(grand_total), 0) as revenue
       FROM mobile_orders
       WHERE tenant_id = $1 AND status IN (${mobileTrendPlaceholders})
-        AND created_at >= $${mobileStatusList.length + 2} AND created_at <= $${mobileStatusList.length + 3}
-      GROUP BY DATE(created_at)
-      ORDER BY day ASC
+        AND created_at >= $${mobileStatusList.length + 2}::timestamptz AND created_at <= $${mobileStatusList.length + 3}::timestamptz
+      GROUP BY 1
+      ${hybrid?`
+        UNION ALL SELECT ${posDay},count(*) FILTER (WHERE correction_status IS DISTINCT FROM 'reversal'),sum(grand_total)
+        FROM shop_sales WHERE tenant_id=$1 AND payment_method='Hybrid COD' AND status IN ('Completed','Refunded')
+        AND created_at BETWEEN $6::timestamptz AND $7::timestamptz GROUP BY 1
+        UNION ALL SELECT (${localDaySql('return_date',shopTz,'timestamptz')})::date,0,-sum(total_return_amount)
+        FROM shop_sales_returns WHERE tenant_id=$1 AND ${onlineReturn}
+        AND return_date BETWEEN $6::timestamptz AND $7::timestamptz GROUP BY 1`:''}
+      ) channels GROUP BY day ORDER BY day ASC
     `, [tenantId, ...mobileStatusList, fromIso, toIso]);
 
     return { pos: posTrend, mobile: mobileTrend };
@@ -728,10 +790,12 @@ export class AccountingService {
   }> {
     const toNum = (v: unknown): number => (v === null || v === undefined ? 0 : Number(v) || 0);
 
+    await ensureStorageTimezone();
     // Live totals: quantity_on_hand x cost and x retail across active products.
+    // uat.30 N-4: cost at the cost the books hold the stock at (stockValue.ts), the same figure as the balance sheet.
     const nowRows = await this.db.query(
       `SELECT
-         COALESCE(SUM(i.quantity_on_hand * COALESCE(NULLIF(p.average_cost, 0), p.cost_price, 0)), 0) AS cost_now,
+         (SELECT COALESCE(SUM(v.value), 0) FROM (${stockValueRows('$1')}) v) AS cost_now,
          COALESCE(SUM(i.quantity_on_hand * COALESCE(p.retail_price, 0)), 0) AS retail_now
        FROM shop_products p
        LEFT JOIN shop_inventory i ON i.product_id = p.id AND i.tenant_id = $1
@@ -743,13 +807,13 @@ export class AccountingService {
 
     // Daily net value deltas from signed movements, valued at current unit cost/retail.
     const deltaRows = await this.db.query(
-      `SELECT DATE(m.created_at) AS day,
-         COALESCE(SUM(m.quantity * COALESCE(NULLIF(p.average_cost, 0), p.cost_price, 0)), 0) AS cost_delta,
+      `SELECT (${localDaySql('m.created_at', await resolveTenantTimezone(tenantId))})::date AS day,
+         COALESCE(SUM(m.quantity * COALESCE(m.unit_cost, NULLIF(p.average_cost, 0), p.cost_price, 0)), 0) AS cost_delta, -- uat.30 N-4: recorded cost first
          COALESCE(SUM(m.quantity * COALESCE(p.retail_price, 0)), 0) AS retail_delta
        FROM shop_inventory_movements m
        JOIN shop_products p ON p.id = m.product_id AND p.tenant_id = m.tenant_id
-       WHERE m.tenant_id = $1 AND m.created_at <= $2
-       GROUP BY DATE(m.created_at)
+       WHERE m.tenant_id = $1 AND m.created_at <= $2::timestamptz
+       GROUP BY 1
        ORDER BY day ASC`,
       [tenantId, range.to]
     );
@@ -827,7 +891,7 @@ export class AccountingService {
       FROM shop_sales s
       LEFT JOIN shop_branches b ON s.branch_id = b.id AND b.tenant_id = $1
       WHERE s.tenant_id = $1 AND s.status IN ('Completed', 'Refunded')
-        AND s.created_at >= $2 AND s.created_at <= $3
+        AND s.created_at >= $2::timestamptz AND s.created_at <= $3::timestamptz
       GROUP BY COALESCE(b.name, 'Unassigned')
       `,
       [tenantId, range.from, range.to]
@@ -842,7 +906,7 @@ export class AccountingService {
       FROM mobile_orders o
       LEFT JOIN shop_branches b ON o.branch_id = b.id AND b.tenant_id = $1
       WHERE o.tenant_id = $1 AND o.status IN (${mobilePh})
-        AND o.created_at >= $2 AND o.created_at <= $3
+        AND o.created_at >= $2::timestamptz AND o.created_at <= $3::timestamptz
       GROUP BY COALESCE(b.name, 'Unassigned')
       `,
       [tenantId, range.from, range.to, ...mobileStatusList]
@@ -873,24 +937,25 @@ export class AccountingService {
   ) {
     const dateFilter =
       range?.from && range?.to
-        ? `AND s.created_at >= $2 AND s.created_at < $3`
+        ? `AND s.created_at >= $2::timestamptz AND s.created_at < $3::timestamptz`
         : '';
     const params: (string)[] =
       range?.from && range?.to ? [tenantId, range.from, range.to] : [tenantId];
     return this.db.query(
       `
       SELECT
-        COALESCE(c.name, 'Uncategorized') as category,
-        COUNT(DISTINCT s.id) as total_sales,
+        ${REPORT_CATEGORY_LABEL_SQL} as category,
+        COUNT(DISTINCT s.id) FILTER (WHERE s.correction_status IS DISTINCT FROM 'reversal') as total_sales,
         COALESCE(SUM(si.subtotal), 0) as revenue,
         COALESCE(SUM(si.quantity), 0) as units_sold
       FROM shop_sale_items si
       JOIN shop_sales s ON si.sale_id = s.id AND s.tenant_id = $1
       JOIN shop_products p ON si.product_id = p.id AND p.tenant_id = $1
-      LEFT JOIN categories c ON p.category_id = c.id
+      LEFT JOIN categories c ON p.category_id = c.id AND c.tenant_id = $1
+      ${REPORT_CATEGORY_SNAPSHOT_JOIN}
       WHERE si.tenant_id = $1
       ${dateFilter}
-      GROUP BY c.name
+      GROUP BY ${REPORT_CATEGORY_LABEL_SQL}
       ORDER BY COALESCE(SUM(si.subtotal), 0) DESC
       LIMIT 20
     `,
@@ -1027,7 +1092,7 @@ export class AccountingService {
     range?: { from: string; to: string } | null
   ) {
     const mobStatuses = `('Confirmed', 'Packed', 'OutForDelivery', 'Delivered')`;
-    const dateClause = range ? 'AND created_at >= $3 AND created_at <= $4' : '';
+    const dateClause = range ? 'AND created_at >= $3::timestamptz AND created_at <= $4::timestamptz' : '';
     return this.db.query(
       `
       SELECT * FROM (
@@ -1135,11 +1200,14 @@ export class AccountingService {
       throw err;
     }
 
-    await this.db.query(`
-      UPDATE accounts
+    const changed = await this.db.query(`
+      UPDATE accounts a
       SET name = $1, code = $2, type = $3, description = $4, is_active = $5, updated_at = NOW()
-      WHERE id = $6 AND tenant_id = $7
+      WHERE a.id = $6 AND a.tenant_id = $7 AND ((a.name=$1 AND a.code IS NOT DISTINCT FROM $2 AND a.type=$3 AND a.is_active=$5) OR (
+        ${structural} AND ($5 OR (COALESCE(a.balance,0)=0 AND NOT EXISTS(SELECT FROM ledger_entries l WHERE l.tenant_id=a.tenant_id AND l.account_id=a.id GROUP BY l.account_id HAVING SUM(l.debit-l.credit)<>0)))
+        AND ((a.code IS NOT DISTINCT FROM $2 AND a.type=$3) OR NOT EXISTS(SELECT FROM ledger_entries l WHERE l.tenant_id=a.tenant_id AND l.account_id=a.id)))) RETURNING a.id
     `, [name, code || null, type, description || null, isActive, accountId, tenantId]);
+    if(!changed.length)refuse("Account is protected, linked, nonzero or awaiting role validation. Only its description may be edited.");
     const updated = await this.db.query(
       `SELECT id, name, code, type, description, is_active, balance, created_at, updated_at FROM accounts WHERE id = $1 AND tenant_id = $2`,
       [accountId, tenantId]
@@ -1169,7 +1237,8 @@ export class AccountingService {
       err.statusCode = 409;
       throw err;
     }
-    await this.db.query(`DELETE FROM accounts WHERE id = $1 AND tenant_id = $2`, [accountId, tenantId]);
+    const removed=await this.db.query(`DELETE FROM accounts a WHERE a.id=$1 AND a.tenant_id=$2 AND ${structural} AND COALESCE(a.balance,0)=0 AND NOT EXISTS(SELECT FROM ledger_entries l WHERE l.tenant_id=a.tenant_id AND l.account_id=a.id) RETURNING a.id`,[accountId,tenantId]);
+    if(!removed.length)refuse("Protected or unmapped account. Verify roles and dependencies.");
     return { success: true };
   }
 
@@ -1236,24 +1305,10 @@ export class AccountingService {
       // Update account balances in accounts table
       for (const line of data.lines) {
         if (line.debit > 0 || line.credit > 0) {
-          await client.query(`
-            UPDATE accounts
-            SET balance = (
-              SELECT CASE
-                WHEN a2.type IN ('Asset', 'Expense')
-                  THEN COALESCE(SUM(le.debit), 0) - COALESCE(SUM(le.credit), 0)
-                ELSE
-                  COALESCE(SUM(le.credit), 0) - COALESCE(SUM(le.debit), 0)
-              END
-              FROM accounts a2
-              LEFT JOIN ledger_entries le ON le.account_id = a2.id AND le.tenant_id = $1
-              WHERE a2.id = $2 AND a2.tenant_id = $1
-            ),
-            updated_at = NOW()
-            WHERE id = $2 AND tenant_id = $1
-          `, [tenantId, line.accountId]);
+          await recomputeAccountBalance(client, tenantId, line.accountId);
         }
       }
+      await this.moveStoredBalancesForLines(client, tenantId, data.lines.map((l) => ({ account_id: l.accountId, debit: l.debit, credit: l.credit })), 1);
 
       // Invalidate report aggregates
       await client.query('DELETE FROM report_aggregates WHERE tenant_id = $1', [tenantId]);
@@ -1287,7 +1342,7 @@ export class AccountingService {
 
     return this.db.transaction(async (client: any) => {
       const existing = await client.query(
-        'SELECT id FROM journal_entries WHERE id = $1 AND tenant_id = $2',
+        'SELECT id, source_module FROM journal_entries WHERE id = $1 AND tenant_id = $2 FOR UPDATE',
         [journalEntryId, tenantId]
       );
       if (!existing.length) {
@@ -1295,6 +1350,7 @@ export class AccountingService {
         err.statusCode = 404;
         throw err;
       }
+      if (isSystemJournal(existing[0].source_module)) throw systemJournalError(journalEntryId, existing[0].source_module);
 
       const accountIds = [...new Set(data.lines.map((l) => l.accountId))];
       const placeholders = accountIds.map((_, i) => `$${i + 2}`).join(', ');
@@ -1316,9 +1372,10 @@ export class AccountingService {
       }
 
       const oldLines = await client.query(
-        'SELECT account_id FROM ledger_entries WHERE journal_entry_id = $1 AND tenant_id = $2',
+        'SELECT account_id, debit, credit FROM ledger_entries WHERE journal_entry_id = $1 AND tenant_id = $2',
         [journalEntryId, tenantId]
       );
+      await this.moveStoredBalancesForLines(client, tenantId, oldLines, -1);
       const affectedAccountIds = new Set<string>([
         ...oldLines.map((r: any) => r.account_id),
         ...accountIds,
@@ -1334,6 +1391,7 @@ export class AccountingService {
         'DELETE FROM ledger_entries WHERE journal_entry_id = $1 AND tenant_id = $2',
         [journalEntryId, tenantId]
       );
+      await this.moveStoredBalancesForLines(client, tenantId, data.lines.map((l) => ({ account_id: l.accountId, debit: l.debit, credit: l.credit })), 1);
 
       for (const line of data.lines) {
         if (line.debit > 0 || line.credit > 0) {
@@ -1345,22 +1403,7 @@ export class AccountingService {
       }
 
       for (const accountId of affectedAccountIds) {
-        await client.query(`
-          UPDATE accounts
-          SET balance = (
-            SELECT CASE
-              WHEN a2.type IN ('Asset', 'Expense')
-                THEN COALESCE(SUM(le.debit), 0) - COALESCE(SUM(le.credit), 0)
-              ELSE
-                COALESCE(SUM(le.credit), 0) - COALESCE(SUM(le.debit), 0)
-            END
-            FROM accounts a2
-            LEFT JOIN ledger_entries le ON le.account_id = a2.id AND le.tenant_id = $1
-            WHERE a2.id = $2 AND a2.tenant_id = $1
-          ),
-          updated_at = NOW()
-          WHERE id = $2 AND tenant_id = $1
-        `, [tenantId, accountId]);
+        await recomputeAccountBalance(client, tenantId, accountId);
       }
 
       await client.query('DELETE FROM report_aggregates WHERE tenant_id = $1', [tenantId]);
@@ -1378,7 +1421,7 @@ export class AccountingService {
   async deleteJournalEntry(tenantId: string, journalEntryId: string) {
     return this.db.transaction(async (client: any) => {
       const existing = await client.query(
-        'SELECT id FROM journal_entries WHERE id = $1 AND tenant_id = $2',
+        'SELECT id, source_module FROM journal_entries WHERE id = $1 AND tenant_id = $2 FOR UPDATE',
         [journalEntryId, tenantId]
       );
       if (!existing.length) {
@@ -1386,11 +1429,13 @@ export class AccountingService {
         err.statusCode = 404;
         throw err;
       }
+      if (isSystemJournal(existing[0].source_module)) throw systemJournalError(journalEntryId, existing[0].source_module);
 
       const oldLines = await client.query(
-        'SELECT account_id FROM ledger_entries WHERE journal_entry_id = $1 AND tenant_id = $2',
+        'SELECT account_id, debit, credit FROM ledger_entries WHERE journal_entry_id = $1 AND tenant_id = $2',
         [journalEntryId, tenantId]
       );
+      await this.moveStoredBalancesForLines(client, tenantId, oldLines, -1);
       const affectedAccountIds = [...new Set(oldLines.map((r: any) => r.account_id))];
 
       await client.query(
@@ -1403,22 +1448,7 @@ export class AccountingService {
       );
 
       for (const accountId of affectedAccountIds) {
-        await client.query(`
-          UPDATE accounts
-          SET balance = (
-            SELECT CASE
-              WHEN a2.type IN ('Asset', 'Expense')
-                THEN COALESCE(SUM(le.debit), 0) - COALESCE(SUM(le.credit), 0)
-              ELSE
-                COALESCE(SUM(le.credit), 0) - COALESCE(SUM(le.debit), 0)
-            END
-            FROM accounts a2
-            LEFT JOIN ledger_entries le ON le.account_id = a2.id AND le.tenant_id = $1
-            WHERE a2.id = $2 AND a2.tenant_id = $1
-          ),
-          updated_at = NOW()
-          WHERE id = $2 AND tenant_id = $1
-        `, [tenantId, accountId]);
+        await recomputeAccountBalance(client, tenantId, accountId as string);
       }
 
       await client.query('DELETE FROM report_aggregates WHERE tenant_id = $1', [tenantId]);
@@ -1433,6 +1463,64 @@ export class AccountingService {
    * Overage: Dr Cash on Hand (11101), Cr Cash Overage Income (71004).
    * Uses leaf accounts; creates them if missing. All tenant-scoped, use from within transaction.
    */
+  /**
+   * Manual journals (post, edit, delete) on a cash/bank chart account move the linked shop account's stored balance by
+   * the same amount, as every other cash posting does (UAT F05/WP-22). sign −1 undoes lines being replaced or removed.
+   */
+  private async moveStoredBalancesForLines(client: any, tenantId: string, lines: { account_id: string; debit: any; credit: any }[], sign: 1 | -1) {
+    const net = new Map<string, number>();
+    for (const l of lines) net.set(l.account_id, (net.get(l.account_id) ?? 0) + (Number(l.debit) || 0) - (Number(l.credit) || 0));
+    for (const [accountId, amount] of net) await this.moveLinkedBankBalance(tenantId, accountId, sign * amount, client);
+  }
+
+  /** Move the stored balance of the shop cash/bank account linked to a chart account (the active one first, then by name). */
+  async moveLinkedBankBalance(tenantId: string, chartAccountId: string, delta: number, client?: any): Promise<void> {
+    if (!chartAccountId || Math.abs(delta) < 0.005) return;
+    const db = client || this.db;
+    await db.query(
+      `UPDATE shop_bank_accounts SET balance = COALESCE(balance, 0) + $1, updated_at = NOW()
+       WHERE tenant_id = $2 AND id = (
+         SELECT id FROM shop_bank_accounts WHERE tenant_id = $2 AND chart_account_id = $3 ORDER BY is_active DESC, name LIMIT 1)`,
+      [Math.round(delta * 100) / 100, tenantId, chartAccountId]
+    );
+  }
+
+  /**
+   * Undo the cash variance posted when a shift closed (shift reopened): a mirror journal of each ShiftClose journal
+   * of the shift not yet reversed, and the drawer's stored balance back. Without this a reopened shift that is
+   * closed again kept its first shortage/overage in the books as well as the new one.
+   */
+  async reverseCashVariance(tenantId: string, shiftId: string, client?: any): Promise<number> {
+    const db = client || this.db;
+    const journals = await db.query(
+      `SELECT j.id, j.reference FROM journal_entries j
+       WHERE j.tenant_id = $1 AND j.source_module = 'ShiftClose' AND j.source_id = $2 AND j.reverses_journal_id IS NULL
+         AND NOT EXISTS (SELECT 1 FROM journal_entries r WHERE r.tenant_id = j.tenant_id AND r.reverses_journal_id = j.id)`,
+      [tenantId, shiftId]
+    );
+    const cashAccId = await this.getOrCreateAccountByCode(tenantId, COA.CASH_ON_HAND, 'Cash on Hand', 'Asset', db);
+    for (const j of journals) {
+      const lines = await db.query(`SELECT account_id, debit, credit FROM ledger_entries WHERE tenant_id = $1 AND journal_entry_id = $2`, [tenantId, j.id]);
+      const res = await db.query(
+        `INSERT INTO journal_entries (tenant_id, date, reference, description, source_module, source_id, status, reverses_journal_id)
+         VALUES ($1, NOW(), $2, $3, 'ShiftClose', $4, 'Posted', $5) RETURNING id`,
+        [tenantId, `${j.reference}-reopened`, 'Shift reopened: cash variance of its close reversed', shiftId, j.id]
+      );
+      let cashDelta = 0;
+      for (const l of lines) {
+        const debit = parseFloat(l.credit) || 0;
+        const credit = parseFloat(l.debit) || 0;
+        await db.query(
+          'INSERT INTO ledger_entries (tenant_id, journal_entry_id, account_id, debit, credit) VALUES ($1, $2, $3, $4, $5)',
+          [tenantId, res[0].id, l.account_id, debit, credit]
+        );
+        if (l.account_id === cashAccId) cashDelta += debit - credit;
+      }
+      await this.moveLinkedBankBalance(tenantId, cashAccId, cashDelta, db);
+    }
+    return journals.length;
+  }
+
   async postCashVariance(
     tenantId: string,
     data: { shiftId: string; type: 'shortage' | 'overage'; amount: number; reason?: string },
@@ -1445,6 +1533,8 @@ export class AccountingService {
     const cashAccId = await this.getOrCreateAccountByCode(
       tenantId, COA.CASH_ON_HAND, 'Cash on Hand', 'Asset', db
     );
+    // The drawer's stored balance (shop cash account linked to Cash on Hand) follows the ledger (UAT F05).
+    await this.moveLinkedBankBalance(tenantId, cashAccId, data.type === 'shortage' ? -amount : amount, db);
     const ref = `Shift-${data.shiftId.slice(0, 8)}-${data.type}`;
     const desc = `${data.type === 'shortage' ? 'Cash shortage' : 'Cash overage'} at shift close${data.reason ? `: ${data.reason}` : ''}`;
 

@@ -9,13 +9,14 @@ export type DeliveryPhase =
   | 'failed'
   | 'new_assignment';
 
-export function getDeliveryPhase(order: Pick<RiderOrderRow, 'delivery_status' | 'accepted_at'>): DeliveryPhase {
+export function getDeliveryPhase(order: Pick<RiderOrderRow, 'delivery_status' | 'accepted_at'> & {arrived_at?:string|null;authorized?:boolean}): DeliveryPhase {
   const ds = order.delivery_status;
   if (ds === 'FAILED') return 'failed';
   if (ds === 'DELIVERED') return 'delivered';
+  if (ds==='ON_THE_WAY'&&order.arrived_at) return 'arrived';
   if (ds === 'ON_THE_WAY') return 'en_route';
   if (ds === 'PICKED') return 'picked_up';
-  if (ds === 'ASSIGNED' && order.accepted_at) return 'pickup_pending';
+  if (ds === 'ASSIGNED' && (order.authorized||order.accepted_at)) return 'pickup_pending';
   if (ds === 'ASSIGNED') return 'new_assignment';
   return 'new_assignment';
 }
@@ -36,5 +37,5 @@ export function isCodPayment(method?: string | null): boolean {
 }
 
 export function formatPkr(n: number) {
-  return `PKR ${Number(n).toLocaleString('en-PK', { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`;
+  return `PKR ${Number(n).toLocaleString('en-PK', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
 }

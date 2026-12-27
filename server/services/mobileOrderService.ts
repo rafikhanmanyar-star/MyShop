@@ -1,7 +1,10 @@
+import { runWithTenantContext } from './tenantContext.js';
 import { getDatabaseService } from './databaseService.js';
 import { toApiInstant } from '../utils/apiTimestamps.js';
 import { getAccountingService } from './accountingService.js';
 import { COA } from '../constants/accountCodes.js';
+import { taxLine } from '../shared/salesTax.js';
+import { getTaxSettings } from './salesTaxService.js';
 import { fetchUnitCostForProduct } from '../utils/productUnitCost.js';
 import { deductInventoryFefo, getSellableQuantityForWarehouse } from './inventoryBatchService.js';
 import { aggregateQuantitiesFromOfferLines, prepareOfferBundlesForOrder } from './mobileOfferCheckout.js';
@@ -15,6 +18,7 @@ import {
     getRecipeCompanionKeywords,
     getRecommendationSubtitle,
 } from '../utils/productRecommendationRules.js';
+import { readCoordinate } from '../utils/plainErrors.js';
 
 function generateId(prefix: string): string {
     return `${prefix}_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
@@ -827,6 +831,12 @@ export class MobileOrderService {
         ) AS product_count
        FROM categories c
        WHERE c.tenant_id = $1 AND c.type = 'product' AND c.deleted_at IS NULL
+         AND c.archived_at IS NULL AND COALESCE(c.show_on_mobile, TRUE) = TRUE
+         AND NOT EXISTS (
+           SELECT 1 FROM categories pc
+           WHERE pc.id = c.parent_id AND pc.tenant_id = c.tenant_id
+             AND (pc.archived_at IS NOT NULL OR pc.deleted_at IS NOT NULL OR COALESCE(pc.show_on_mobile, TRUE) = FALSE)
+         )
        ORDER BY c.name ASC`,
             [tenantId]
         );
@@ -852,6 +862,7 @@ export class MobileOrderService {
      * (+ scheduled delivery rules) without locking stock or inserting orders. Use before submitting `placeOrder`.
      */
     async preflightCheckout(tenantId: string, input: PlaceOrderInput) {
+        readCoordinate(input.deliveryLat, 'lat'); readCoordinate(input.deliveryLng, 'lng');
         await this.db.transaction(async (client: any) => {
             const regularItems = input.items || [];
             const { merged: offerMerged, flatLines: offerLines } = await prepareOfferBundlesForOrder(
@@ -896,6 +907,7 @@ export class MobileOrderService {
     }
 
     async placeOrder(tenantId: string, input: PlaceOrderInput) {
+        readCoordinate(input.deliveryLat, 'lat'); readCoordinate(input.deliveryLng, 'lng'); // uat.29 R-4: before any write
         // Idempotency check
         if (input.idempotencyKey) {
             const existing = await this.db.query(
@@ -966,6 +978,8 @@ export class MobileOrderService {
             let subtotalGross = 0;
             let discountTotal = 0;
             let taxTotal = 0;
+            // WP-08-Q6: the shop's sales-tax rule (none unless registered; prices including or excluding tax).
+            const taxPolicy = await getTaxSettings(client, tenantId);
 
             const validateStock = async (productName: string, productId: string, qty: number) => {
                 const productInvRows = invRows.filter((r: any) => r.product_id === productId);
@@ -1014,7 +1028,7 @@ export class MobileOrderService {
                 await validateStock(product.name, item.productId, qty);
 
                 const itemGross = unitPrice * qty;
-                const itemTax = Math.round(itemGross * (taxRate / 100) * 100) / 100;
+                const itemTax = taxLine(taxPolicy, { unitPrice, quantity: qty, discountAmount: 0, rate: taxRate }).tax;
 
                 resolvedItems.push({
                     productId: product.id,
@@ -1033,6 +1047,7 @@ export class MobileOrderService {
 
             for (const line of offerLines) {
                 await validateStock(line.productName, line.productId, line.quantity);
+                line.taxAmount = taxLine(taxPolicy, { unitPrice: line.unitPrice, quantity: line.quantity, discountAmount: line.discountAmount, rate: line.taxRate }).tax;
                 resolvedItems.push({
                     productId: line.productId,
                     productName: line.productName,
@@ -1092,7 +1107,8 @@ export class MobileOrderService {
             subtotalGross = Math.round(subtotalGross * 100) / 100;
             discountTotal = Math.round(discountTotal * 100) / 100;
             taxTotal = Math.round(taxTotal * 100) / 100;
-            const grandTotal = Math.round((subtotalGross - discountTotal + taxTotal + deliveryFee) * 100) / 100;
+            // Prices including tax already hold it; prices excluding tax get it on top (the old behaviour).
+            const grandTotal = Math.round((subtotalGross - discountTotal + (taxPolicy.inclusive ? 0 : taxTotal) + deliveryFee) * 100) / 100;
 
             const orderId = generateId('mord');
             const orderNumber = generateOrderNumber();
@@ -1347,7 +1363,7 @@ export class MobileOrderService {
        FROM mobile_orders o
        LEFT JOIN mobile_customers mc ON o.customer_id = mc.id AND mc.tenant_id = $2
        LEFT JOIN delivery_orders d ON d.order_id = o.id AND d.tenant_id = o.tenant_id
-       LEFT JOIN riders r ON r.id = d.rider_id AND r.tenant_id = o.tenant_id
+       LEFT JOIN riders r ON r.id = d.rider_id AND r.tenant_id = o.tenant_id AND d.status <> 'FAILED'
        LEFT JOIN shop_branches ab ON ab.id = o.assigned_branch_id AND ab.tenant_id = o.tenant_id
        WHERE o.id = $1 AND o.tenant_id = $2`,
             [orderId, tenantId]
@@ -1408,7 +1424,7 @@ export class MobileOrderService {
     /** Driving ETA for customer track screen (Google Directions; server-side key). */
     async getDeliveryEtaForCustomerOrder(tenantId: string, orderId: string, customerId: string) {
         const rows = await this.db.query(
-            `SELECT o.customer_id, o.payment_method, o.status,
+            `SELECT o.customer_id, o.payment_method, o.status, d.status AS delivery_status,
               o.delivery_lat, o.delivery_lng,
               r.current_latitude AS rider_lat, r.current_longitude AS rider_lng
        FROM mobile_orders o
@@ -1422,7 +1438,7 @@ export class MobileOrderService {
         if (rows[0].payment_method === 'SelfCollection') {
             return { eta_minutes: null as number | null, reason: 'pickup' as const };
         }
-        if (String(rows[0].status || '') !== 'OutForDelivery') {
+        if (rows[0].delivery_status === 'FAILED' || String(rows[0].status || '') !== 'OutForDelivery') {
             return { eta_minutes: null as number | null, reason: 'not_out_for_delivery' as const };
         }
         const dlat = rows[0].delivery_lat != null ? parseFloat(String(rows[0].delivery_lat)) : NaN;
@@ -1441,7 +1457,8 @@ export class MobileOrderService {
 
     // ─── Status Updates (POS side) ─────────────────────────────────────
 
-    async updateOrderStatus(tenantId: string, orderId: string, newStatus: string, changedBy: string, changedByType: string = 'shop_user', note?: string) {
+    async updateOrderStatus(tenantId: string, orderId: string, newStatus: string, changedBy: string, changedByType: string = 'shop_user', note?: string, expectedStatus?: OrderStatus,
+        updateCourier?: (client: any) => Promise<void>) {
         if (!VALID_STATUSES.includes(newStatus as OrderStatus)) {
             throw new Error(`Invalid status: ${newStatus}. Valid: ${VALID_STATUSES.join(', ')}`);
         }
@@ -1471,6 +1488,9 @@ export class MobileOrderService {
         }
 
         const currentStatus = orders[0].status;
+        if (expectedStatus && currentStatus !== expectedStatus) {
+            throw new Error('Order status changed before processing');
+        }
         const paymentMethod = orders[0].payment_method || 'COD';
 
         let allowed = [...(VALID_TRANSITIONS[currentStatus] || [])];
@@ -1482,6 +1502,8 @@ export class MobileOrderService {
         }
 
         const result = await this.db.transaction(async (client: any) => {
+            // Rider callback and order posting must commit or roll back together.
+            if (updateCourier) await updateCourier(client);
             // Update order
             const updateFields: string[] = [`status = $1`, `updated_at = NOW()`];
             const updateParams: any[] = [newStatus];
@@ -1491,6 +1513,9 @@ export class MobileOrderService {
                 updateFields.push(`delivered_at = NOW()`);
                 // payment_status stays 'Unpaid' — payment is collected separately via collectPayment()
 
+                if (!orders[0].inventory_deducted) {
+                    await this.adjustInventoryForOrder(client, tenantId, orderId, 'deliver');
+                }
                 const skipDeliveryRevenue =
                     !!orders[0].inventory_deducted ||
                     String(orders[0].order_source || 'cart') === 'voice' ||
@@ -1501,7 +1526,7 @@ export class MobileOrderService {
                     const { grand_total, order_number, subtotal, tax_total, payment_method } = orderData[0];
 
                     // Revenue recognition: Debit AR, Credit Revenue + COGS (skipped when POS invoice already posted GL)
-                    try {
+                    {
                         await this.postMobileDeliveryToAccounting(client, orderId, tenantId, {
                             orderNumber: order_number,
                             grandTotal: parseFloat(grand_total),
@@ -1510,8 +1535,14 @@ export class MobileOrderService {
                             paymentMethod: payment_method,
                             customerId: orders[0].customer_id,
                         });
-                    } catch (accErr) {
-                        console.error('⚠️ Failed to post mobile delivery to accounting:', accErr);
+                        // UAT25 MD-10: the delivered order's one invoice reference, in the same transaction as its single
+                        // posting (a retry or duplicate event cannot pass the Delivered transition twice). Not backfilled.
+                        const inv = await client.query(
+                            `UPDATE mobile_orders SET invoice_number = 'INV-' || order_number, invoiced_at = NOW()
+                              WHERE id = $1 AND tenant_id = $2 AND invoice_number IS NULL RETURNING invoice_number`,
+                            [orderId, tenantId]
+                        );
+                        if (inv.length !== 1) throw new Error('This order already has an invoice. Nothing was posted again.');
                     }
                 } else if (orderData.length > 0 && skipDeliveryRevenue) {
                     console.log(`[mobile-order] Skipping delivery GL for ${orderId} (voice/POS-invoiced)`);
@@ -1535,7 +1566,7 @@ export class MobileOrderService {
                 updateFields.push(`cancelled_at = NOW()`);
                 updateFields.push(`cancelled_by = $${pIdx}`);
                 updateParams.push(
-                    changedByType === 'customer' ? 'customer' : changedByType === 'system' ? 'system' : 'shop'
+                    changedByType === 'customer' ? 'customer' : changedByType === 'system' || changedByType === 'rider' ? 'system' : 'shop'
                 );
                 pIdx++;
                 if (note) {
@@ -1545,11 +1576,14 @@ export class MobileOrderService {
                 }
             }
 
-            updateParams.push(orderId, tenantId);
-            await client.query(
-                `UPDATE mobile_orders SET ${updateFields.join(', ')} WHERE id = $${pIdx} AND tenant_id = $${pIdx + 1}`,
+            // A confirmation and an expiry can race. Only the winning transition may release stock.
+            updateParams.push(orderId, tenantId, currentStatus);
+            const changed = await client.query(
+                `UPDATE mobile_orders SET ${updateFields.join(', ')}
+                 WHERE id = $${pIdx} AND tenant_id = $${pIdx + 1} AND status = $${pIdx + 2} RETURNING id`,
                 updateParams
             );
+            if (!changed.length) throw new Error('Order status changed during processing');
 
             // Status history
             await client.query(
@@ -1559,13 +1593,9 @@ export class MobileOrderService {
             );
 
             // Inventory: reservation stays from mobile place order until Delivered (deduct + release) or Cancelled (release only).
-            if (newStatus === 'Delivered') {
-                if (!orders[0].inventory_deducted) {
-                    await this.adjustInventoryForOrder(client, tenantId, orderId, 'deliver');
-                }
-            } else if (newStatus === 'Cancelled') {
+            if (newStatus === 'Cancelled') {
                 await this.releaseActiveDeliveryAssignment(client, tenantId, orderId);
-                await this.adjustInventoryForOrder(client, tenantId, orderId, 'cancel');
+                if (!orders[0].inventory_deducted) await this.adjustInventoryForOrder(client, tenantId, orderId, 'cancel');
             }
 
             return { success: true, orderId, from: currentStatus, to: newStatus };
@@ -1577,7 +1607,7 @@ export class MobileOrderService {
                 /* ignore */
             }
         }
-        if (newStatus === 'Delivered') {
+        if (newStatus === 'Delivered' && !orders[0].converted_from_voice_order_id) {
             try {
                 const { getShopService } = await import('./shopService.js');
                 await getShopService().awardLoyaltyForMobileOrderDelivered(tenantId, orderId);
@@ -1669,16 +1699,29 @@ export class MobileOrderService {
 
     private async adjustInventoryForOrder(client: any, tenantId: string, orderId: string, action: 'deliver' | 'cancel') {
         const items = await client.query(
-            'SELECT product_id, quantity FROM mobile_order_items WHERE order_id = $1 AND tenant_id = $2',
+            'SELECT product_id, sum(quantity) AS quantity FROM mobile_order_items WHERE order_id = $1 AND tenant_id = $2 GROUP BY product_id ORDER BY product_id',
             [orderId, tenantId]
         );
 
         const warehouseId = await getWarehouseIdForMobileOrder(client, tenantId, orderId);
-        if (!warehouseId) return;
+        if (!warehouseId) throw new Error('Order warehouse unavailable');
 
         for (const item of items) {
             const qty = parseFloat(item.quantity);
 
+            {
+                // FEFO subtracts all outstanding holds. Consume this order's hold first under the same lock.
+                const released = await client.query(
+                    `UPDATE shop_inventory SET quantity_reserved = quantity_reserved - $1, updated_at = NOW()
+                     WHERE product_id = $2 AND warehouse_id = $3 AND tenant_id = $4 AND quantity_reserved >= $1
+                       AND $1 = (SELECT sum(CASE WHEN type='Reserve' THEN quantity ELSE -quantity END)
+                         FROM shop_inventory_movements WHERE tenant_id=$4 AND reference_id=$5
+                         AND product_id=$2 AND warehouse_id=$3 AND type IN ('Reserve','ReleaseReserve'))
+                     RETURNING id`,
+                    [qty, item.product_id, warehouseId, tenantId, orderId]
+                );
+                if (released.length !== 1) throw new Error('Order reservation unavailable');
+            }
             if (action === 'deliver') {
                 const fefo = await deductInventoryFefo(
                     client,
@@ -1690,32 +1733,22 @@ export class MobileOrderService {
                 );
                 const unitCostAtDeliver = await fetchUnitCostForProduct(client, tenantId, item.product_id);
                 let unitCost =
-                    fefo.weightedUnitCost != null && fefo.weightedUnitCost > 0
+                    fefo.weightedUnitCost != null && fefo.weightedUnitCost >= 0
                         ? fefo.weightedUnitCost
                         : unitCostAtDeliver > 0
                           ? unitCostAtDeliver
                           : null;
-                const totalCost = unitCost != null ? unitCost * qty : null;
                 await client.query(
-                    `UPDATE shop_inventory
-           SET quantity_reserved = GREATEST(quantity_reserved - $1, 0),
-               updated_at = NOW()
-           WHERE product_id = $2 AND warehouse_id = $3 AND tenant_id = $4`,
-                    [qty, item.product_id, warehouseId, tenantId]
+                    'UPDATE mobile_order_items SET unit_cost_at_sale=$1 WHERE tenant_id=$2 AND order_id=$3 AND product_id=$4',
+                    [unitCost, tenantId, orderId, item.product_id]
                 );
+                const totalCost = unitCost != null ? unitCost * qty : null;
                 await client.query(
                     `INSERT INTO shop_inventory_movements (id, tenant_id, product_id, warehouse_id, type, quantity, reference_id, reason, unit_cost, total_cost)
            VALUES ($1, $2, $3, $4, 'MobileSale', $5, $6, 'Mobile order delivered', $7, $8)`,
                     [generateId('im'), tenantId, item.product_id, warehouseId, -qty, orderId, unitCost, totalCost]
                 );
             } else if (action === 'cancel') {
-                await client.query(
-                    `UPDATE shop_inventory
-           SET quantity_reserved = GREATEST(quantity_reserved - $1, 0),
-               updated_at = NOW()
-           WHERE product_id = $2 AND warehouse_id = $3 AND tenant_id = $4`,
-                    [qty, item.product_id, warehouseId, tenantId]
-                );
                 await client.query(
                     `INSERT INTO shop_inventory_movements (id, tenant_id, product_id, warehouse_id, type, quantity, reference_id, reason)
            VALUES ($1, $2, $3, $4, 'ReleaseReserve', $5, $6, 'Mobile order cancelled')`,
@@ -1750,7 +1783,19 @@ export class MobileOrderService {
 
     // ─── Collect Payment (Delivered → Paid) ────────────────────────────
 
+    private async requireReconciledCod(tenantId: string, orderId: string) {
+        const exceptions = await this.db.query(
+            `SELECT 1 FROM delivery_orders d JOIN mobile_orders o ON o.id=d.order_id AND o.tenant_id=d.tenant_id
+             WHERE d.tenant_id=$1 AND d.order_id=$2 AND d.status='DELIVERED'
+               AND (d.cod_expected IS NOT NULL OR lower(coalesce(o.payment_method,'')) IN ('cod','cash',''))
+               AND (d.cod_collected IS NULL OR d.cod_collected<>o.grand_total OR d.cod_expected<>o.grand_total)`,
+            [tenantId, orderId]
+        );
+        if (exceptions.length) throw new Error('COD discrepancy requires review before settlement.');
+    }
+
     async collectPayment(tenantId: string, orderId: string, bankAccountId: string, changedBy: string) {
+        await this.requireReconciledCod(tenantId, orderId);
         const orders = await this.db.query(
             'SELECT id, status, payment_status, customer_id, grand_total, order_number FROM mobile_orders WHERE id = $1 AND tenant_id = $2',
             [orderId, tenantId]
@@ -1776,10 +1821,12 @@ export class MobileOrderService {
 
         return this.db.transaction(async (client: any) => {
             // 1. Update payment status
-            await client.query(
-                `UPDATE mobile_orders SET payment_status = 'Paid', updated_at = NOW() WHERE id = $1 AND tenant_id = $2`,
+            const claimed = await client.query(
+                `UPDATE mobile_orders SET payment_status = 'Paid', updated_at = NOW()
+                 WHERE id = $1 AND tenant_id = $2 AND status = 'Delivered' AND payment_status = 'Unpaid' RETURNING id`,
                 [orderId, tenantId]
             );
+            if (!claimed.length) throw new Error('Payment has already been collected for this order');
 
             // 2. Update bank account balance
             await client.query(
@@ -1788,7 +1835,7 @@ export class MobileOrderService {
             );
 
             // 3. Post payment accounting: Debit Bank/Cash, Credit Accounts Receivable
-            try {
+            {
                 await this.postMobilePaymentToAccounting(client, orderId, tenantId, {
                     orderNumber: order.order_number,
                     grandTotal,
@@ -1796,8 +1843,6 @@ export class MobileOrderService {
                     bankName: bankRes[0].name,
                     bankType: bankRes[0].account_type,
                 });
-            } catch (accErr) {
-                console.error('⚠️ Failed to post mobile payment to accounting:', accErr);
             }
 
             // 4. Record in status history
@@ -1814,6 +1859,7 @@ export class MobileOrderService {
     // ─── Collect Payment via Khata (Delivered → Paid on credit) ─────────
 
     async collectPaymentKhata(tenantId: string, orderId: string, changedBy: string) {
+        await this.requireReconciledCod(tenantId, orderId);
         const orders = await this.db.query(
             'SELECT id, status, payment_status, customer_id, grand_total, order_number FROM mobile_orders WHERE id = $1 AND tenant_id = $2',
             [orderId, tenantId]
@@ -1858,10 +1904,12 @@ export class MobileOrderService {
 
         return this.db.transaction(async (client: any) => {
             // 1. Mark order as Paid
-            await client.query(
-                `UPDATE mobile_orders SET payment_status = 'Paid', updated_at = NOW() WHERE id = $1 AND tenant_id = $2`,
+            const claimed = await client.query(
+                `UPDATE mobile_orders SET payment_status = 'Paid', updated_at = NOW()
+                 WHERE id = $1 AND tenant_id = $2 AND status = 'Delivered' AND payment_status = 'Unpaid' RETURNING id`,
                 [orderId, tenantId]
             );
+            if (!claimed.length) throw new Error('Payment has already been collected for this order');
 
             // 2. Insert khata debit entry (order_id is NULL since khata_ledger FK references shop_sales)
             await client.query(
@@ -2107,12 +2155,12 @@ export class MobileOrderService {
     private async releaseActiveDeliveryAssignment(client: any, tenantId: string, orderId: string) {
         const dels = await client.query(
             `SELECT rider_id FROM delivery_orders
-             WHERE tenant_id = $1 AND order_id = $2 AND status <> 'DELIVERED'`,
+             WHERE tenant_id = $1 AND order_id = $2 AND status NOT IN ('DELIVERED', 'FAILED')`,
             [tenantId, orderId]
         );
         if (!dels.length) return;
         await client.query(
-            `DELETE FROM delivery_orders WHERE tenant_id = $1 AND order_id = $2 AND status <> 'DELIVERED'`,
+            `DELETE FROM delivery_orders WHERE tenant_id = $1 AND order_id = $2 AND status NOT IN ('DELIVERED', 'FAILED')`,
             [tenantId, orderId]
         );
         for (const row of dels as { rider_id: string }[]) {
@@ -2120,7 +2168,7 @@ export class MobileOrderService {
             if (!riderId) continue;
             const remaining = await client.query(
                 `SELECT COUNT(*)::int AS n FROM delivery_orders
-                 WHERE tenant_id = $1 AND rider_id = $2 AND status <> 'DELIVERED'`,
+                 WHERE tenant_id = $1 AND rider_id = $2 AND status NOT IN ('DELIVERED', 'FAILED')`,
                 [tenantId, riderId]
             );
             const n = Number(remaining[0]?.n ?? 0);
@@ -2158,12 +2206,20 @@ export class MobileOrderService {
         if (journalRes.length === 0) return;
         const journalId = journalRes[0].id;
 
-        // 1. Credit Revenue (41001 Retail Sales)
+        // 1. Credit Revenue (41001 Retail Sales): the order net of its sales tax; the tax (WP-08-Q6) to 21104 Sales Tax Payable.
+        const orderTax = Math.round((Number(data.taxTotal) || 0) * 100) / 100;
         const revenueAcc = await this.getAcc(client, tenantId, COA.RETAIL_SALES, 'Retail Sales', 'Income');
         await client.query(
             'INSERT INTO ledger_entries (tenant_id, journal_entry_id, account_id, debit, credit) VALUES ($1, $2, $3, 0, $4)',
-            [tenantId, journalId, revenueAcc, data.grandTotal]
+            [tenantId, journalId, revenueAcc, Math.round((Number(data.grandTotal) - orderTax) * 100) / 100]
         );
+        if (orderTax > 0) {
+            const taxAcc = await this.getAcc(client, tenantId, COA.TAX_PAYABLE, 'Sales Tax Payable', 'Liability');
+            await client.query(
+                'INSERT INTO ledger_entries (tenant_id, journal_entry_id, account_id, debit, credit) VALUES ($1, $2, $3, 0, $4)',
+                [tenantId, journalId, taxAcc, orderTax]
+            );
+        }
 
         // 2. Debit Accounts Receivable (11201 Trade Receivables)
         const receivableAcc = await this.getAcc(client, tenantId, COA.TRADE_RECEIVABLES, 'Trade Receivables', 'Asset');
@@ -2175,15 +2231,11 @@ export class MobileOrderService {
         // 3. COGS vs Inventory (51001, 11301) — snapshot unit cost on each line at delivery (immutable vs later product edits)
         let totalCogs = 0;
         const orderLines = await client.query(
-            'SELECT id, product_id, quantity FROM mobile_order_items WHERE order_id = $1 AND tenant_id = $2',
+            'SELECT quantity, unit_cost_at_sale FROM mobile_order_items WHERE order_id = $1 AND tenant_id = $2',
             [orderId, tenantId]
         );
         for (const line of orderLines) {
-            const uc = await fetchUnitCostForProduct(client, tenantId, line.product_id);
-            await client.query(
-                'UPDATE mobile_order_items SET unit_cost_at_sale = $1 WHERE id = $2 AND tenant_id = $3',
-                [uc > 0 ? uc : null, line.id, tenantId]
-            );
+            const uc = Number(line.unit_cost_at_sale);
             if (uc > 0) totalCogs += uc * Number(line.quantity);
         }
 
@@ -2265,6 +2317,17 @@ export class MobileOrderService {
      * New checkout runs placeOrder() which re-checks stock before reserving again.
      */
     async expireStalePendingReservations(): Promise<{ cancelled: number; orderIds: string[] }> {
+        const shops = await this.db.query<{ id: string }>('SELECT id FROM tenants ORDER BY id');
+        const orderIds: string[] = [];
+        for (const { id: tenantId } of shops) {
+            if (!tenantId) continue;
+            const expired = await runWithTenantContext({ tenantId }, () => this.expireForTenant(tenantId));
+            orderIds.push(...expired);
+        }
+        return { cancelled: orderIds.length, orderIds };
+    }
+
+    private async expireForTenant(tenantId: string): Promise<string[]> {
         const TTL_MIN = 5;
         const TTL_MAX = 10080;
         const rows = await this.db.query(
@@ -2272,7 +2335,8 @@ export class MobileOrderService {
               COALESCE(s.pending_reservation_ttl_minutes, 30) AS pending_reservation_ttl_minutes
          FROM mobile_orders o
          LEFT JOIN mobile_ordering_settings s ON s.tenant_id = o.tenant_id
-         WHERE o.status = 'Pending'`
+         WHERE o.status = 'Pending' AND o.tenant_id = $1`,
+            [tenantId]
         );
         const now = Date.now();
         const stale = (rows as any[]).filter((r) => {
@@ -2284,7 +2348,7 @@ export class MobileOrderService {
 
         const orderIds: string[] = [];
         for (const r of stale) {
-            const tenantId = String(r.tenant_id);
+            if (r.tenant_id !== tenantId) throw new Error('Reservation tenant mismatch');
             const orderId = String(r.id);
             try {
                 await this.updateOrderStatus(
@@ -2293,14 +2357,15 @@ export class MobileOrderService {
                     'Cancelled',
                     'system',
                     'system',
-                    'Reservation expired: pending order was not confirmed within the configured time.'
+                    'Reservation expired: pending order was not confirmed within the configured time.',
+                    'Pending'
                 );
                 orderIds.push(orderId);
             } catch (e) {
                 console.warn('[mobile] expireStalePendingReservations: skip order', orderId, e);
             }
         }
-        return { cancelled: orderIds.length, orderIds };
+        return orderIds;
     }
 }
 

@@ -1,3 +1,8 @@
+import {FinalInvoice} from '../components/FinalInvoice';
+import {documentReference} from '../../../server/shared/documentReference';
+import { getAuthTokenForShop } from '../services/mobileSession';
+import {reconfirm} from '../services/bridge'
+import {hybrid} from '../services/channel'
 import { useCallback, useEffect, useState } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
@@ -26,6 +31,7 @@ function formatCourierDeliveryStatus(ds: string | null | undefined): string {
     const map: Record<string, string> = {
         ASSIGNED: 'Assigned',
         PICKED: 'Picked up',
+        ARRIVED:'Rider has arrived',
         ON_THE_WAY: 'On the way',
         DELIVERED: 'Delivered',
     };
@@ -84,7 +90,11 @@ export default function OrderDetail() {
     /** Stage 10: server-sent events when order or courier status changes (PostgreSQL LISTEN; polling remains for live GPS). */
     useEffect(() => {
         if (!state.isLoggedIn || !id) return;
-        const token = localStorage.getItem('mobile_token');
+        if(hybrid()){
+            const timer=window.setInterval(()=>void loadOrder(),5000)
+            return ()=>clearInterval(timer)
+        }
+        const token = getAuthTokenForShop(state.shopSlug);
         if (!token) return;
 
         const base = getApiBaseUrl();
@@ -118,7 +128,7 @@ export default function OrderDetail() {
             order.payment_method !== 'SelfCollection' &&
             order.delivery_order_id &&
             order.status === 'OutForDelivery' &&
-            String(order.delivery_status || '').toUpperCase() !== 'DELIVERED';
+            !['DELIVERED', 'FAILED'].includes(String(order.delivery_status || '').toUpperCase());
         const ms = fastPoll ? 12_000 : 15_000;
         const t = window.setInterval(() => void loadOrder(), ms);
         return () => clearInterval(t);
@@ -137,7 +147,7 @@ export default function OrderDetail() {
         setCancelling(true);
         try {
             await customerApi.cancelOrder(id!);
-            showToast('Order cancelled');
+            showToast(hybrid()?'Cancellation requested':'Order cancelled');
             loadOrder();
         } catch (err: any) {
             showToast(err.message);
@@ -151,7 +161,7 @@ export default function OrderDetail() {
         const num = typeof p === 'string' ? parseFloat(p) : p;
         return `Rs. ${isNaN(num) ? '0' : num.toLocaleString()}`;
     };
-    const formatDate = (d: string) => new Date(d).toLocaleDateString('en-PK', {
+    const formatDate = (d: string) => !d || !Number.isFinite(Date.parse(d)) ? '' : new Date(d).toLocaleDateString('en-PK', {
         day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
     });
 
@@ -176,7 +186,8 @@ export default function OrderDetail() {
     }
 
     const isPickup = order.payment_method === 'SelfCollection';
-    const statusSteps = isPickup ? PICKUP_STEPS : DELIVERY_STEPS;
+    const failed = order.delivery_status === 'FAILED' && order.status !== 'Cancelled';
+    const statusSteps = isPickup ? PICKUP_STEPS : hybrid() ? DELIVERY_STEPS.filter(step=>step!=='Packed') : DELIVERY_STEPS;
     const currentStepIdx = statusSteps.indexOf(order.status);
 
     return (
@@ -191,13 +202,30 @@ export default function OrderDetail() {
                 </button>
                 <div>
                     <h1 style={{ fontSize: 18 }}>{order.order_number}</h1>
-                    <p style={{ fontSize: 12, color: 'var(--text-muted)' }}>{formatDate(order.created_at)}</p>
+                    <p style={{ fontSize: 12, color: 'var(--text-muted)' }}>{failed && hybrid() ? order.outcomeTime : formatDate(order.created_at)}</p>
                 </div>
                 <span className={`status-badge status-${order.status}`} style={{ marginLeft: 'auto' }}>
-                    {statusLabel(order.status, isPickup)}
+                    {failed ? (hybrid()?'Delivery unsuccessful':'Delivery failed') : statusLabel(order.status, isPickup)}
                 </span>
             </div>
 
+            {hybrid()&&order.status!=='Cancelled'&&<div className="card" style={{padding:16}}>
+                {order.requested?'Cancellation pending':order.state==='awaiting'?'Waiting for shop acceptance':order.state==='pending'?'Checking with the shop':order.state==='changed'?'Review changed prices':order.state==='review'?'Cancellation under review':''}
+                {order.state==='changed'&&!order.replacement&&<button className="btn btn-primary" onClick={async()=>{
+                    try{const next=await reconfirm(shopSlug!,order);if(next)navigate('/'+shopSlug+'/orders/'+next)}
+                    catch(e){showToast((e as Error).message)}
+                }}>Review revised order</button>}
+                {order.unsuccessfulReason && <p>{order.unsuccessfulReason}</p>}
+                {Number.isSafeInteger(order.collection) && <p>Collected {formatPrice(order.collection/100)}</p>}
+                {order.delivery_status&&<p>{order.dispatch?.stage==='authorized'?'Rider accepted':formatCourierDeliveryStatus(order.delivery_status)}</p>}
+                {order.code&&<p>Delivery code <b>{order.code}</b></p>}
+                {order.dispatch?.ticket?.challan&&<p>Challan <span tabIndex={0} title={order.dispatch.ticket.challan} aria-label={order.dispatch.ticket.challan}>{documentReference(order.dispatch.ticket.challan)}</span></p>}
+                {order.invoice&&<><p>Invoice <span tabIndex={0} title={order.invoice} aria-label={order.invoice}>{documentReference(order.invoice)}</span></p><p>{order.dispatch.ticket.businessDate}</p><FinalInvoice key={order.id} slug={shopSlug!} shopName={state.shopSlug===shopSlug ? state.shop?.company_name || state.shop?.name : undefined} id={order.id} number={order.invoice}/></>}
+            </div>}
+            {!hybrid() && (order.code || order.invoice_number) && <div className="card" style={{padding:16}} data-testid="cloud-delivery-proof">
+                {order.code && <p>Delivery code <b>{order.code}</b><br/><small>Give this code to the rider only when you receive your order.</small></p>}
+                {order.invoice_number && <p>Invoice <b>{order.invoice_number}</b></p>}
+            </div>}
             {!isPickup && order.estimated_delivery_at && (
                 <div style={{
                     background: 'linear-gradient(135deg, #ede9fe 0%, #e9d5ff 100%)',
@@ -214,7 +242,7 @@ export default function OrderDetail() {
             )}
 
             {/* Status Timeline */}
-            {order.status !== 'Cancelled' && (
+            {!failed && order.status !== 'Cancelled' && (
                 <div style={{
                     background: 'white', borderRadius: 'var(--radius-lg)',
                     border: '1px solid var(--border-light)', padding: 20, marginBottom: 16,
@@ -235,7 +263,7 @@ export default function OrderDetail() {
                                     </div>
                                     <div className="step-info">
                                         <h4>{statusLabel(step, isPickup)}</h4>
-                                        {(isActive || isCompleted) && order.status_history && (
+                                        {!hybrid() && (isActive || isCompleted) && order.status_history && (
                                             <p>{formatDate(order.status_history.find((h: any) => h.to_status === step)?.created_at || order.created_at)}</p>
                                         )}
                                     </div>
@@ -247,7 +275,7 @@ export default function OrderDetail() {
             )}
 
             {/* Stage 9: live courier — same data as shop POS (distance + map when coords exist) */}
-            {!isPickup && order.status === 'OutForDelivery' && (
+            {!failed && !isPickup && order.status === 'OutForDelivery' && (
                 <div style={{ marginBottom: 16 }}>
                     <Link
                         to={`/${shopSlug}/orders/${id}/track`}
@@ -259,7 +287,7 @@ export default function OrderDetail() {
                 </div>
             )}
 
-            {!isPickup && order.status !== 'Cancelled' && (
+            {(!hybrid() || ['authorized','transit'].includes(order.dispatch?.stage)) && !failed && !isPickup && order.status !== 'Cancelled' && (
                 <OrderChatPanel
                     orderId={order.id}
                     refreshToken={chatRevision}
@@ -268,7 +296,7 @@ export default function OrderDetail() {
                 />
             )}
 
-            {!isPickup && order.delivery_order_id && order.status !== 'Cancelled' && order.status !== 'Delivered' && (
+            {!failed && !isPickup && order.delivery_order_id && order.status !== 'Cancelled' && order.status !== 'Delivered' && (
                 <div style={{
                     background: 'linear-gradient(135deg, #ecfdf5 0%, #d1fae5 100%)',
                     borderRadius: 'var(--radius-lg)',
@@ -328,16 +356,18 @@ export default function OrderDetail() {
                 </div>
             )}
 
+            {hybrid() && !failed && order.outcomeTime && <p>Delivered · {order.outcomeTime}</p>}
             {/* Cancelled notice */}
             {order.status === 'Cancelled' && (
                 <div style={{
                     background: '#FEE2E2', borderRadius: 'var(--radius-lg)',
                     padding: 16, marginBottom: 16, color: '#991B1B',
                 }}>
-                    <div style={{ fontWeight: 700, marginBottom: 4 }}>Order Cancelled</div>
+                    <div style={{ fontWeight: 700, marginBottom: 4 }}>{order.cancellation || 'Order Cancelled'}</div>
                     {order.cancellation_reason && <p style={{ fontSize: 13 }}>{order.cancellation_reason}</p>}
                     <p style={{ fontSize: 12, marginTop: 4 }}>
-                        Cancelled by {order.cancelled_by || 'system'} on {formatDate(order.cancelled_at)}
+                        {order.cancelled_by && <>Cancelled by {order.cancelled_by} </>}
+                        {order.cancelled_at && Number.isFinite(Date.parse(order.cancelled_at)) && formatDate(order.cancelled_at)}
                     </p>
                 </div>
             )}
@@ -379,7 +409,7 @@ export default function OrderDetail() {
                         </span>
                     </div>
                     <div className="summary-row total">
-                        <span>Total</span><span>{formatPrice(parseFloat(order.grand_total))}</span>
+                        <span>{failed && hybrid() ? 'Order value' : 'Total'}</span><span>{formatPrice(parseFloat(order.grand_total))}</span>
                     </div>
                 </div>
             </div>
@@ -413,7 +443,7 @@ export default function OrderDetail() {
             </div>
 
             {/* Cancel button */}
-            {order.status === 'Pending' && (
+            {(hybrid()?['pending','awaiting','accepted'].includes(order.state)&&(!order.dispatch||['assigned','authorized'].includes(order.dispatch.stage)):order.status==='Pending')&&!order.requested && (
                 <button
                     className="btn btn-danger btn-full"
                     onClick={handleCancel}

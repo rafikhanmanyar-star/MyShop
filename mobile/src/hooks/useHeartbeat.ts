@@ -1,3 +1,4 @@
+import { getAuthTokenForShop } from '../services/mobileSession';
 import { useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
@@ -32,7 +33,7 @@ export function useHeartbeat() {
     useEffect(() => {
         if (!state.isLoggedIn) return;
 
-        const token = localStorage.getItem('mobile_token');
+        const token = getAuthTokenForShop(state.shopSlug);
         if (!token) return;
 
         const send = () => {

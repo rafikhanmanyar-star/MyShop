@@ -74,7 +74,7 @@ export default function RecipeDetail() {
                             tax_rate: Number(row.tax_rate) || 0,
                         }) as CartItem
                 );
-                dispatch({ type: 'MERGE_RECIPE_CART_ITEMS', lines });
+                dispatch({ type: 'MERGE_RECIPE_CART_ITEMS', lines: await (await import('../services/bridge')).publishedLines(shopSlug,lines) });
                 showToast(goCart ? 'Ingredients added — opening cart' : 'Ingredients added to cart');
                 if (goCart) navigate(`/${shopSlug}/cart`);
             } catch (e: any) {

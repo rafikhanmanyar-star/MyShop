@@ -1,11 +1,16 @@
+/**
+ * Purchases page body: the KPI row and the tab views (bills, orders, suppliers, payments, stock received),
+ * and the bill page for a new bill, a draft or a posted bill being corrected. The save / post / pay flows,
+ * their API calls and idempotency are those of the earlier procurement screen; only layout moved.
+ */
 import React, { useState, useEffect, useRef, useCallback, useMemo, useImperativeHandle, forwardRef } from 'react';
+import { canReachServer } from '../../../config/connectivity';
+import { useSaveBlocked } from '../../../components/shell/reachability';
 import { flushSync } from 'react-dom';
 import { accountingApi, procurementApi, procurementDemandApi, shopApi } from '../../../services/shopApi';
 import {
   filterPayFromChartAccounts,
   formatPayFromAccountLabel,
-  paymentMethodForPayFromAccount,
-  pickDefaultPayFromAccountId,
   type PayFromAccountOption,
 } from '../../../utils/payFromAccounts';
 import { notifyShopInventoryChanged } from '../../../utils/shopInventoryEvents';
@@ -14,26 +19,11 @@ import { getProcurementCache, getTenantId } from '../../../services/procurementO
 import { useAppContext } from '../../../context/AppContext';
 import { useInventory } from '../../../context/InventoryContext';
 import Button from '../../ui/Button';
+import EmptyState from '../../ui/EmptyState';
 import { CURRENCY } from '../../../constants';
-import {
-  Pencil,
-  Trash2,
-  Wallet,
-  Eye,
-  Share2,
-  Plus,
-  ChevronLeft,
-  ChevronRight,
-  ChevronUp,
-  ChevronDown,
-  Sparkles,
-  FolderTree,
-} from 'lucide-react';
 import {
   generatePurchaseOrderPdfBlob,
   sharePurchaseOrderPdfToWhatsApp,
-  openWhatsAppTextMessage,
-  normalizeWhatsAppPhone,
   type PurchaseOrderPdfInput,
 } from '../../../services/procurement/purchaseOrderPdf';
 import AddVendorModal from './AddVendorModal';
@@ -42,271 +32,57 @@ import { useClickOutside } from '../../../hooks/useClickOutside';
 import SupplierSelect, { type VendorOption } from './SupplierSelect';
 import ProductSearchInput, { type ProductOption } from './ProductSearchInput';
 import PurchaseItemRow, { type LineItem } from './PurchaseItemRow';
-import TotalSummaryCard from './TotalSummaryCard';
 import PaymentSelector, { type PaymentStatus } from './PaymentSelector';
 import { showProcurementToast } from './utils/showProcurementToast';
 import Modal from '../../ui/Modal';
-import { SupplierPaymentEditDialog, SupplierPaymentDeleteDialog } from './supplierPaymentRecordDialogs';
+import { SupplierPaymentEditDialog } from './supplierPaymentRecordDialogs';
+import CorrectionDialog from '../../corrections/CorrectionDialog';
+import { localYmd } from '../../../utils/localYmd';
+import { CORRECTIONS_CHANGED_EVENT } from '../../../services/correctionsApi';
+import { useSearchParams } from 'react-router-dom';
+import {
+  coalesceMoney,
+  defaultExpiryDate,
+  flushSkuPricesToProducts,
+  isoDateFromPurchaseApi,
+  newLineId,
+  normalizeList,
+  parseMoney,
+  procurementHttpErr,
+  purchaseBillCanPay,
+} from './billFormHelpers';
+import {
+  buildSupplierPaymentConfirmationMessage,
+  isUuidString,
+  openSupplierPaymentConfirmationWhatsApp,
+  resolveVendorWhatsAppPhone,
+} from './supplierWhatsApp';
+import { PurchasesKpis } from './purchasesUi';
+import { BILL_FILTERS, shortDate, type BillFilter } from './purchasesModel';
+import BillsListView from './BillsListView';
+import PaymentsListView from './PaymentsListView';
+import StockReceivedView from './StockReceivedView';
+import SuppliersSplitView, { type SupplierRow } from './SuppliersSplitView';
+import BillPage, { type BillPageMode } from './BillPage';
+import BillSidePanel from './BillSidePanel';
+import { BillLinesTable, BillMetaRow, BillNotices } from './BillPageParts';
+import InlineNewItemCard, { type NewItemFields } from './InlineNewItemCard';
+import QuickPayDialog, { isDrawerCashAccount, type QuickPayForm } from './QuickPayDialog';
+import { roleHasReportPermission } from '../../../lib/reportPermissions';
+import { useAuth } from '../../../context/AuthContext';
+import CashSourcePicker, { type CashSourceChoice } from '../../corrections/CashSourcePicker';
+import BillViewDialog from './BillViewDialog';
+import { readLocalBillDraft, useLocalBillDraft, type LocalBillDraft } from './useLocalBillDraft';
+import { generateSkuCode } from '../pos/sku-modal/utils';
 
-function newLineId(): string {
-  return typeof crypto !== 'undefined' && crypto.randomUUID
-    ? crypto.randomUUID()
-    : `ln-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
-}
-
-/** Money from API/UI (string, number, snake or camel); commas stripped; NaN → 0. */
-function parseMoney(value: unknown): number {
-  if (value === null || value === undefined || value === '') return 0;
-  const n = typeof value === 'number' ? value : parseFloat(String(value).replace(/,/g, ''));
-  return Number.isFinite(n) ? n : 0;
-}
-
-/**
- * Prefer a finite value from `primary` (e.g. inventory row); otherwise parseMoney(fallback).
- * Avoids losing catalog prices when stock payload has NaN or missing fields.
- */
-function coalesceMoney(primary: unknown, fallback: unknown): number {
-  if (primary !== null && primary !== undefined && primary !== '') {
-    const n = typeof primary === 'number' ? primary : parseFloat(String(primary).replace(/,/g, ''));
-    if (Number.isFinite(n)) return n;
-  }
-  return parseMoney(fallback);
-}
-
-/** Default expiry for new lines: same calendar day, one year ahead (YYYY-MM-DD). */
-function defaultExpiryDate(): string {
-  const d = new Date();
-  d.setFullYear(d.getFullYear() + 1);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
-}
-
-/** Normalize expiry from API (string, ISO datetime, or Date) without defaulting to today — used when loading existing bill lines */
-function isoDateFromPurchaseApi(value: unknown): string {
-  if (value == null || value === '') return '';
-  if (typeof value === 'string') {
-    const t = value.trim();
-    const ymd = t.match(/^(\d{4}-\d{2}-\d{2})/);
-    if (ymd) return ymd[1];
-    return '';
-  }
-  if (value instanceof Date && !Number.isNaN(value.valueOf())) {
-    const y = value.getFullYear();
-    const m = String(value.getMonth() + 1).padStart(2, '0');
-    const d = String(value.getDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
-  }
-  return '';
-}
-
-/** Push line cost/retail to shop_products (last line wins if the same SKU appears twice). */
-async function flushSkuPricesToProducts(items: LineItem[]): Promise<void> {
-  const seen = new Map<string, { unitCost: number; retailPrice: number }>();
-  for (const i of items) {
-    seen.set(i.productId, { unitCost: i.unitCost, retailPrice: i.retailPrice });
-  }
-  for (const [productId, prices] of seen) {
-    await shopApi.updateProduct(productId, {
-      cost_price: prices.unitCost,
-      retail_price: prices.retailPrice,
-    });
-  }
-}
-
-function normalizeList<T>(raw: unknown): T[] {
-  if (Array.isArray(raw)) return raw;
-  if (raw && typeof raw === 'object' && 'data' in raw && Array.isArray((raw as { data: T[] }).data)) return (raw as { data: T[] }).data;
-  return [];
-}
-
-/** Only posted bills with an outstanding balance can be paid from supplier payments. */
-function purchaseBillCanPay(b: { is_posted?: unknown; balance_due?: unknown }): boolean {
-  const posted = b.is_posted !== false && b.is_posted !== 0;
-  if (!posted) return false;
-  return (Number(b.balance_due) || 0) > 0;
-}
-
-/** Drafts stay editable; posted bills are editable only until any payment (or zero balance). */
-function purchaseBillCanEdit(b: {
-  is_posted?: unknown;
-  paid_amount?: unknown;
-  status?: unknown;
-  balance_due?: unknown;
-  total_amount?: unknown;
-}): boolean {
-  if (b.is_posted === false || b.is_posted === 0) return true;
-  const paid = Number(b.paid_amount) || 0;
-  if (paid > 0) return false;
-  const st = String(b.status ?? '').trim();
-  if (st === 'Paid' || st === 'Partial') return false;
-  const bal = Number(b.balance_due);
-  const tot = Number(b.total_amount);
-  if (!Number.isNaN(tot) && tot > 0 && !Number.isNaN(bal) && bal <= 0) return false;
-  return true;
-}
-
-/** fetch-based apiClient surfaces `{ error }`; legacy axios used `response.data.error`. */
-function procurementHttpErr(err: unknown, fallback: string): string {
-  const e = err as { error?: string; message?: string; response?: { data?: { error?: string } } };
-  return e?.error || e?.response?.data?.error || e?.message || fallback;
-}
-
-const BILL_LIST_PAGE_SIZE = 12;
-
-const LEDGER_DEFAULT_COL_WIDTHS = [140, 220, 112, 168, 120, 104, 168];
-
-const MIN_LEDGER_COL_WIDTH = 48;
-
-type LedgerSortColumn = 'reference' | 'vendor' | 'issueDate' | 'dueOrApplied' | 'amount' | 'status' | 'actions';
-
-type LedgerTypeFilter = 'all' | 'bills' | 'payments';
-
-const LEDGER_TABLE_COLUMNS: { key: LedgerSortColumn; label: string; headerAlign?: 'right' }[] = [
-  { key: 'reference', label: 'Reference' },
-  { key: 'vendor', label: 'Vendor' },
-  { key: 'issueDate', label: 'Issue / paid on' },
-  { key: 'dueOrApplied', label: 'Due / applied to' },
-  { key: 'amount', label: 'Amount', headerAlign: 'right' },
-  { key: 'status', label: 'Status' },
-  { key: 'actions', label: 'Actions', headerAlign: 'right' },
-];
-
-const ROW_AVATAR_COLORS = [
-  'bg-sky-100 text-sky-700',
-  'bg-indigo-100 text-indigo-600',
-  'bg-emerald-100 text-emerald-600',
-  'bg-amber-100 text-amber-700',
-  'bg-rose-100 text-rose-600',
-  'bg-cyan-100 text-cyan-700',
-  'bg-violet-100 text-violet-600',
-];
-
-function rowAvatarColor(id: string): string {
-  let hash = 0;
-  for (let i = 0; i < id.length; i++) hash = (hash * 31 + id.charCodeAt(i)) | 0;
-  return ROW_AVATAR_COLORS[Math.abs(hash) % ROW_AVATAR_COLORS.length];
-}
-
-function vendorInitialsFromName(name: string): string {
-  const parts = name.trim().split(/\s+/);
-  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
-  return name.slice(0, 2).toUpperCase();
-}
-
-function formatBillDateDisplay(ymd: string | undefined): string {
-  if (!ymd) return '—';
-  const t = String(ymd).trim().slice(0, 10);
-  const d = new Date(`${t}T12:00:00`);
-  if (Number.isNaN(d.getTime())) return t;
-  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-}
-
-type ProcurementRowStatus = 'PAID' | 'POSTED' | 'AWAITING';
-
-type PurchaseLedgerRow = { kind: 'bill'; item: any } | { kind: 'payment'; item: any };
-
-/** Numeric timestamp for reliable newest-first / oldest-first sorting. */
+/** Row sort helper for payments (newest first). */
 function rowDateSortTime(raw: unknown): number {
   if (raw == null || raw === '') return 0;
-  const d = new Date(String(raw));
-  const t = d.getTime();
+  const t = new Date(String(raw)).getTime();
   return Number.isNaN(t) ? 0 : t;
 }
 
-function rowCreatedSortTime(row: PurchaseLedgerRow): number {
-  const raw =
-    row.kind === 'bill'
-      ? row.item.created_at ?? row.item.createdAt ?? row.item.bill_date ?? row.item.billDate
-      : row.item.created_at ?? row.item.createdAt ?? row.item.payment_date ?? row.item.paymentDate;
-  return rowDateSortTime(raw);
-}
-
-const LEDGER_DATE_SORT_COLUMNS: LedgerSortColumn[] = ['issueDate', 'dueOrApplied'];
-
-function getProcurementRowStatus(b: { is_posted?: unknown; status?: unknown }): ProcurementRowStatus {
-  const posted = b.is_posted !== false && b.is_posted !== 0;
-  const st = String(b.status ?? '').trim();
-  if (!posted) return 'AWAITING';
-  if (st === 'Paid') return 'PAID';
-  if (st === 'Partial') return 'AWAITING';
-  return 'POSTED';
-}
-
-function ledgerRowSortValues(
-  row: PurchaseLedgerRow,
-  vendorById: Map<string, VendorOption>
-): Record<LedgerSortColumn, string | number> {
-  if (row.kind === 'bill') {
-    const b = row.item;
-    const sid = String(b.supplier_id ?? b.supplierId ?? '');
-    const v = sid ? vendorById.get(sid) : undefined;
-    const vendorTitle = String(v?.company_name || v?.companyName || b.supplier_name || '—').trim();
-    const billNum = String(b.bill_number ?? b.billNumber ?? '').toLowerCase();
-    return {
-      reference: billNum || String(b.id ?? ''),
-      vendor: vendorTitle.toLowerCase(),
-      issueDate: rowDateSortTime(b.bill_date ?? b.billDate),
-      dueOrApplied: rowDateSortTime(b.due_date ?? b.dueDate),
-      amount: Number(b.total_amount ?? b.totalAmount ?? 0),
-      status: getProcurementRowStatus(b),
-      actions: `bill:${String(b.id ?? '')}`,
-    };
-  }
-  const p = row.item;
-  const psid = String(p.supplier_id ?? '');
-  const pv = psid ? vendorById.get(psid) : undefined;
-  const pVendorTitle = String(pv?.company_name || pv?.companyName || p.supplier_name || '—').trim();
-  const refLabel = (String(p.reference ?? '').trim() || String(p.id ?? '').slice(0, 10)).toLowerCase();
-  return {
-    reference: refLabel,
-    vendor: pVendorTitle.toLowerCase(),
-    issueDate: rowDateSortTime(p.payment_date ?? p.paymentDate),
-    dueOrApplied: String(p.allocated_bill_numbers ?? '').toLowerCase(),
-    amount: Number(p.amount) || 0,
-    status: 'payment',
-    actions: `payment:${String(p.id ?? '')}`,
-  };
-}
-
-function compareLedgerRows(
-  a: PurchaseLedgerRow,
-  b: PurchaseLedgerRow,
-  col: LedgerSortColumn,
-  dir: 'asc' | 'desc',
-  vendorById: Map<string, VendorOption>
-): number {
-  const va = ledgerRowSortValues(a, vendorById);
-  const vb = ledgerRowSortValues(b, vendorById);
-  const mult = dir === 'asc' ? 1 : -1;
-  const av = va[col];
-  const bv = vb[col];
-  let cmp = 0;
-  if (typeof av === 'number' && typeof bv === 'number') {
-    cmp = av === bv ? 0 : av < bv ? -1 : 1;
-  } else {
-    cmp = String(av).localeCompare(String(bv), undefined, { sensitivity: 'base', numeric: true });
-  }
-  if (cmp !== 0) return cmp * mult;
-  const ta = rowCreatedSortTime(a);
-  const tb = rowCreatedSortTime(b);
-  if (ta !== tb) return (ta < tb ? -1 : 1) * mult;
-  const ida = String(a.kind === 'bill' ? a.item.id : a.item.id);
-  const idb = String(b.kind === 'bill' ? b.item.id : b.item.id);
-  return ida.localeCompare(idb) * mult;
-}
-
-/** Days overdue if due date is before today and there is an outstanding balance. */
-function overdueDaysIfAny(dueYmd: string | undefined, balanceDue: number): number | null {
-  if (!dueYmd || !(balanceDue > 0)) return null;
-  const t = String(dueYmd).trim().slice(0, 10);
-  const due = new Date(`${t}T12:00:00`);
-  const today = new Date();
-  today.setHours(12, 0, 0, 0);
-  const diff = Math.floor((today.getTime() - due.getTime()) / (24 * 60 * 60 * 1000));
-  return diff > 0 ? diff : null;
-}
+export type PurchasesTab = 'bills' | 'orders' | 'suppliers' | 'payments' | 'received';
 
 export interface PurchaseBillsSectionHandle {
   openNewPurchaseBill: () => void;
@@ -328,111 +104,25 @@ type QuickPayShareInfo = {
   notes: string;
 };
 
-/** Match UUID-shaped strings so we don't put internal DB ids in vendor-facing WhatsApp text. */
-function isUuidString(s: string): boolean {
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s.trim());
+interface PurchaseBillsSectionProps {
+  /** Which tab view to show under the KPI row (default: bills). */
+  tab?: PurchasesTab;
+  onTabChange?: (t: PurchasesTab) => void;
+  /** The bill page replaces the tabs while open. */
+  onBillPageChange?: (open: boolean) => void;
+  /** Suppliers "Edit": the supplier details screen. */
+  onEditSuppliers?: () => void;
 }
-
-function paymentConfirmationDisplayDate(ymd: string): string {
-  const t = String(ymd ?? '').trim().slice(0, 10);
-  if (!t) return '—';
-  const d = new Date(`${t}T12:00:00`);
-  if (Number.isNaN(d.getTime())) return t;
-  return d.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
-}
-
-/** Mobile / WhatsApp from vendor master row (Shop → vendors API). */
-function vendorRecordContactPhone(raw: Record<string, unknown> | undefined | null): string | undefined {
-  if (!raw || typeof raw !== 'object') return undefined;
-  const keys = ['contact_no', 'contactNo', 'phone', 'mobile', 'whatsapp', 'whatsapp_no', 'whatsappNo'] as const;
-  for (const k of keys) {
-    const val = raw[k];
-    if (typeof val === 'string' && val.trim()) return val.trim();
-  }
-  return undefined;
-}
-
-function resolveVendorWhatsAppPhone(supplierId: string, vendorsFromApi: any[]): string | undefined {
-  if (!supplierId) return undefined;
-  const row = vendorsFromApi.find((x: any) => String(x?.id) === supplierId);
-  return vendorRecordContactPhone(row as Record<string, unknown>);
-}
-
-/**
- * Pre-written confirmation sent to the vendor’s configured WhatsApp / mobile number.
- */
-function buildSupplierPaymentConfirmationMessage(opts: {
-  vendorName: string;
-  currency: string;
-  amount: number;
-  paymentDateYmd: string;
-  paymentMethod: string;
-  bankLabel?: string;
-  reference?: string;
-  appliedToBills?: string;
-  notes?: string;
-  shopName?: string;
-  pendingOfflineNote?: boolean;
-  localSyncRef?: string;
-  externalPaymentRef?: string;
-}): string {
-  const vendor = String(opts.vendorName || 'Supplier').trim();
-  const amountStr = opts.amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  const dateStr = paymentConfirmationDisplayDate(opts.paymentDateYmd);
-  const methodLine = `${opts.paymentMethod}${opts.bankLabel ? ` — ${opts.bankLabel}` : ''}`.trim();
-
-  const lines: string[] = [
-    '*Payment confirmation*',
-    '',
-    `Dear ${vendor},`,
-    '',
-    'We confirm the following supplier payment has been recorded on our side:',
-    '',
-    `• Amount: ${opts.currency} ${amountStr}`,
-    `• Payment date: ${dateStr}`,
-    `• Method: ${methodLine || '—'}`,
-  ];
-
-  if (opts.reference?.trim()) lines.push(`• Our reference: ${opts.reference.trim()}`);
-  if (opts.appliedToBills?.trim()) lines.push(`• Applied to: ${opts.appliedToBills.trim()}`);
-  if (opts.notes?.trim()) lines.push(`• Notes: ${opts.notes.trim()}`);
-  if (opts.externalPaymentRef?.trim()) lines.push(`• Payment ref: ${opts.externalPaymentRef.trim()}`);
-
-  lines.push('', 'Please let us know if this does not match your records.');
-
-  const shop = String(opts.shopName ?? '').trim();
-  lines.push('', shop ? `Kind regards,\n${shop}` : 'Kind regards');
-
-  if (opts.pendingOfflineNote) {
-    lines.push(
-      '',
-      '_Note: This payment was saved on our device first; if you do not see it in your system yet, it should appear once our records have fully synced._'
-    );
-  }
-  if (opts.localSyncRef?.trim()) {
-    lines.push('', `Pending sync ref: ${opts.localSyncRef.trim()}`);
-  }
-
-  return lines.join('\n');
-}
-
-function openSupplierPaymentConfirmationWhatsApp(message: string, phoneRaw: string | undefined): void {
-  if (!normalizeWhatsAppPhone(phoneRaw)) {
-    showProcurementToast(
-      'This vendor has no valid mobile or WhatsApp number on file. Add one in the vendor directory, then try again.',
-      'error'
-    );
-    return;
-  }
-  openWhatsAppTextMessage(message, phoneRaw);
-}
-
-interface PurchaseBillsSectionProps {}
 
 const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBillsSectionProps>(
-  function PurchaseBillsSection(_props, ref) {
+  function PurchaseBillsSection({ tab = 'bills', onTabChange, onBillPageChange, onEditSuppliers }, ref) {
     const { state: appState, dispatch: appDispatch } = useAppContext();
     const inventory = useInventory();
+    const [receiptSite,setReceiptSite]=useState('');
+    const sites=(inventory.warehouses||[]).filter(w=>!w.isVirtual)
+    const destination=sites.length===1?sites[0].id:sites.find(w=>w.id===receiptSite)?.id;
+    const saveBlocked = useSaveBlocked();
+    const { user } = useAuth();
     const [bills, setBills] = useState<any[]>([]);
     const [vendorsFromApi, setVendorsFromApi] = useState<any[]>([]);
     const [bankAccounts, setBankAccounts] = useState<any[]>([]);
@@ -443,7 +133,7 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
     const [form, setForm] = useState({
       supplierId: '',
       billNumber: `PB-${Date.now()}`,
-      billDate: new Date().toISOString().slice(0, 10),
+      billDate: localYmd(new Date().toISOString()),
       dueDate: '',
       items: [] as LineItem[],
       paymentStatus: 'Credit' as PaymentStatus,
@@ -466,7 +156,6 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
     const [editBillId, setEditBillId] = useState<string | null>(null);
     const [editingIsDraft, setEditingIsDraft] = useState(false);
     const [deleteConfirmBillId, setDeleteConfirmBillId] = useState<string | null>(null);
-    const [billListPage, setBillListPage] = useState(1);
     const [viewingBillId, setViewingBillId] = useState<string | null>(null);
     const [viewingBillDetail, setViewingBillDetail] = useState<any | null>(null);
     const [viewBillLoading, setViewBillLoading] = useState(false);
@@ -477,15 +166,33 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
     const [formErrors, setFormErrors] = useState<{ supplier?: string; items?: string }>({});
     const [supplierPayments, setSupplierPayments] = useState<any[]>([]);
     const [selectedVendorFilterId, setSelectedVendorFilterId] = useState<string | null>(null);
-    const [vendorTreeSearch, setVendorTreeSearch] = useState('');
-    const [vendorTreeSort, setVendorTreeSort] = useState<{ col: 'name' | 'ap'; dir: 'asc' | 'desc' }>({
-      col: 'name',
-      dir: 'asc',
-    });
+    /** "12*" in the scan bar: quantity for the next item added. */
+    const [qtyPrefix, setQtyPrefix] = useState<number | null>(null);
+    const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
+    /** Unknown barcode / name typed in the scan bar: shows the inline new-item card. */
+    const [newItemQuery, setNewItemQuery] = useState<string | null>(null);
+    const [restoreDraft, setRestoreDraft] = useState<LocalBillDraft<any> | null>(null);
     const [editSupplierPaymentId, setEditSupplierPaymentId] = useState<string | null>(null);
-    const [deleteSupplierPaymentId, setDeleteSupplierPaymentId] = useState<string | null>(null);
+    // WP-17: posted bills and payments are corrected (reverse, or edit = reversal + corrected entry).
+    const [correction, setCorrection] = useState<{
+      entity: 'purchase_bill' | 'supplier_payment';
+      id: string;
+      action: 'edit' | 'reverse';
+      edited?: unknown;
+      reason?: string;
+    } | null>(null);
+    const correctionReasonRef = useRef<{ id: string; reason: string } | null>(null);
+    const [searchParams, setSearchParams] = useSearchParams();
+    const billFilter = BILL_FILTERS.find(f => f.id === searchParams.get('bills'))?.id ?? 'all';
+    const setBillFilter = (filter: BillFilter) => {
+      const next = new URLSearchParams(searchParams);
+      if (filter === 'all') next.delete('bills');
+      else next.set('bills', filter);
+      setSearchParams(next, { replace: true });
+    };
     const [quickPayBill, setQuickPayBill] = useState<any | null>(null);
-    const [quickPayForm, setQuickPayForm] = useState({
+    const [billCashSource, setBillCashSource] = useState<CashSourceChoice>(null);
+    const [quickPayForm, setQuickPayForm] = useState<QuickPayForm>({
       amount: 0,
       paymentDate: '',
       chartAccountId: '',
@@ -496,14 +203,6 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
     const [autoBillMode, setAutoBillMode] = useState(false);
     const [autoBillCoverDays, setAutoBillCoverDays] = useState(10);
     const [autoBillLoading, setAutoBillLoading] = useState(false);
-    const [ledgerTypeFilter, setLedgerTypeFilter] = useState<LedgerTypeFilter>('all');
-    const [ledgerSort, setLedgerSort] = useState<{ col: LedgerSortColumn; dir: 'asc' | 'desc' }>({
-      col: 'issueDate',
-      dir: 'desc',
-    });
-    const [ledgerColWidths, setLedgerColWidths] = useState<number[]>(() => [...LEDGER_DEFAULT_COL_WIDTHS]);
-    const ledgerColWidthsRef = useRef(ledgerColWidths);
-    ledgerColWidthsRef.current = ledgerColWidths;
 
     const vendors: VendorOption[] = (vendorsFromApi.length > 0 ? vendorsFromApi : appState.vendors || []) as VendorOption[];
 
@@ -519,7 +218,8 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
       const linkedChartIds = bankAccounts
         .map((b: { chart_account_id?: string; chartAccountId?: string }) => b.chart_account_id ?? b.chartAccountId)
         .filter(Boolean) as string[];
-      return filterPayFromChartAccounts(chartAccountsRaw, linkedChartIds);
+      return filterPayFromChartAccounts(chartAccountsRaw, linkedChartIds).filter(a=>
+        !!a.funding_id && bankAccounts.some((b:any)=>b.id===a.funding_id && b.chart_account_id===a.id && b.account_type===a.funding_type));
     }, [chartAccountsRaw, bankAccounts]);
 
     const payFromAccountById = useMemo(() => {
@@ -540,151 +240,87 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
       });
     }, [bills]);
 
-    const accountsPayableByVendorId = useMemo(() => {
-      const m = new Map<string, number>();
-      for (const b of bills) {
-        const sid = String(b.supplier_id ?? b.supplierId ?? '');
-        if (!sid) continue;
-        const bal = Number(b.balance_due) || 0;
-        if (bal <= 0) continue;
-        m.set(sid, (m.get(sid) || 0) + bal);
-      }
-      return m;
-    }, [bills]);
+    const supplierNameOf = useCallback(
+      (row: any): string => {
+        const sid = String(row?.supplier_id ?? row?.supplierId ?? '');
+        const v = sid ? vendorById.get(sid) : undefined;
+        return String(v?.company_name || v?.companyName || row?.supplier_name || v?.name || '—').trim();
+      },
+      [vendorById]
+    );
 
-    const vendorTreeEntries = useMemo(() => {
-      return [...vendors]
-        .filter((v) => v?.id)
-        .map((v) => ({
-          id: v.id as string,
-          name: String(v.name || v.company_name || v.companyName || 'Vendor').trim() || 'Vendor',
-          ap: accountsPayableByVendorId.get(v.id as string) || 0,
-        }));
-    }, [vendors, accountsPayableByVendorId]);
+    const supplierRows: SupplierRow[] = useMemo(
+      () =>
+        vendors
+          .filter((v) => v?.id)
+          .map((v) => {
+            const raw = vendorsFromApi.find((x: any) => x?.id === v.id) as any;
+            return {
+              id: v.id,
+              name: String(v.name || v.company_name || v.companyName || 'Supplier').trim() || 'Supplier',
+              company: String(v.company_name ?? v.companyName ?? '').trim() || undefined,
+              contact: String(raw?.contact_no ?? raw?.contactNo ?? (v as any).contactNo ?? '').trim() || undefined,
+            };
+          }),
+      [vendors, vendorsFromApi]
+    );
 
-    const filteredVendorTreeEntries = useMemo(() => {
-      const q = vendorTreeSearch.trim().toLowerCase();
-      if (!q) return vendorTreeEntries;
-      return vendorTreeEntries.filter((e) => e.name.toLowerCase().includes(q));
-    }, [vendorTreeEntries, vendorTreeSearch]);
+    const sortedPayments = useMemo(
+      () =>
+        [...supplierPayments].sort(
+          (a, b) => rowDateSortTime(b.payment_date ?? b.paymentDate) - rowDateSortTime(a.payment_date ?? a.paymentDate)
+        ),
+      [supplierPayments]
+    );
 
-    const displayedVendorTreeEntries = useMemo(() => {
-      const rows = [...filteredVendorTreeEntries];
-      const mult = vendorTreeSort.dir === 'asc' ? 1 : -1;
-      rows.sort((a, b) => {
-        if (vendorTreeSort.col === 'name') {
-          const cmp = a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true });
-          if (cmp !== 0) return cmp * mult;
-          return (a.ap === b.ap ? 0 : a.ap < b.ap ? -1 : 1) * mult;
+    const paymentAccountLabel = useCallback(
+      (p: any): string | undefined => {
+        const payMethod = String(p.payment_method ?? '').trim();
+        const chartPayId = String(p.payment_chart_account_id ?? p.paymentChartAccountId ?? '').trim();
+        if (chartPayId) {
+          return formatPayFromAccountLabel(
+            payFromAccountById.get(chartPayId) ?? {
+              id: chartPayId,
+              name: String(p.payment_chart_account_name ?? p.paymentChartAccountName ?? 'Account'),
+              code: p.payment_chart_account_code ?? p.paymentChartAccountCode,
+            }
+          );
         }
-        const cmpAp = a.ap === b.ap ? 0 : a.ap < b.ap ? -1 : 1;
-        if (cmpAp !== 0) return cmpAp * mult;
-        return a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true }) * mult;
-      });
-      return rows;
-    }, [filteredVendorTreeEntries, vendorTreeSort]);
+        if (payMethod === 'Bank') return bankAccounts.find((x) => x.id === (p.bank_account_id ?? p.bankAccountId))?.name;
+        if (payMethod === 'Cash') return 'Cash';
+        return undefined;
+      },
+      [payFromAccountById, bankAccounts]
+    );
 
-    const toggleVendorTreeSort = useCallback((col: 'name' | 'ap') => {
-      setVendorTreeSort((s) => (s.col === col ? { col, dir: s.dir === 'asc' ? 'desc' : 'asc' } : { col, dir: 'asc' }));
-    }, []);
-
-    const ledgerRowsMerged = useMemo(() => {
-      const sid = selectedVendorFilterId;
-      const rows: PurchaseLedgerRow[] = [];
-      for (const b of sortedBills) {
-        if (sid && String(b.supplier_id ?? b.supplierId ?? '') !== sid) continue;
-        rows.push({ kind: 'bill', item: b });
-      }
-      for (const p of supplierPayments) {
-        if (sid && String(p.supplier_id ?? '') !== sid) continue;
-        rows.push({ kind: 'payment', item: p });
-      }
-      return rows;
-    }, [sortedBills, supplierPayments, selectedVendorFilterId]);
-
-    const filteredSortedLedgerRows = useMemo(() => {
-      let rows = ledgerRowsMerged;
-      if (ledgerTypeFilter === 'bills') rows = rows.filter((r) => r.kind === 'bill');
-      else if (ledgerTypeFilter === 'payments') rows = rows.filter((r) => r.kind === 'payment');
-      return [...rows].sort((a, b) => compareLedgerRows(a, b, ledgerSort.col, ledgerSort.dir, vendorById));
-    }, [ledgerRowsMerged, ledgerTypeFilter, ledgerSort, vendorById]);
-
-    const toggleLedgerSort = useCallback((col: LedgerSortColumn) => {
-      setLedgerSort((s) => {
-        if (s.col === col) return { col, dir: s.dir === 'asc' ? 'desc' : 'asc' };
-        return { col, dir: LEDGER_DATE_SORT_COLUMNS.includes(col) ? 'desc' : 'asc' };
-      });
-      setBillListPage(1);
-    }, []);
-
-    const beginLedgerColumnResize = useCallback((colIndex: number, e: React.MouseEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const startX = e.clientX;
-      const snapshot = [...ledgerColWidthsRef.current];
-      const onMove = (ev: MouseEvent) => {
-        const dx = ev.clientX - startX;
-        const next = [...snapshot];
-        next[colIndex] = Math.max(MIN_LEDGER_COL_WIDTH, snapshot[colIndex] + dx);
-        setLedgerColWidths(next);
-      };
-      const onUp = () => {
-        document.removeEventListener('mousemove', onMove);
-        document.removeEventListener('mouseup', onUp);
-      };
-      document.addEventListener('mousemove', onMove);
-      document.addEventListener('mouseup', onUp);
-    }, []);
-
-    const ledgerPaginationEnabled = selectedVendorFilterId == null;
-    const billTotalPages = ledgerPaginationEnabled
-      ? Math.max(1, Math.ceil(filteredSortedLedgerRows.length / BILL_LIST_PAGE_SIZE))
-      : 1;
-    const billSafePage = ledgerPaginationEnabled ? Math.min(billListPage, billTotalPages) : 1;
-    const displayLedgerRows = ledgerPaginationEnabled
-      ? filteredSortedLedgerRows.slice((billSafePage - 1) * BILL_LIST_PAGE_SIZE, billSafePage * BILL_LIST_PAGE_SIZE)
-      : filteredSortedLedgerRows;
-
-    const selectedVendorLedgerSummary = useMemo(() => {
-      if (!selectedVendorFilterId) return null;
-      let billCount = 0;
-      let billsTotalGross = 0;
-      let billsBalanceDue = 0;
-      let paymentCount = 0;
-      let paymentsTotal = 0;
-      for (const r of ledgerRowsMerged) {
-        if (r.kind === 'bill') {
-          billCount += 1;
-          const b = r.item;
-          billsTotalGross += Number(b.total_amount ?? b.totalAmount ?? 0) || 0;
-          billsBalanceDue += Number(b.balance_due) || 0;
-        } else {
-          paymentCount += 1;
-          paymentsTotal += Number(r.item.amount) || 0;
-        }
-      }
-      const vo = vendorById.get(selectedVendorFilterId);
-      const vendorLabel = String(vo?.company_name || vo?.companyName || vo?.name || 'Vendor').trim() || 'Vendor';
-      return {
-        vendorLabel,
-        billCount,
-        billsTotalGross,
-        billsBalanceDue,
-        paymentCount,
-        paymentsTotal,
-      };
-    }, [selectedVendorFilterId, ledgerRowsMerged, vendorById]);
-
-    const ledgerEmptyMessage =
-      ledgerRowsMerged.length === 0
-        ? selectedVendorFilterId
-          ? 'No bills or payments for this vendor'
-          : 'No purchase bills or supplier payments yet'
-        : 'No rows match this filter. Try All transactions.';
-
-    useEffect(() => {
-      setBillListPage(1);
-    }, [selectedVendorFilterId, bills.length, supplierPayments.length, ledgerTypeFilter, ledgerSort.col, ledgerSort.dir]);
+    /** WhatsApp confirmation for a listed payment (same message as before). */
+    const sendPaymentConfirmation = useCallback(
+      (p: any) => {
+        const psid = String(p.supplier_id ?? '');
+        const pidStr = p.id != null ? String(p.id).trim() : '';
+        const refTrim = String(p.reference ?? '').trim();
+        const allocBills = String(p.allocated_bill_numbers ?? '').trim();
+        const payNotes = String(p.notes ?? '').trim();
+        const payMethod = String(p.payment_method ?? '').trim();
+        openSupplierPaymentConfirmationWhatsApp(
+          buildSupplierPaymentConfirmationMessage({
+            vendorName: supplierNameOf(p) || String(p.supplier_name ?? 'Supplier').trim(),
+            currency: CURRENCY,
+            amount: Number(p.amount) || 0,
+            paymentDateYmd: localYmd(p.payment_date ?? p.paymentDate),
+            paymentMethod: payMethod || '—',
+            bankLabel: paymentAccountLabel(p),
+            reference: refTrim || undefined,
+            appliedToBills: allocBills ? `Bill(s): ${allocBills}` : undefined,
+            notes: payNotes || undefined,
+            shopName: receiptShop.name,
+            externalPaymentRef: pidStr && !isUuidString(pidStr) && pidStr !== refTrim ? pidStr : undefined,
+          }),
+          resolveVendorWhatsAppPhone(psid, vendorsFromApi)
+        );
+      },
+      [supplierNameOf, paymentAccountLabel, receiptShop.name, vendorsFromApi]
+    );
 
     const selectedVendor = vendors.find((v) => v.id === form.supplierId);
     const vendorDisplayName = selectedVendor
@@ -724,7 +360,7 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
     const loadBillsAndFormData = useCallback(() => {
       setLoadingData(true);
       const tenantId = getTenantId();
-      const isOnline = typeof navigator !== 'undefined' && navigator.onLine;
+      const isOnline = canReachServer();
 
       if (isOnline && tenantId) {
         Promise.all([
@@ -733,7 +369,7 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
           shopApi.getVendors(),
           shopApi.getWarehouses(),
           shopApi.getBankAccounts(),
-          accountingApi.getAccounts(),
+          accountingApi.getPayFromAccounts(),
         ])
           .then(([b, pay, v, w, ba, coa]) => {
             const billList = normalizeList(b);
@@ -800,7 +436,7 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
           shopApi.getVendors(),
           shopApi.getWarehouses(),
           shopApi.getBankAccounts(),
-          accountingApi.getAccounts(),
+          accountingApi.getPayFromAccounts(),
         ])
           .then(([v, w, ba, coa]) => {
             setVendorsFromApi(normalizeList(v));
@@ -820,13 +456,13 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
         const bal = Number(b.balance_due) || 0;
         if (bal <= 0) return;
         const billDate =
-          String(b.bill_date ?? b.billDate ?? '').slice(0, 10) || new Date().toISOString().slice(0, 10);
+          localYmd(b.bill_date ?? b.billDate) || localYmd(new Date().toISOString());
         setQuickPayBill(b);
         setQuickPaySuccess(null);
         setQuickPayForm({
           amount: Math.round(bal * 100) / 100,
           paymentDate: billDate,
-          chartAccountId: pickDefaultPayFromAccountId(payFromAccounts),
+          chartAccountId: '',
           notes: '',
         });
       },
@@ -863,8 +499,12 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
         vopt?.company_name || vopt?.companyName || quickPayBill.supplier_name || vopt?.name || 'Supplier'
       ).trim();
       const payAcc = payFromAccountById.get(quickPayForm.chartAccountId);
+      if (!payAcc || !quickPayForm.paymentDate || (!isDrawerCashAccount(payAcc) && quickPayForm.cashSource)) {
+        showProcurementToast('Confirm the payment date and select an available funding source again.', 'error');
+        return;
+      }
       const bankLabel = payAcc != null ? formatPayFromAccountLabel(payAcc) : undefined;
-      const paymentMethod = paymentMethodForPayFromAccount(payAcc?.code);
+      const paymentMethod = payAcc?.funding_type==='Cash'?'Cash' as const:'Bank' as const;
 
       setQuickPayPaying(true);
       try {
@@ -873,10 +513,13 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
           amount: amt,
           paymentMethod,
           chartAccountId: quickPayForm.chartAccountId,
+          bankAccountId: payAcc.funding_id,
           paymentDate: quickPayForm.paymentDate,
           reference,
           notes: quickPayForm.notes.trim() || undefined,
           allocations: [{ purchaseBillId: quickPayBill.id, amount: amt }],
+          // WP-21-D7: cash from the drawer's account goes through a drawer or the safe the payer names (the server checks).
+          ...(quickPayForm.cashSource ? { cashSource: quickPayForm.cashSource } : {}),
         };
         const result = await recordSupplierPaymentOfflineFirst(payload);
         const body = result.result as { id?: string } | undefined;
@@ -949,12 +592,9 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
         .catch(() => {});
     }, []);
 
-    const refreshItemsRef = useRef(inventory?.refreshItems);
-    refreshItemsRef.current = inventory?.refreshItems;
-
+    // The shared catalog (InventoryContext, also used by POS) reloads itself on this event, bypassing the refresh throttle.
     const syncInventoryAfterStockChange = useCallback(() => {
       notifyShopInventoryChanged({ source: 'procurement' });
-      void refreshItemsRef.current?.();
     }, []);
 
     const commitSkuPrices = useCallback(async (productId: string, unitCost: number, retailPrice: number) => {
@@ -1131,41 +771,107 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
       }
     }, [form.paymentStatus, totalAmount]);
 
-    useEffect(() => {
-      if (
-        (form.paymentStatus === 'Paid' || form.paymentStatus === 'Partial') &&
-        !form.chartAccountId &&
-        payFromAccounts.length > 0
-      ) {
-        setForm((f) => ({ ...f, chartAccountId: pickDefaultPayFromAccountId(payFromAccounts) }));
-      }
-    }, [form.paymentStatus, form.chartAccountId, payFromAccounts]);
+    // Funding must be explicitly selected, including when a draft reopens.
 
-    const addItem = (p: ProductOption) => {
+    const addItem = (p: ProductOption, isNew = false) => {
       const unitCost =
         parseMoney(p.cost_price ?? p.costPrice) ||
         parseMoney((p as ProductOption & { average_cost?: unknown }).average_cost);
       const retailPrice = parseMoney(p.retail_price ?? p.retailPrice);
-      setForm((f) => ({
-        ...f,
-        items: [
-          ...f.items,
-          {
-            lineId: newLineId(),
-            productId: p.id,
-            quantity: 1,
-            unitCost,
-            retailPrice,
-            taxAmount: 0,
-            subtotal: unitCost,
-            expiryDate: defaultExpiryDate(),
-            expiryHighlight: true,
-            batchNo: '',
-          },
-        ],
-      }));
-      showProcurementToast('Product added', 'success');
+      const qty = qtyPrefix ?? 1;
+      // Scanning the same item again adds to its line (the prototype's "scan again = +1").
+      const last = form.items[form.items.length - 1];
+      const bump = last && last.productId === p.id ? last.lineId : null;
+      const lineId = bump ?? newLineId();
+      setForm((f) => {
+        if (bump && f.items.some((i) => i.lineId === bump)) {
+          return {
+            ...f,
+            items: f.items.map((i) => (i.lineId === bump ? { ...i, quantity: i.quantity + qty, subtotal: (i.quantity + qty) * i.unitCost } : i)),
+          };
+        }
+        return {
+          ...f,
+          items: [
+            ...f.items,
+            {
+              lineId,
+              productId: p.id,
+              quantity: qty,
+              unitCost,
+              retailPrice,
+              taxAmount: 0,
+              subtotal: qty * unitCost,
+              expiryDate: defaultExpiryDate(),
+              expiryHighlight: true,
+              batchNo: '',
+              isNew,
+            },
+          ],
+        };
+      });
+      setSelectedLineId(lineId);
+      setQtyPrefix(null);
+      if (formErrors.items) setFormErrors((e) => ({ ...e, items: undefined }));
+      showProcurementToast(`${p.name} added`, 'success');
       setProductSearch('');
+    };
+
+    /** Inline new-item card: create the item (same path as the item dialog) and put it on the bill. */
+    const createItemFromBill = async (f: NewItemFields) => {
+      if (!inventory?.addItem) {
+        setNewItemQuery(null);
+        setShowAddSkuModal(true);
+        return;
+      }
+      const created = await inventory.addItem({
+        id: '',
+        sku: generateSkuCode(f.name),
+        barcode: f.barcode,
+        name: f.name,
+        category: f.categoryId ?? 'General',
+        subcategoryId: f.subcategoryId ?? undefined,
+        unit: 'pcs',
+        costPrice: f.unitCost,
+        retailPrice: f.retailPrice,
+        taxRate: 0,
+        reorderPoint: f.reorderPoint,
+        onHand: 0,
+        available: 0,
+        reserved: 0,
+        inTransit: 0,
+        damaged: 0,
+        warehouseStock: {},
+      } as any);
+      setNewItemQuery(null);
+      const option: ProductOption = {
+        id: created.id,
+        name: created.name,
+        sku: created.sku,
+        barcode: created.barcode,
+        cost_price: f.unitCost,
+        costPrice: f.unitCost,
+        retail_price: f.retailPrice,
+        retailPrice: f.retailPrice,
+      };
+      // Known to this bill right away (a re-scan finds it), before the shared catalog reloads.
+      setCatalogProducts((list) => (list.some((x) => x.id === option.id) ? list : [...list, option]));
+      addItem(option, true);
+      requestAnimationFrame(() => procurementProductSearchInputRef.current?.focus());
+    };
+
+    const onLineKey = (key: 'up' | 'down' | 'delete') => {
+      const ids = form.items.map((i) => i.lineId);
+      if (!ids.length) return;
+      const at = selectedLineId ? ids.indexOf(selectedLineId) : -1;
+      if (key === 'delete') {
+        if (at < 0) return;
+        removeItem(ids[at]);
+        setSelectedLineId(ids[at + 1] ?? ids[at - 1] ?? null);
+        return;
+      }
+      const next = key === 'up' ? (at <= 0 ? ids.length - 1 : at - 1) : at < 0 || at >= ids.length - 1 ? 0 : at + 1;
+      setSelectedLineId(ids[next]);
     };
 
     const updateItem = (lineId: string, field: string, value: number | string) => {
@@ -1193,12 +899,12 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
       setForm({
         supplierId: '',
         billNumber: `PB-${Date.now()}`,
-        billDate: new Date().toISOString().slice(0, 10),
+        billDate: localYmd(new Date().toISOString()),
         dueDate: '',
         items: [],
         paymentStatus: 'Credit',
         paidAmount: 0,
-        chartAccountId: pickDefaultPayFromAccountId(payFromAccounts),
+        chartAccountId: '',
         notes: '',
       });
       setVendorSearch('');
@@ -1207,6 +913,10 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
       setEditingIsDraft(false);
       setFormErrors({});
       setAutoBillMode(false);
+      setQtyPrefix(null);
+      setSelectedLineId(null);
+      setNewItemQuery(null);
+      setRestoreDraft(null);
     }, [payFromAccounts]);
 
     const applyVendorAutoLines = useCallback(async (supplierId: string, coverDays: number) => {
@@ -1279,10 +989,10 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
       }
     }, []);
 
-    const openAutoPurchaseBill = useCallback(() => {
-      const sid = selectedVendorFilterId;
+    const openAutoPurchaseBill = useCallback((supplierId?: string) => {
+      const sid = supplierId ?? selectedVendorFilterId;
       if (!sid) {
-        showProcurementToast('Select a vendor in the sidebar first (not “All vendors”).', 'error');
+        showProcurementToast('Choose a supplier first.', 'error');
         return;
       }
       const v = vendors.find((x) => x.id === sid);
@@ -1295,12 +1005,12 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
       setForm({
         supplierId: sid,
         billNumber: `PB-${Date.now()}`,
-        billDate: new Date().toISOString().slice(0, 10),
+        billDate: localYmd(new Date().toISOString()),
         dueDate: '',
         items: [],
         paymentStatus: 'Credit',
         paidAmount: 0,
-        chartAccountId: pickDefaultPayFromAccountId(payFromAccounts),
+        chartAccountId: '',
         notes: '',
       });
       setVendorSearch(
@@ -1312,7 +1022,18 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
       void applyVendorAutoLines(sid, days);
     }, [selectedVendorFilterId, vendors, resetFormFields, applyVendorAutoLines, autoBillCoverDays]);
 
+    // A new bill is kept on this PC as it is typed (local copy only; Save draft is the server draft).
+    const localDraft = useLocalBillDraft(showForm && !editBillId, !!form.supplierId || form.items.length > 0, form, vendorSearch);
+
     const closeForm = useCallback(() => {
+      // Saved, posted or discarded: the copy on this PC of a *new* bill is no longer needed.
+      if (!editBillId) localDraft.clear();
+      resetFormFields();
+      setShowForm(false);
+    }, [resetFormFields, localDraft.clear, editBillId]);
+
+    /** Back to the list: a new bill stays on this PC to continue later. */
+    const leaveBillPage = useCallback(() => {
       resetFormFields();
       setShowForm(false);
     }, [resetFormFields]);
@@ -1322,18 +1043,41 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
       setShowAddVendorModal(true);
     }, [vendorSearch]);
 
-    const openNewPurchaseBillForm = useCallback(() => {
-      resetFormFields();
-      setShowForm(true);
-    }, [resetFormFields]);
+    const openNewPurchaseBillForm = useCallback(
+      (supplierId?: string) => {
+        resetFormFields();
+        const v = supplierId ? vendors.find((x) => x.id === supplierId) : undefined;
+        if (v) {
+          setForm((f) => ({ ...f, supplierId: v.id }));
+          setVendorSearch(`${v.name}${(v.company_name ?? v.companyName) ? ` (${v.company_name ?? v.companyName})` : ''}`);
+        }
+        const kept = readLocalBillDraft<typeof form>();
+        if (kept && (kept.form?.supplierId || kept.form?.items?.length)) setRestoreDraft(kept);
+        localDraft.setSavedAt(null);
+        setShowForm(true);
+      },
+      [resetFormFields, vendors, localDraft.setSavedAt]
+    );
+
+    const restoreLocalDraft = () => {
+      if (!restoreDraft) return;
+      setForm({ ...restoreDraft.form, items: Array.isArray(restoreDraft.form.items) ? restoreDraft.form.items : [] });
+      setVendorSearch(restoreDraft.vendorSearch || '');
+      localDraft.setSavedAt(restoreDraft.savedAt);
+      setRestoreDraft(null);
+    };
 
     useImperativeHandle(
       ref,
       () => ({
-        openNewPurchaseBill: openNewPurchaseBillForm,
+        openNewPurchaseBill: () => openNewPurchaseBillForm(),
       }),
       [openNewPurchaseBillForm]
     );
+
+    useEffect(() => {
+      onBillPageChange?.(showForm);
+    }, [showForm, onBillPageChange]);
 
     const runSharePdfFromSnapshot = async (snap: {
       form: typeof form;
@@ -1402,8 +1146,8 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
           shopAddress: receiptShop.address,
           shopPhone: receiptShop.phone,
           billNumber: bill.bill_number || bill.billNumber || '',
-          billDate: String(bill.bill_date || bill.billDate || '').slice(0, 10),
-          dueDate: bill.due_date ? String(bill.due_date).slice(0, 10) : undefined,
+          billDate: localYmd(bill.bill_date || bill.billDate),
+          dueDate: bill.due_date ? localYmd(bill.due_date) : undefined,
           supplierName: bill.supplier_name || '',
           supplierPhone: bill.supplier_phone || bill.supplierPhone,
           supplierAddress: undefined,
@@ -1440,7 +1184,7 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
       });
 
     const validatePostedLines = (): boolean => {
-      const today = new Date().toISOString().slice(0, 10);
+      const today = localYmd(new Date().toISOString());
       for (const row of form.items) {
         const exp = (row.expiryDate || '').trim().slice(0, 10);
         if (!exp) {
@@ -1468,6 +1212,81 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
       return true;
     };
 
+    /** Loads a bill into the form: drafts to edit in place; posted bills to edit as a correction. */
+    const openBillInForm = async (billId: string) => {
+            try {
+              const [bill, products] = await Promise.all([
+                procurementApi.getPurchaseBillById(billId),
+                shopApi.getProducts(),
+              ]);
+              if (!bill) {
+                alert('Could not load bill.');
+                return;
+              }
+              const plist = Array.isArray(products) ? products : [];
+              const retailById = new Map(
+                plist.map((p: { id: string; retail_price?: unknown }) => [
+                  p.id,
+                  parseFloat(String(p.retail_price ?? 0)) || 0,
+                ])
+              );
+              setEditingIsDraft(bill.is_posted === false || bill.is_posted === 0);
+              setForm({
+                supplierId: bill.supplier_id || bill.supplierId || '',
+                billNumber: bill.bill_number || bill.billNumber || '',
+                billDate: localYmd(bill.bill_date || bill.billDate),
+                dueDate: localYmd(bill.due_date || bill.dueDate),
+                items: (bill.items || []).map((it: any) => {
+                  const pid = it.product_id || it.productId;
+                  return {
+                    lineId: newLineId(),
+                    productId: pid,
+                    quantity: Number(it.quantity) || 1,
+                    unitCost: Number(it.unit_cost ?? it.unitCost) || 0,
+                    retailPrice: retailById.get(pid) ?? 0,
+                    taxAmount: Number(it.tax_amount ?? it.taxAmount) || 0,
+                    subtotal: Number(it.subtotal) || 0,
+                    expiryDate: isoDateFromPurchaseApi(it.expiry_date ?? it.expiryDate),
+                    expiryHighlight: false,
+                    batchNo: String(it.batch_no ?? it.batchNo ?? ''),
+                  };
+                }),
+                paymentStatus: 'Credit',
+                paidAmount: 0,
+                chartAccountId: '',
+                notes: bill.notes || '',
+              });
+              setVendorSearch(bill.supplier_name || '');
+              setEditBillId(billId);
+              setAutoBillMode(false);
+              setShowForm(true);
+            } catch (err: any) {
+              alert(procurementHttpErr(err, 'Failed to load bill'));
+            }
+    };
+
+    useEffect(() => {
+      const c = searchParams.get('correct');
+      if (!c) return;
+      const [entity, id] = c.split(':');
+      if ((entity === 'purchase_bill' || entity === 'supplier_payment') && id) setCorrection({ entity, id, action: 'reverse' });
+      if (entity === 'purchases' && id) {
+        // From an Accounting journal: its source is either a bill or a supplier payment.
+        procurementApi
+          .getPurchaseBillById(id)
+          .then((bill) => setCorrection({ entity: bill ? 'purchase_bill' : 'supplier_payment', id, action: 'reverse' }))
+          .catch(() => setCorrection({ entity: 'supplier_payment', id, action: 'reverse' }));
+      }
+      searchParams.delete('correct');
+      setSearchParams(searchParams, { replace: true });
+    }, [searchParams, setSearchParams]);
+
+    useEffect(() => {
+      const onChanged = () => loadBillsAndFormData();
+      window.addEventListener(CORRECTIONS_CHANGED_EVENT, onChanged);
+      return () => window.removeEventListener(CORRECTIONS_CHANGED_EVENT, onChanged);
+    }, [loadBillsAndFormData]);
+
     const handleUpdatePostedBill = async () => {
       const nextErrors: { supplier?: string; items?: string } = {};
       if (!form.supplierId) nextErrors.supplier = 'Select a supplier';
@@ -1494,21 +1313,22 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
         const sub = itemsPayload.reduce((s, i) => s + i.subtotal, 0);
         const tax = form.items.reduce((s, i) => s + (i.taxAmount || 0), 0);
         const total = sub + tax;
-        await procurementApi.updatePurchaseBill(editBillId, {
-          billNumber: form.billNumber,
-          billDate: form.billDate,
-          dueDate: form.dueDate || undefined,
-          notes: form.notes || undefined,
-          items: itemsPayload,
-          subtotal: sub,
-          taxTotal: tax,
-          totalAmount: total,
+        // Posted bills are never changed in place: confirm the exact effect, then post reversal + corrected bill.
+        setCorrection({
+          entity: 'purchase_bill',
+          id: editBillId,
+          action: 'edit',
+          reason: correctionReasonRef.current?.id === editBillId ? correctionReasonRef.current.reason : undefined,
+          edited: {
+            billDate: form.billDate,
+            dueDate: form.dueDate || null,
+            notes: form.notes || null,
+            items: itemsPayload,
+            subtotal: sub,
+            taxTotal: tax,
+            totalAmount: total,
+          },
         });
-        closeForm();
-        showProcurementToast('Purchase bill updated', 'success');
-        const list = await procurementApi.getPurchaseBills();
-        setBills(Array.isArray(list) ? list : []);
-        syncInventoryAfterStockChange();
       } catch (err: any) {
         alert(procurementHttpErr(err, 'Failed to update purchase bill'));
       } finally {
@@ -1524,7 +1344,7 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
         return;
       }
       setFormErrors({});
-      const today = new Date().toISOString().slice(0, 10);
+      const today = localYmd(new Date().toISOString());
       for (const row of form.items) {
         const exp = (row.expiryDate || '').trim().slice(0, 10);
         if (exp && exp < today) {
@@ -1651,6 +1471,7 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
 
         const payload = {
           supplierId: form.supplierId,
+          warehouseId:destination,
           billNumber: form.billNumber,
           billDate: form.billDate,
           dueDate: form.dueDate || undefined,
@@ -1661,7 +1482,10 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
           paymentStatus: form.paymentStatus,
           paidAmount: form.paymentStatus !== 'Credit' ? form.paidAmount || total : 0,
           chartAccountId: form.chartAccountId || undefined,
+          bankAccountId: payFromAccountById.get(form.chartAccountId)?.funding_id,
           notes: form.notes || undefined,
+          // WP-21-D7: paid now in cash from the drawer's account: through a drawer or the safe the payer names.
+          ...(form.paymentStatus !== 'Credit' && billCashSource ? { cashSource: billCashSource } : {}),
         };
 
         if (editBillId && editingIsDraft) {
@@ -1730,236 +1554,193 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
       }
     };
 
-    return (
-      <div className="flex min-h-0 flex-1 flex-col gap-4">
-        <Modal
-          isOpen={showForm}
-          onClose={() => {
-            if (!loading) closeForm();
-          }}
-          title={
-            editBillId
-              ? editingIsDraft
-                ? 'Edit draft purchase bill'
-                : 'Edit purchase bill'
-              : autoBillMode
-                ? 'Create purchase bill (suggested lines)'
-                : 'Create purchase bill'
+    const billMode: BillPageMode = editBillId ? (editingIsDraft ? 'draft' : 'correction') : 'new';
+    const productById = new Map(productsForDropdown.map((p) => [p.id, p]));
+    const changedPrices = form.items.filter((i) => {
+      const p = productById.get(i.productId);
+      if (!p) return false;
+      return parseMoney(p.cost_price ?? p.costPrice) !== i.unitCost || parseMoney(p.retail_price ?? p.retailPrice) !== i.retailPrice;
+    }).length;
+    const paidNow = form.paymentStatus === 'Paid' ? totalAmount : form.paymentStatus === 'Partial' ? form.paidAmount || 0 : 0;
+    const quickPayVendor = quickPayBill ? supplierNameOf(quickPayBill) : '';
+    const deletingDraft = deleteConfirmBillId ? bills.find((x) => x.id === deleteConfirmBillId)?.is_posted === false : false;
+
+    const billPage = (
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (editBillId && !editingIsDraft) {
+            void handleUpdatePostedBill();
           }
-          size="full"
-          disableScroll
-          className="!mx-0 h-[calc(100dvh-0.5rem)] min-h-0 w-full !max-h-[calc(100dvh-0.5rem)] !max-w-none sm:!mx-auto sm:h-[calc(100dvh-1rem)] sm:!max-h-[calc(100dvh-1rem)] sm:!max-w-[min(100vw-0.5rem,min(92rem,100vw))]"
-        >
-          <div className="flex min-h-0 flex-1 flex-col p-2 sm:p-3 md:p-4">
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (editBillId && !editingIsDraft) {
-                  void handleUpdatePostedBill();
-                }
-              }}
-              className="flex min-h-0 flex-1 flex-col gap-1.5"
-            >
-              {autoBillMode && !editBillId && (
-                <div
-                  className="shrink-0 rounded-lg border border-amber-200/80 bg-amber-50/40 px-2.5 py-1.5 dark:border-amber-900/40 dark:bg-amber-950/25"
-                  role="region"
-                  aria-label="Smart purchase suggestions"
-                >
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <span className="text-xs font-semibold text-foreground sm:text-sm">Suggested lines</span>
-                    <label
-                      className="inline-flex items-center gap-1 text-xs text-muted-foreground sm:text-sm"
-                      data-procurement-barcode-ignore
-                    >
-                      Next
-                      <input
-                        type="number"
-                        min={1}
-                        max={90}
-                        value={autoBillCoverDays}
-                        onChange={(e) => {
-                          const n = parseInt(e.target.value, 10);
-                          setAutoBillCoverDays(Number.isFinite(n) ? Math.max(1, Math.min(90, n)) : 1);
-                        }}
-                        className="input input-text w-14 py-0.5 text-center text-xs font-semibold tabular-nums sm:w-16 sm:text-sm"
-                        disabled={autoBillLoading}
-                        aria-label="Days of demand to cover from sales trend"
-                      />
-                      days
-                    </label>
-                    <button
-                      type="button"
-                      disabled={autoBillLoading || !form.supplierId}
-                      onClick={() => {
-                        const d = Math.max(1, Math.min(90, Math.floor(autoBillCoverDays) || 1));
-                        void applyVendorAutoLines(form.supplierId, d);
-                      }}
-                      className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-[11px] font-semibold text-foreground shadow-sm hover:bg-muted disabled:pointer-events-none disabled:opacity-50 sm:px-2.5 sm:text-xs"
-                    >
-                      {autoBillLoading ? 'Computing…' : 'Refresh'}
-                    </button>
-                  </div>
-                  <details className="mt-1 border-t border-amber-200/50 pt-1 dark:border-amber-900/40">
-                    <summary className="cursor-pointer list-none text-[11px] text-muted-foreground marker:content-none [&::-webkit-details-marker]:hidden hover:text-foreground">
-                      How quantities are calculated
-                    </summary>
-                    <p className="mt-1 text-[11px] leading-snug text-muted-foreground">
-                      Products are limited to items on past bills from this vendor. Quantities use a 30-day sales average: suggested order ≈ max(0, daily sales × days minus current stock). Adjust lines or add products as needed.
-                    </p>
-                  </details>
-                </div>
-              )}
-              <div className="grid shrink-0 grid-cols-1 gap-1.5 sm:grid-cols-2 sm:gap-2 xl:grid-cols-4 xl:items-end">
-                <div ref={vendorDropdownRef} className="min-w-0 sm:col-span-2 xl:col-span-1">
-                  <SupplierSelect
-                    vendors={vendors}
-                    supplierId={form.supplierId}
-                    vendorSearch={vendorSearch}
-                    vendorDisplayName={vendorDisplayName}
-                    vendorDropdownOpen={vendorDropdownOpen}
-                    disabled={!!editBillId}
-                    loadingData={loadingData}
-                    onVendorSearchChange={setVendorSearch}
-                    onOpenChange={setVendorDropdownOpen}
-                    onSelect={(v) => {
-                      setForm((f) => ({ ...f, supplierId: v.id }));
-                      setVendorSearch(
-                        `${v.name}${(v.company_name ?? v.companyName) ? ` (${v.company_name ?? v.companyName})` : ''}`
-                      );
-                      setVendorDropdownOpen(false);
-                      if (formErrors.supplier) setFormErrors((e) => ({ ...e, supplier: undefined }));
-                      if (autoBillMode && !editBillId) {
-                        const d = Math.max(1, Math.min(90, Math.floor(autoBillCoverDays) || 1));
-                        void applyVendorAutoLines(v.id, d);
-                      }
-                    }}
-                    onAddSupplier={openAddVendorModal}
-                    preserveSearchOnBlur={showAddVendorModal}
-                  />
-                  {formErrors.supplier && <p className="mt-1 text-xs font-medium text-destructive">{formErrors.supplier}</p>}
-                </div>
-                <div data-procurement-barcode-ignore>
-                  <label className="label mb-0.5 block">Bill date *</label>
-                  <input
-                    type="date"
-                    value={form.billDate}
-                    onChange={(e) => setForm((f) => ({ ...f, billDate: e.target.value }))}
-                    aria-label="Bill date"
-                    className="input input-text"
-                    required
-                  />
-                </div>
-                <div data-procurement-barcode-ignore>
-                  <label className="label mb-0.5 block">Due date</label>
-                  <input
-                    type="date"
-                    value={form.dueDate}
-                    onChange={(e) => setForm((f) => ({ ...f, dueDate: e.target.value }))}
-                    aria-label="Due date"
-                    className="input input-text"
-                  />
-                </div>
-                <div className="sm:col-span-2 xl:col-span-1">
-                  <label className="label mb-0.5 block">Bill number</label>
-                  <input
-                    type="text"
-                    readOnly={!editBillId}
-                    value={form.billNumber}
-                    onChange={(e) => setForm((f) => ({ ...f, billNumber: e.target.value }))}
-                    aria-label="Bill number"
-                    className="input input-text cursor-default bg-muted read-only:opacity-90"
-                  />
-                </div>
-              </div>
-
-              <div ref={productSearchRef} className="shrink-0">
-                <ProductSearchInput
-                  currencyLabel={CURRENCY}
-                  productSearch={productSearch}
-                  dropdownOpen={productDropdownOpen}
-                  products={productsForDropdown}
-                  loadingData={loadingData || loadingCatalog}
-                  hideCatalogHint
-                  inputRef={procurementProductSearchInputRef}
-                  onSearchChange={setProductSearch}
-                  onOpenChange={setProductDropdownOpen}
-                  onSelectProduct={(p) => addItem(p)}
-                  onEnterAdd={(p) => addItem(p)}
-                  onAddSku={() => setShowAddSkuModal(true)}
+        }}
+        className="flex min-h-0 flex-1 flex-col"
+      >
+        <BillPage
+          mode={billMode}
+          title={
+            billMode === 'correction'
+              ? 'Correct purchase bill'
+              : billMode === 'draft'
+                ? 'Purchase bill draft'
+                : autoBillMode
+                  ? 'New purchase bill · suggested lines'
+                  : 'New purchase bill'
+          }
+          billNumber={form.billNumber}
+          savedAt={billMode === 'new' ? localDraft.savedAt : null}
+          loading={loading}
+          saveBlocked={saveBlocked}
+          onBack={() => !loading && leaveBillPage()}
+          onDiscard={() => !loading && closeForm()}
+          onSaveDraft={() => void handleSaveDraft()}
+          onPost={() => void handlePostBill()}
+          onReviewCorrection={() => void handleUpdatePostedBill()}
+          lineCount={form.items.length}
+          unitCount={form.items.reduce((a, i) => a + Math.max(1, Math.floor(i.quantity)), 0)}
+          meta={<>
+            <label>Receipt location <select className="input" value={destination||''} onChange={e=>setReceiptSite(e.target.value)}><option value="">Choose location</option>{sites.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</select></label>
+            <BillMetaRow
+              vendorDropdownRef={vendorDropdownRef}
+              supplier={
+                <SupplierSelect
+                  vendors={vendors}
+                  supplierId={form.supplierId}
+                  vendorSearch={vendorSearch}
+                  vendorDisplayName={vendorDisplayName}
+                  vendorDropdownOpen={vendorDropdownOpen}
+                  disabled={!!editBillId}
+                  loadingData={loadingData}
+                  onVendorSearchChange={setVendorSearch}
+                  onOpenChange={setVendorDropdownOpen}
+                  onSelect={(v) => {
+                    setForm((f) => ({ ...f, supplierId: v.id }));
+                    setVendorSearch(`${v.name}${(v.company_name ?? v.companyName) ? ` (${v.company_name ?? v.companyName})` : ''}`);
+                    setVendorDropdownOpen(false);
+                    if (formErrors.supplier) setFormErrors((e) => ({ ...e, supplier: undefined }));
+                    if (autoBillMode && !editBillId) {
+                      const d = Math.max(1, Math.min(90, Math.floor(autoBillCoverDays) || 1));
+                      void applyVendorAutoLines(v.id, d);
+                    }
+                  }}
+                  onAddSupplier={openAddVendorModal}
+                  preserveSearchOnBlur={showAddVendorModal}
                 />
-                {formErrors.items && <p className="mt-1 text-xs font-medium text-destructive">{formErrors.items}</p>}
-              </div>
-
-              {form.items.length > 0 && (
-                <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card">
-                  <div className="min-h-0 flex-1 overflow-y-auto overflow-x-auto overscroll-contain [scrollbar-gutter:stable]">
-                    <table className="table-modern min-w-[1160px]">
-                      <thead className="sticky top-0 z-10 hidden border-b border-border bg-card shadow-erp md:table-header-group">
-                        <tr>
-                          <th className="table-header w-12 whitespace-nowrap text-center" title="Serial number">
-                            S.No
-                          </th>
-                          <th className="table-header whitespace-nowrap">Product name</th>
-                          <th className="table-header whitespace-nowrap">Stock</th>
-                          <th className="table-header whitespace-nowrap">Quantity</th>
-                          <th className="table-header whitespace-nowrap text-right">Unit cost</th>
-                          <th className="table-header whitespace-nowrap text-right">Retail price</th>
-                          <th
-                            className="table-header whitespace-nowrap text-right"
-                            title="Gross margin on retail: (retail price − unit cost) ÷ retail price"
-                          >
-                            Profit margin
-                          </th>
-                          <th className="table-header whitespace-nowrap">Expiry *</th>
-                          <th className="table-header whitespace-nowrap">Batch</th>
-                          <th className="table-header whitespace-nowrap text-right">Subtotal</th>
-                          <th className="table-header w-12" />
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {form.items.map((i, idx) => {
-                          const p = productsForDropdown.find((x) => x.id === i.productId) ?? inventoryItems.find((x) => x.id === i.productId);
-                          const invItem = inventoryItems.find((x) => x.id === i.productId);
-                          const existingStock = invItem != null ? invItem.onHand : null;
-                          return (
-                            <PurchaseItemRow
-                              key={i.lineId}
-                              line={i}
-                              serialNumber={idx + 1}
-                              productName={p?.name || i.productId}
-                              currencyLabel={CURRENCY}
-                              stock={existingStock}
-                              reorderPoint={invItem?.reorderPoint}
-                              zebra={idx % 2 === 1}
-                              onQuantityChange={(q) => updateItem(i.lineId, 'quantity', q)}
-                              onUnitCostChange={(c) => updateItem(i.lineId, 'unitCost', c)}
-                              onRetailPriceChange={(rp) => updateItem(i.lineId, 'retailPrice', rp)}
-                              onSkuPricesCommit={(productId, unitCost, retailPrice) => {
-                                void commitSkuPrices(productId, unitCost, retailPrice);
-                              }}
-                              onExpiryChange={(d) => updateItem(i.lineId, 'expiryDate', d)}
-                              onBatchNoChange={(b) => updateItem(i.lineId, 'batchNo', b)}
-                              onRemove={() => removeItem(i.lineId)}
-                            />
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                  <div className="shrink-0 border-t border-border px-3 py-2.5 sm:p-4">
-                    <TotalSummaryCard
-                      currencyLabel={CURRENCY}
-                      subtotal={subtotal}
-                      tax={taxTotal}
-                      total={totalAmount}
-                    />
-                  </div>
-                </div>
-              )}
-
-              {(!editBillId || editingIsDraft) && (
-                <div className="shrink-0">
+              }
+              supplierError={formErrors.supplier}
+              billNumber={form.billNumber}
+              billNumberEditable={!!editBillId}
+              billDate={form.billDate}
+              dueDate={form.dueDate}
+              notes={form.notes}
+              onChange={(patch) => setForm((f) => ({ ...f, ...patch }))}
+            /></>
+          }
+          notice={
+            <BillNotices
+              restore={billMode === 'new' ? restoreDraft : null}
+              onRestore={restoreLocalDraft}
+              onStartFresh={() => {
+                localDraft.clear();
+                setRestoreDraft(null);
+              }}
+              autoBill={autoBillMode && !editBillId}
+              coverDays={autoBillCoverDays}
+              onCoverDays={setAutoBillCoverDays}
+              autoBillLoading={autoBillLoading}
+              canRefresh={!!form.supplierId}
+              onRefresh={() => void applyVendorAutoLines(form.supplierId, Math.max(1, Math.min(90, Math.floor(autoBillCoverDays) || 1)))}
+            />
+          }
+          scan={
+            <div ref={productSearchRef}>
+              <ProductSearchInput
+                currencyLabel={CURRENCY}
+                productSearch={productSearch}
+                dropdownOpen={productDropdownOpen}
+                products={productsForDropdown}
+                loadingData={loadingData || loadingCatalog}
+                inputRef={procurementProductSearchInputRef}
+                onSearchChange={(q) => {
+                  setProductSearch(q);
+                  if (newItemQuery) setNewItemQuery(null);
+                }}
+                onOpenChange={setProductDropdownOpen}
+                onSelectProduct={(p) => addItem(p)}
+                onEnterAdd={(p) => addItem(p)}
+                onAddSku={() => setShowAddSkuModal(true)}
+                onCreateItem={(q) => setNewItemQuery(q)}
+                qtyPrefix={qtyPrefix}
+                onQtyPrefix={setQtyPrefix}
+                onLineKey={onLineKey}
+                onHand={(id) => inventoryItems.find((x) => x.id === id)?.onHand ?? null}
+              />
+              {formErrors.items && <p className="bg-danger-soft px-4 py-1 text-caption font-medium text-danger">{formErrors.items}</p>}
+            </div>
+          }
+          newItem={
+            newItemQuery != null && (
+              <InlineNewItemCard
+                key={newItemQuery}
+                query={newItemQuery}
+                onCreate={createItemFromBill}
+                onCancel={() => {
+                  setNewItemQuery(null);
+                  procurementProductSearchInputRef.current?.focus();
+                }}
+                onFullForm={() => {
+                  setProductSearch(newItemQuery);
+                  setNewItemQuery(null);
+                  setShowAddSkuModal(true);
+                }}
+              />
+            )
+          }
+          lines={
+            <BillLinesTable empty={form.items.length === 0}>
+              {form.items.map((i, idx) => {
+                const p = productById.get(i.productId) ?? inventoryItems.find((x) => x.id === i.productId);
+                const invItem = inventoryItems.find((x) => x.id === i.productId);
+                return (
+                  <PurchaseItemRow
+                    key={i.lineId}
+                    line={i}
+                    serialNumber={idx + 1}
+                    productName={p?.name || i.productId}
+                    code={(p as { barcode?: string; sku?: string } | undefined)?.barcode || (p as { sku?: string } | undefined)?.sku}
+                    currencyLabel={CURRENCY}
+                    stock={invItem != null ? invItem.onHand : null}
+                    reorderPoint={invItem?.reorderPoint}
+                    selected={selectedLineId === i.lineId}
+                    onSelect={() => setSelectedLineId(i.lineId)}
+                    onQuantityChange={(q) => updateItem(i.lineId, 'quantity', q)}
+                    onUnitCostChange={(c) => updateItem(i.lineId, 'unitCost', c)}
+                    onRetailPriceChange={(rp) => updateItem(i.lineId, 'retailPrice', rp)}
+                    onSkuPricesCommit={(productId, unitCost, retailPrice) => {
+                      void commitSkuPrices(productId, unitCost, retailPrice);
+                    }}
+                    onExpiryChange={(d) => updateItem(i.lineId, 'expiryDate', d)}
+                    onBatchNoChange={(b) => updateItem(i.lineId, 'batchNo', b)}
+                    onRemove={() => removeItem(i.lineId)}
+                  />
+                );
+              })}
+            </BillLinesTable>
+          }
+          side={
+            <BillSidePanel
+              currencyLabel={CURRENCY}
+              subtotal={subtotal}
+              tax={taxTotal}
+              total={totalAmount}
+              mode={billMode}
+              paidNow={paidNow}
+              dueDate={form.dueDate ? shortDate(form.dueDate) : ''}
+              changedPrices={changedPrices}
+              shareAfterPost={sharePdfToWhatsAppAfterSave}
+              onShareAfterPost={setSharePdfToWhatsAppAfterSave}
+              savedAt={billMode === 'new' ? localDraft.savedAt : null}
+              payment={
+                billMode !== 'correction' && (
                   <PaymentSelector
                     value={form.paymentStatus}
                     onChange={(v) => setForm((f) => ({ ...f, paymentStatus: v }))}
@@ -1970,1097 +1751,233 @@ const PurchaseBillsSection = forwardRef<PurchaseBillsSectionHandle, PurchaseBill
                     onChartAccountChange={(id) => setForm((f) => ({ ...f, chartAccountId: id }))}
                     payFromAccounts={payFromAccounts}
                   />
-                </div>
-              )}
+                )
+              }
+              cashSource={
+                billMode !== 'correction' && form.paymentStatus !== 'Credit' && isDrawerCashAccount(payFromAccounts.find((a) => a.id === form.chartAccountId)) ? (
+                  <CashSourcePicker value={billCashSource} onChange={setBillCashSource} isOwner={user?.role === 'admin'} userId={user?.id} defaultLabel="My open drawer (or the open day)" />
+                ) : undefined
+              }
+            />
+          }
+        />
+      </form>
+    );
 
-              <details className="group shrink-0 rounded-lg border border-border bg-muted open:bg-card">
-                <summary className="cursor-pointer list-none px-2.5 py-1.5 text-sm font-semibold text-foreground">
-                  <span className="text-muted-foreground">Notes</span>
-                  <span className="ml-2 text-xs font-normal text-muted-foreground">(optional — click to expand)</span>
-                </summary>
-                <div className="border-t border-border px-2.5 pb-2 pt-1.5" data-procurement-barcode-ignore>
-                  <textarea
-                    value={form.notes}
-                    onChange={(e) => setForm((f) => ({ ...f, notes: e.target.value }))}
-                    className="input input-text min-h-[52px] resize-y placeholder:text-muted-foreground"
-                    placeholder="Add remarks for this purchase..."
-                    rows={2}
-                  />
-                </div>
-              </details>
-
-              <div className="flex shrink-0 flex-col gap-2 border-t border-border pt-2 sm:flex-row sm:items-center sm:justify-between">
-              {(!editBillId || editingIsDraft) && (
-                <label className="flex cursor-pointer items-start gap-2 text-sm text-foreground sm:max-w-[min(100%,28rem)]">
-                  <input
-                    type="checkbox"
-                    checked={sharePdfToWhatsAppAfterSave}
-                    onChange={(e) => setSharePdfToWhatsAppAfterSave(e.target.checked)}
-                    className="mt-0.5 rounded border-border text-primary focus:ring-primary"
-                  />
-                  <span>After posting, share purchase order as PDF on WhatsApp</span>
-                </label>
-              )}
-              <div className={`flex flex-col-reverse gap-2 sm:flex-row sm:justify-end ${editBillId ? 'sm:ml-auto' : ''}`}>
-                <button
-                  type="button"
-                  onClick={() => closeForm()}
-                  className="btn-secondary rounded-lg px-4 py-2.5 text-sm font-semibold text-muted-foreground hover:text-primary active:scale-[0.98]"
-                >
-                  Cancel
-                </button>
-                {editBillId && !editingIsDraft ? (
-                  <button
-                    type="submit"
-                    disabled={loading}
-                    className="btn-primary rounded-lg px-6 py-2.5 text-sm font-semibold disabled:opacity-50"
-                  >
-                    {loading ? 'Saving…' : 'Update purchase bill'}
-                  </button>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      disabled={loading}
-                      onClick={() => void handleSaveDraft()}
-                      className="btn-secondary rounded-lg px-5 py-2.5 text-sm font-semibold disabled:opacity-50"
-                    >
-                      {loading ? 'Saving…' : 'Save as draft'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={loading}
-                      onClick={() => void handlePostBill()}
-                      className="btn-primary rounded-lg px-6 py-2.5 text-sm font-semibold disabled:opacity-50"
-                    >
-                      {loading ? 'Posting…' : 'Post bill'}
-                    </button>
-                  </>
-                )}
-              </div>
-              </div>
-            </form>
-          </div>
-        </Modal>
-
-        <div className="flex min-h-0 flex-1 flex-col gap-4 lg:min-h-[calc(100dvh-12rem)] lg:flex-row lg:items-stretch">
-          <aside className="flex w-full shrink-0 flex-col lg:w-80 lg:min-w-[20rem] xl:w-96">
-            <div className="card flex max-h-[min(52dvh,520px)] min-h-[280px] flex-1 flex-col overflow-hidden p-0 shadow-sm lg:h-full lg:max-h-none lg:min-h-0">
-              <div className="shrink-0 border-b border-border bg-muted/30 px-3 py-2.5">
-                <div className="flex items-start gap-2">
-                  <FolderTree className="mt-0.5 h-4 w-4 shrink-0 text-primary" aria-hidden />
-                  <div className="min-w-0 flex-1">
-                    <h2 className="text-xs font-bold uppercase tracking-wide text-foreground">Vendors</h2>
-                    <p className="truncate text-[10px] text-muted-foreground">Accounts payable by vendor</p>
-                    <label htmlFor="vendor-tree-search" className="sr-only">
-                      Search vendors
-                    </label>
-                    <input
-                      id="vendor-tree-search"
-                      type="search"
-                      autoComplete="off"
-                      placeholder="Search vendors…"
-                      value={vendorTreeSearch}
-                      onChange={(e) => setVendorTreeSearch(e.target.value)}
-                      className="input input-text mt-2 h-9 w-full rounded-lg py-1.5 text-sm placeholder:text-muted-foreground"
-                    />
-                  </div>
-                </div>
-              </div>
-              <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-gutter:stable]">
-                <div
-                  className="sticky top-0 z-10 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 border-b border-border bg-card px-2.5 py-2 text-[10px] font-bold uppercase tracking-wider text-muted-foreground"
-                  role="row"
-                >
-                  <button
-                    type="button"
-                    onClick={() => toggleVendorTreeSort('name')}
-                    className={`flex min-w-0 items-center gap-0.5 text-left font-bold uppercase tracking-wider transition-colors hover:text-foreground ${
-                      vendorTreeSort.col === 'name' ? 'text-foreground' : ''
-                    }`}
-                    aria-label={
-                      vendorTreeSort.col === 'name'
-                        ? `Vendor sorted ${vendorTreeSort.dir === 'asc' ? 'A–Z' : 'Z–A'}`
-                        : 'Sort by vendor name'
-                    }
-                  >
-                    <span className="truncate">Vendor</span>
-                    {vendorTreeSort.col === 'name' &&
-                      (vendorTreeSort.dir === 'asc' ? (
-                        <ChevronUp className="h-3 w-3 shrink-0 opacity-90" aria-hidden />
-                      ) : (
-                        <ChevronDown className="h-3 w-3 shrink-0 opacity-90" aria-hidden />
-                      ))}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => toggleVendorTreeSort('ap')}
-                    className={`flex shrink-0 items-center justify-end gap-0.5 whitespace-nowrap text-right font-bold uppercase tracking-wider transition-colors hover:text-foreground ${
-                      vendorTreeSort.col === 'ap' ? 'text-foreground' : ''
-                    }`}
-                    aria-label={
-                      vendorTreeSort.col === 'ap'
-                        ? `Amount due sorted ${vendorTreeSort.dir === 'asc' ? 'low to high' : 'high to low'}`
-                        : 'Sort by amount due'
-                    }
-                  >
-                    <span>Amount due</span>
-                    {vendorTreeSort.col === 'ap' &&
-                      (vendorTreeSort.dir === 'asc' ? (
-                        <ChevronUp className="h-3 w-3 shrink-0 opacity-90" aria-hidden />
-                      ) : (
-                        <ChevronDown className="h-3 w-3 shrink-0 opacity-90" aria-hidden />
-                      ))}
-                  </button>
-                </div>
-                <div className="space-y-0.5 p-2 pt-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedVendorFilterId(null)}
-                    className={`grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-2 rounded-lg border px-2 py-2 text-left transition-colors ${
-                      selectedVendorFilterId == null
-                        ? 'border-primary bg-primary/10 text-foreground shadow-sm'
-                        : 'border-transparent hover:bg-muted/80'
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <span className="block truncate text-sm font-semibold">All vendors</span>
-                      <span className="block truncate text-[10px] text-muted-foreground">Every bill and payment</span>
-                    </div>
-                    <span className="shrink-0 text-xs text-muted-foreground tabular-nums">—</span>
-                  </button>
-                  <ul className="space-y-0.5" aria-label="Filter by vendor and open balance">
-                    {displayedVendorTreeEntries.map((entry) => {
-                      const selected = selectedVendorFilterId === entry.id;
-                      const apStr = `${CURRENCY} ${entry.ap.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-                      return (
-                        <li key={entry.id}>
-                          <button
-                            type="button"
-                            onClick={() => setSelectedVendorFilterId(entry.id)}
-                            className={`grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-2 rounded-lg border px-2 py-2 text-left transition-colors ${
-                              selected
-                                ? 'border-primary bg-primary/10 text-foreground shadow-sm'
-                                : 'border-transparent hover:bg-muted/80'
-                            }`}
-                          >
-                            <span className="min-w-0 truncate text-sm font-semibold">{entry.name}</span>
-                            <span
-                              className={`shrink-0 text-xs font-semibold tabular-nums ${entry.ap > 0 ? 'text-destructive' : 'text-muted-foreground'}`}
-                              title={apStr}
-                            >
-                              {apStr}
-                            </span>
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                  {!loadingData && vendorTreeEntries.length === 0 && (
-                    <p className="px-1 py-4 text-center text-xs text-muted-foreground">No vendors in directory yet</p>
-                  )}
-                  {!loadingData && vendorTreeEntries.length > 0 && filteredVendorTreeEntries.length === 0 && (
-                    <p className="px-1 py-4 text-center text-xs text-muted-foreground">No vendors match your search</p>
-                  )}
-                </div>
-              </div>
-            </div>
-          </aside>
-
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <div className="card flex min-h-[min(48dvh,360px)] flex-1 flex-col overflow-hidden p-0 shadow-sm lg:min-h-0">
-              <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border bg-muted/25 px-3 py-2.5">
-                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-3">
-                  <span className="shrink-0 text-xs font-bold uppercase tracking-wide text-muted-foreground">
-                    Purchase ledger
-                  </span>
-                  <div
-                    className="inline-flex rounded-lg border border-border bg-background p-0.5 shadow-sm"
-                    role="group"
-                    aria-label="Filter by transaction type"
-                  >
-                    {(
-                      [
-                        { id: 'all' as const, label: 'All transactions' },
-                        { id: 'bills' as const, label: 'Bills' },
-                        { id: 'payments' as const, label: 'Payments' },
-                      ] as const
-                    ).map(({ id, label }) => (
-                      <button
-                        key={id}
-                        type="button"
-                        onClick={() => setLedgerTypeFilter(id)}
-                        className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
-                          ledgerTypeFilter === id
-                            ? 'bg-primary text-primary-foreground shadow-sm'
-                            : 'text-muted-foreground hover:bg-muted hover:text-foreground'
-                        }`}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-                  <button
-                  type="button"
-                  disabled={!selectedVendorFilterId || autoBillLoading}
-                  onClick={openAutoPurchaseBill}
-                  className="inline-flex shrink-0 items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-sm font-semibold text-foreground shadow-sm transition-colors hover:bg-muted disabled:pointer-events-none disabled:opacity-50"
-                  title={
-                    selectedVendorFilterId
-                      ? 'Open a new bill with this vendor and suggested line quantities'
-                      : 'Select a vendor in the sidebar first'
-                  }
-                >
-                  <Sparkles className="h-4 w-4 shrink-0 text-amber-600" strokeWidth={2} aria-hidden />
-                  Auto purchase bill
-                </button>
-                <button
-                  type="button"
-                  onClick={openNewPurchaseBillForm}
-                  className="inline-flex shrink-0 items-center gap-2 rounded-lg bg-[#0047AB] px-4 py-2 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-[#003694] dark:bg-[#0047AB] dark:hover:bg-[#003694]"
-                >
-                  <Plus className="h-4 w-4 shrink-0" strokeWidth={2.5} aria-hidden />
-                  New Bill
-                </button>
-              </div>
-            </div>
-              <div className="min-h-0 flex-1 overflow-auto">
-                <div className="overflow-x-auto">
-                <table className="w-full min-w-[960px] table-fixed text-left">
-                  <colgroup>
-                    {ledgerColWidths.map((w, i) => (
-                      <col key={i} style={{ width: w, minWidth: MIN_LEDGER_COL_WIDTH }} />
-                    ))}
-                  </colgroup>
-                  <thead className="border-b border-border bg-muted/40">
-                    <tr>
-                      {LEDGER_TABLE_COLUMNS.map(({ key, label, headerAlign }, idx) => (
-                        <th key={key} className="relative p-0 align-bottom">
-                          <button
-                            type="button"
-                            onClick={() => toggleLedgerSort(key)}
-                            className={`flex w-full items-center gap-1 px-4 py-3 pr-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground transition-colors hover:text-foreground ${
-                              headerAlign === 'right' ? 'justify-end text-right' : 'justify-start text-left'
-                            }`}
-                          >
-                            <span className="truncate">{label}</span>
-                            {ledgerSort.col === key &&
-                              (ledgerSort.dir === 'asc' ? (
-                                <ChevronUp className="h-3.5 w-3.5 shrink-0 opacity-90" aria-hidden />
-                              ) : (
-                                <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-90" aria-hidden />
-                              ))}
-                          </button>
-                          <div
-                            role="separator"
-                            aria-orientation="vertical"
-                            aria-hidden
-                            onMouseDown={(e) => beginLedgerColumnResize(idx, e)}
-                            className="absolute right-0 top-0 z-10 h-full w-1.5 max-w-[6px] cursor-col-resize select-none hover:bg-primary/30 active:bg-primary/50"
-                          />
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border">
-                    {loadingData && bills.length === 0 && supplierPayments.length === 0 ? (
-                      <tr>
-                        <td colSpan={7} className="px-4 py-12 text-center text-sm text-muted-foreground">
-                          Loading purchase bills…
-                        </td>
-                      </tr>
-                    ) : displayLedgerRows.length === 0 ? (
-                      <tr>
-                        <td colSpan={7} className="px-4 py-12 text-center text-sm text-muted-foreground">
-                          {ledgerEmptyMessage}
-                        </td>
-                      </tr>
-                    ) : (
-                      displayLedgerRows.map((row) => {
-                        if (row.kind === 'bill') {
-                          const b = row.item;
-                          const balanceDue = Number(b.balance_due) || 0;
-                          const rowStatus = getProcurementRowStatus(b);
-                          const sid = String(b.supplier_id ?? b.supplierId ?? '');
-                          const v = sid ? vendorById.get(sid) : undefined;
-                          const vendorTitle = String(v?.company_name || v?.companyName || b.supplier_name || '—').trim();
-                          const vendorSub = String(v?.description || '').trim() || 'Supplier';
-                          const issue = String(b.bill_date ?? b.billDate ?? '').slice(0, 10);
-                          const due = String(b.due_date ?? b.dueDate ?? '').slice(0, 10);
-                          const od = overdueDaysIfAny(due, balanceDue);
-                          const billNum = String(b.bill_number ?? b.billNumber ?? '');
-                          const showView = rowStatus !== 'PAID';
-                          const statusClass =
-                            rowStatus === 'PAID'
-                              ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
-                              : rowStatus === 'POSTED'
-                                ? 'bg-sky-50 text-sky-700 ring-1 ring-sky-200'
-                                : 'bg-rose-50 text-rose-700 ring-1 ring-rose-200';
-
-                          return (
-                            <tr key={`bill-${b.id}`} className="hover:bg-muted/30 transition-colors">
-                              <td className="px-4 py-3">
-                                <span className="text-sm font-bold text-foreground">#{billNum}</span>
-                              </td>
-                              <td className="px-4 py-3">
-                                <div className="flex items-center gap-3">
-                                  <div
-                                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-bold ${rowAvatarColor(sid || b.id)}`}
-                                  >
-                                    {vendorInitialsFromName(vendorTitle || b.supplier_name || '?')}
-                                  </div>
-                                  <div className="min-w-0">
-                                    <div className="truncate text-sm font-semibold text-foreground">{vendorTitle}</div>
-                                    <div className="truncate text-[11px] text-muted-foreground">{vendorSub}</div>
-                                  </div>
-                                </div>
-                              </td>
-                              <td className="px-4 py-3 text-sm text-muted-foreground">{formatBillDateDisplay(issue)}</td>
-                              <td className="px-4 py-3 text-sm">
-                                {due ? (
-                                  <span className={od != null ? 'font-bold text-destructive' : 'text-muted-foreground'}>
-                                    {formatBillDateDisplay(due)}
-                                    {od != null && (
-                                      <span className="ml-1 font-bold text-destructive">Overdue ({od}d)</span>
-                                    )}
-                                  </span>
-                                ) : (
-                                  '—'
-                                )}
-                              </td>
-                              <td className="numeric-data px-4 py-3 text-right text-sm font-bold text-foreground">
-                                {CURRENCY}{' '}
-                                {Number(b.total_amount ?? b.totalAmount ?? 0).toLocaleString(undefined, {
-                                  minimumFractionDigits: 2,
-                                  maximumFractionDigits: 2,
-                                })}
-                              </td>
-                              <td className="px-4 py-3">
-                                <span
-                                  className={`inline-block rounded-full px-2.5 py-1 text-[11px] font-bold uppercase ${statusClass}`}
-                                >
-                                  {rowStatus}
-                                </span>
-                              </td>
-                              <td className="px-4 py-3 text-right">
-                                <div className="flex items-center justify-end gap-0.5">
-                                  {showView && (
-                                    <button
-                                      type="button"
-                                      onClick={() => setViewingBillId(b.id)}
-                                      className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-primary"
-                                      title="View bill"
-                                    >
-                                      <Eye className="h-4 w-4" />
-                                    </button>
-                                  )}
-                                  <button
-                                    type="button"
-                                    disabled={!purchaseBillCanEdit(b)}
-                                    onClick={async () => {
-                                      if (!purchaseBillCanEdit(b)) {
-                                        alert('This bill cannot be edited because it has been paid (fully or partially).');
-                                        return;
-                                      }
-                                      try {
-                                        const [bill, products] = await Promise.all([
-                                          procurementApi.getPurchaseBillById(b.id),
-                                          shopApi.getProducts(),
-                                        ]);
-                                        if (!bill) {
-                                          alert('Could not load bill.');
-                                          return;
-                                        }
-                                        const plist = Array.isArray(products) ? products : [];
-                                        const retailById = new Map(
-                                          plist.map((p: { id: string; retail_price?: unknown }) => [
-                                            p.id,
-                                            parseFloat(String(p.retail_price ?? 0)) || 0,
-                                          ])
-                                        );
-                                        setEditingIsDraft(bill.is_posted === false || bill.is_posted === 0);
-                                        setForm({
-                                          supplierId: bill.supplier_id || bill.supplierId || '',
-                                          billNumber: bill.bill_number || bill.billNumber || '',
-                                          billDate: (bill.bill_date || bill.billDate || '').toString().slice(0, 10),
-                                          dueDate: (bill.due_date || bill.dueDate || '').toString().slice(0, 10) || '',
-                                          items: (bill.items || []).map((it: any) => {
-                                            const pid = it.product_id || it.productId;
-                                            return {
-                                              lineId: newLineId(),
-                                              productId: pid,
-                                              quantity: Number(it.quantity) || 1,
-                                              unitCost: Number(it.unit_cost ?? it.unitCost) || 0,
-                                              retailPrice: retailById.get(pid) ?? 0,
-                                              taxAmount: Number(it.tax_amount ?? it.taxAmount) || 0,
-                                              subtotal: Number(it.subtotal) || 0,
-                                              expiryDate: isoDateFromPurchaseApi(it.expiry_date ?? it.expiryDate),
-                                              expiryHighlight: false,
-                                              batchNo: String(it.batch_no ?? it.batchNo ?? ''),
-                                            };
-                                          }),
-                                          paymentStatus: 'Credit',
-                                          paidAmount: 0,
-                                          chartAccountId: pickDefaultPayFromAccountId(payFromAccounts),
-                                          notes: bill.notes || '',
-                                        });
-                                        setVendorSearch(bill.supplier_name || '');
-                                        setEditBillId(b.id);
-                                        setAutoBillMode(false);
-                                        setShowForm(true);
-                                      } catch (err: any) {
-                                        alert(procurementHttpErr(err, 'Failed to load bill'));
-                                      }
-                                    }}
-                                    className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-primary disabled:pointer-events-none disabled:opacity-40"
-                                    title={purchaseBillCanEdit(b) ? 'Edit bill' : 'Paid bills cannot be edited'}
-                                  >
-                                    <Pencil className="h-4 w-4" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setDeleteConfirmBillId(b.id)}
-                                    className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-red-500/10 hover:text-destructive"
-                                    title="Delete bill"
-                                  >
-                                    <Trash2 className="h-4 w-4" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => shareExistingBillToWhatsApp(b.id)}
-                                    disabled={!!sharingPdfBillId}
-                                    className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-primary/10 hover:text-primary disabled:opacity-50"
-                                    title="Share purchase order PDF on WhatsApp"
-                                  >
-                                    <Share2 className={`h-4 w-4 ${sharingPdfBillId === b.id ? 'animate-pulse' : ''}`} />
-                                  </button>
-                                  {purchaseBillCanPay(b) && (
-                                    <button
-                                      type="button"
-                                      onClick={() => openQuickPay(b)}
-                                      className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-bold text-primary transition-colors hover:bg-accent"
-                                      title="Pay bill"
-                                    >
-                                      <Wallet className="h-4 w-4" />
-                                      Pay
-                                    </button>
-                                  )}
-                                </div>
-                              </td>
-                            </tr>
-                          );
-                        }
-
-                        const p = row.item;
-                        const psid = String(p.supplier_id ?? '');
-                        const pv = psid ? vendorById.get(psid) : undefined;
-                        const pVendorTitle = String(pv?.company_name || pv?.companyName || p.supplier_name || '—').trim();
-                        const pVendorSub = String(p.payment_method ?? 'Payment').trim();
-                        const paidOn = String(p.payment_date ?? p.paymentDate ?? '').slice(0, 10);
-                        const allocBills = String(p.allocated_bill_numbers ?? '').trim();
-                        const payAmt = Number(p.amount) || 0;
-                        const refTrim = String(p.reference ?? '').trim();
-                        const refLabel = refTrim || String(p.id ?? '').slice(0, 10);
-                        const payNotes = String(p.notes ?? '').trim();
-                        const payMethod = String(p.payment_method ?? '').trim();
-                        const chartPayId = String(
-                          p.payment_chart_account_id ?? p.paymentChartAccountId ?? ''
-                        ).trim();
-                        const bankLabelPay = chartPayId
-                          ? formatPayFromAccountLabel(
-                              payFromAccountById.get(chartPayId) ?? {
-                                id: chartPayId,
-                                name: String(
-                                  p.payment_chart_account_name ??
-                                    p.paymentChartAccountName ??
-                                    'Account'
-                                ),
-                                code: p.payment_chart_account_code ?? p.paymentChartAccountCode,
-                              }
-                            )
-                          : payMethod === 'Bank'
-                            ? bankAccounts.find((x) => x.id === (p.bank_account_id ?? p.bankAccountId))?.name
-                            : payMethod === 'Cash'
-                              ? 'Cash'
-                              : undefined;
-
-                        return (
-                          <tr
-                            key={`pay-${p.id}`}
-                            className="bg-emerald-50/35 hover:bg-emerald-50/55 dark:bg-emerald-950/25 dark:hover:bg-emerald-950/40 transition-colors"
-                          >
-                            <td className="px-4 py-3">
-                              <div className="flex items-center gap-2">
-                                <Wallet className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden />
-                                <div className="min-w-0">
-                                  <div className="text-sm font-bold text-emerald-800 dark:text-emerald-200">Bill payment</div>
-                                  <div className="truncate font-mono text-[11px] text-muted-foreground">{refLabel}</div>
-                                </div>
-                              </div>
-                            </td>
-                            <td className="px-4 py-3">
-                              <div className="flex items-center gap-3">
-                                <div
-                                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-bold ${rowAvatarColor(psid || p.id)}`}
-                                >
-                                  {vendorInitialsFromName(pVendorTitle || p.supplier_name || '?')}
-                                </div>
-                                <div className="min-w-0">
-                                  <div className="truncate text-sm font-semibold text-foreground">{pVendorTitle}</div>
-                                  <div className="truncate text-[11px] text-muted-foreground">{pVendorSub}</div>
-                                </div>
-                              </div>
-                            </td>
-                            <td className="px-4 py-3 text-sm text-muted-foreground">{formatBillDateDisplay(paidOn)}</td>
-                            <td className="px-4 py-3 text-sm text-muted-foreground">
-                              {allocBills ? (
-                                <span title={allocBills}>
-                                  Bills: <span className="font-medium text-foreground">{allocBills}</span>
-                                </span>
-                              ) : (
-                                '—'
-                              )}
-                            </td>
-                            <td className="numeric-data px-4 py-3 text-right text-sm font-bold text-emerald-700 dark:text-emerald-300">
-                              {CURRENCY}{' '}
-                              {payAmt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                            </td>
-                            <td className="px-4 py-3">
-                              <span className="inline-block rounded-full bg-violet-50 px-2.5 py-1 text-[11px] font-bold uppercase text-violet-700 ring-1 ring-violet-200 dark:bg-violet-950/50 dark:text-violet-200 dark:ring-violet-800">
-                                Payment
-                              </span>
-                            </td>
-                            <td className="px-4 py-3 text-right">
-                              <div className="flex items-center justify-end gap-0.5">
-                                <button
-                                  type="button"
-                                  onClick={() => setEditSupplierPaymentId(p.id)}
-                                  className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-primary"
-                                  title="Edit payment"
-                                >
-                                  <Pencil className="h-4 w-4" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setDeleteSupplierPaymentId(p.id)}
-                                  className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-red-500/10 hover:text-destructive"
-                                  title="Delete payment"
-                                >
-                                  <Trash2 className="h-4 w-4" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const phone = resolveVendorWhatsAppPhone(psid, vendorsFromApi);
-                                    const pidStr = p.id != null ? String(p.id).trim() : '';
-                                    openSupplierPaymentConfirmationWhatsApp(
-                                      buildSupplierPaymentConfirmationMessage({
-                                        vendorName: pVendorTitle || String(p.supplier_name ?? 'Supplier').trim(),
-                                        currency: CURRENCY,
-                                        amount: payAmt,
-                                        paymentDateYmd: paidOn,
-                                        paymentMethod: payMethod || '—',
-                                        bankLabel: bankLabelPay,
-                                        reference: refTrim || undefined,
-                                        appliedToBills: allocBills ? `Bill(s): ${allocBills}` : undefined,
-                                        notes: payNotes || undefined,
-                                        shopName: receiptShop.name,
-                                        externalPaymentRef:
-                                          pidStr && !isUuidString(pidStr) && pidStr !== refTrim ? pidStr : undefined,
-                                      }),
-                                      phone
-                                    );
-                                  }}
-                                  className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-primary/10 hover:text-primary"
-                                  title="Send payment confirmation on WhatsApp (vendor contact)"
-                                >
-                                  <Share2 className="h-4 w-4" aria-hidden />
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
-              </div>
-              </div>
-
-              {ledgerPaginationEnabled && filteredSortedLedgerRows.length > 0 && (
-                <div className="flex shrink-0 flex-col gap-3 border-t border-border px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
-                  <span className="text-xs text-muted-foreground">
-                    Showing {(billSafePage - 1) * BILL_LIST_PAGE_SIZE + 1} to{' '}
-                    {Math.min(billSafePage * BILL_LIST_PAGE_SIZE, filteredSortedLedgerRows.length)} of{' '}
-                    {filteredSortedLedgerRows.length} entries
-                  </span>
-                  <div className="flex items-center justify-end gap-1">
-                    <button
-                      type="button"
-                      onClick={() => setBillListPage((p) => Math.max(1, p - 1))}
-                      disabled={billSafePage <= 1}
-                      className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted disabled:opacity-30"
-                      aria-label="Previous page"
-                    >
-                      <ChevronLeft className="h-4 w-4" />
-                    </button>
-                    {Array.from({ length: Math.min(billTotalPages, 5) }, (_, i) => {
-                      let pageNum: number;
-                      if (billTotalPages <= 5) {
-                        pageNum = i + 1;
-                      } else if (billSafePage <= 3) {
-                        pageNum = i + 1;
-                      } else if (billSafePage >= billTotalPages - 2) {
-                        pageNum = billTotalPages - 4 + i;
-                      } else {
-                        pageNum = billSafePage - 2 + i;
-                      }
-                      return (
-                        <button
-                          key={pageNum}
-                          type="button"
-                          onClick={() => setBillListPage(pageNum)}
-                          className={`h-8 min-w-[32px] rounded-md text-xs font-semibold transition-colors ${
-                            billSafePage === pageNum
-                              ? 'bg-primary text-primary-foreground shadow-sm'
-                              : 'text-muted-foreground hover:bg-muted'
-                          }`}
-                        >
-                          {pageNum}
-                        </button>
-                      );
-                    })}
-                    <button
-                      type="button"
-                      onClick={() => setBillListPage((p) => Math.min(billTotalPages, p + 1))}
-                      disabled={billSafePage >= billTotalPages}
-                      className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted disabled:opacity-30"
-                      aria-label="Next page"
-                    >
-                      <ChevronRight className="h-4 w-4" />
-                    </button>
-                  </div>
-                </div>
-              )}
-              {selectedVendorFilterId && selectedVendorLedgerSummary && (
-                <div
-                  className="shrink-0 border-t border-border bg-muted/35 px-3 py-2.5 dark:bg-muted/20"
-                  role="status"
-                  aria-label={`${selectedVendorLedgerSummary.vendorLabel} ledger summary`}
-                >
-                  <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-x-6 sm:gap-y-1">
-                    <span className="text-xs font-bold text-foreground">
-                      {selectedVendorLedgerSummary.vendorLabel}
-                      <span className="ml-1.5 font-normal text-muted-foreground">— summary</span>
-                    </span>
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] sm:text-xs">
-                      <span className="text-muted-foreground">
-                        <span className="font-semibold text-foreground">{selectedVendorLedgerSummary.billCount}</span> bill
-                        {selectedVendorLedgerSummary.billCount === 1 ? '' : 's'}
-                        <span className="mx-1.5 text-border">·</span>
-                        Total billed{' '}
-                        <span className="whitespace-nowrap font-semibold tabular-nums text-foreground">
-                          {CURRENCY}{' '}
-                          {selectedVendorLedgerSummary.billsTotalGross.toLocaleString(undefined, {
-                            minimumFractionDigits: 2,
-                            maximumFractionDigits: 2,
-                          })}
-                        </span>
-                        <span className="mx-1.5 text-border">·</span>
-                        Balance due{' '}
-                        <span
-                          className={`whitespace-nowrap font-semibold tabular-nums ${
-                            selectedVendorLedgerSummary.billsBalanceDue > 0 ? 'text-destructive' : 'text-foreground'
-                          }`}
-                        >
-                          {CURRENCY}{' '}
-                          {selectedVendorLedgerSummary.billsBalanceDue.toLocaleString(undefined, {
-                            minimumFractionDigits: 2,
-                            maximumFractionDigits: 2,
-                          })}
-                        </span>
-                      </span>
-                      <span className="text-muted-foreground">
-                        <span className="font-semibold text-foreground">{selectedVendorLedgerSummary.paymentCount}</span>{' '}
-                        payment
-                        {selectedVendorLedgerSummary.paymentCount === 1 ? '' : 's'}
-                        <span className="mx-1.5 text-border">·</span>
-                        Total paid{' '}
-                        <span className="whitespace-nowrap font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
-                          {CURRENCY}{' '}
-                          {selectedVendorLedgerSummary.paymentsTotal.toLocaleString(undefined, {
-                            minimumFractionDigits: 2,
-                            maximumFractionDigits: 2,
-                          })}
-                        </span>
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
+    const tabBody =
+      tab === 'orders' ? (
+        <div data-owner="WP-15" className="rounded-[14px] border border-border bg-surface-1">
+          <EmptyState
+            title="Purchase orders are not available yet"
+            description="Not available yet: ordering first and receiving the stock later, with any shortfall kept on the order. For now, enter a purchase bill when the goods arrive."
+            action={<Button onClick={() => openNewPurchaseBillForm()}>New bill</Button>}
+          />
         </div>
+      ) : tab === 'suppliers' ? (
+        <SuppliersSplitView
+          suppliers={supplierRows}
+          bills={sortedBills}
+          payments={sortedPayments}
+          loading={loadingData}
+          selectedId={selectedVendorFilterId}
+          onSelect={setSelectedVendorFilterId}
+          onNewSupplier={() => {
+            setAddVendorInitialName('');
+            setShowAddVendorModal(true);
+          }}
+          onEditSuppliers={() => onEditSuppliers?.()}
+          onPay={openQuickPay}
+          onNewBill={(id) => openNewPurchaseBillForm(id)}
+          onSuggestedBill={(id) => {
+            setSelectedVendorFilterId(id);
+            openAutoPurchaseBill(id);
+          }}
+          suggestedBusy={autoBillLoading}
+        />
+      ) : tab === 'payments' ? (
+        <PaymentsListView
+          payments={sortedPayments}
+          loading={loadingData}
+          supplierName={supplierNameOf}
+          accountLabel={paymentAccountLabel}
+          onRecord={() => {
+            setBillFilter('due');
+            onTabChange?.('bills');
+          }}
+          onEdit={(id) => setCorrection({ entity: 'supplier_payment', id, action: 'edit' })}
+          onReverse={(id) => setCorrection({ entity: 'supplier_payment', id, action: 'reverse' })}
+          onConfirm={sendPaymentConfirmation}
+        />
+      ) : tab === 'received' ? (
+        <StockReceivedView bills={sortedBills} loading={loadingData} supplierName={supplierNameOf} onView={setViewingBillId} />
+      ) : (
+        <BillsListView canExport={roleHasReportPermission(user?.role,'reports.export')}
+          bills={sortedBills}
+          loading={loadingData}
+          supplierName={supplierNameOf}
+          filter={billFilter}
+          onFilterChange={setBillFilter}
+          onNewBill={() => openNewPurchaseBillForm()}
+          canPay={purchaseBillCanPay}
+          onContinue={(id) => void openBillInForm(id)}
+          onDelete={setDeleteConfirmBillId}
+          onPay={openQuickPay}
+          onView={setViewingBillId}
+          onEdit={(id) => setCorrection({ entity: 'purchase_bill', id, action: 'edit' })}
+          onReverse={(id) => setCorrection({ entity: 'purchase_bill', id, action: 'reverse' })}
+          onShare={(id) => void shareExistingBillToWhatsApp(id)}
+          sharingId={sharingPdfBillId}
+        />
+      );
 
-        <Modal
-          isOpen={!!viewingBillId}
+    return (
+      <div className="flex min-h-0 flex-1 flex-col gap-4">
+        {showForm ? (
+          billPage
+        ) : (
+          <>
+            <PurchasesKpis bills={bills} />
+            {tabBody}
+          </>
+        )}
+
+        <BillViewDialog
+          open={!!viewingBillId}
+          loading={viewBillLoading}
+          bill={viewingBillDetail}
           onClose={() => {
             setViewingBillId(null);
             setViewingBillDetail(null);
           }}
-          title={viewingBillDetail ? `Bill #${viewingBillDetail.bill_number || viewingBillDetail.billNumber || ''}` : 'Purchase bill'}
-          size="lg"
-        >
-          {viewBillLoading ? (
-            <p className="py-8 text-center text-sm text-muted-foreground">Loading…</p>
-          ) : viewingBillDetail ? (
-            <div className="space-y-4 text-sm">
-              <div className="grid gap-2 sm:grid-cols-2">
-                <div>
-                  <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Supplier</span>
-                  <p className="font-medium text-foreground">
-                    {viewingBillDetail.supplier_name || viewingBillDetail.supplierName || '—'}
-                  </p>
-                </div>
-                <div>
-                  <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Status</span>
-                  <p className="font-medium text-foreground">
-                    {viewingBillDetail.is_posted === false || viewingBillDetail.is_posted === 0
-                      ? 'Draft'
-                      : viewingBillDetail.status || '—'}
-                  </p>
-                </div>
-                <div>
-                  <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Issue date</span>
-                  <p className="text-foreground">
-                    {formatBillDateDisplay(String(viewingBillDetail.bill_date || viewingBillDetail.billDate || '').slice(0, 10))}
-                  </p>
-                </div>
-                <div>
-                  <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Due date</span>
-                  <p className="text-foreground">
-                    {viewingBillDetail.due_date || viewingBillDetail.dueDate
-                      ? formatBillDateDisplay(String(viewingBillDetail.due_date || viewingBillDetail.dueDate).slice(0, 10))
-                      : '—'}
-                  </p>
-                </div>
-                <div>
-                  <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Total</span>
-                  <p className="font-semibold tabular-nums text-foreground">
-                    {CURRENCY}{' '}
-                    {Number(viewingBillDetail.total_amount ?? viewingBillDetail.totalAmount ?? 0).toLocaleString(undefined, {
-                      minimumFractionDigits: 2,
-                      maximumFractionDigits: 2,
-                    })}
-                  </p>
-                </div>
-                <div>
-                  <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Balance due</span>
-                  <p className="font-semibold tabular-nums text-foreground">
-                    {CURRENCY}{' '}
-                    {Number(viewingBillDetail.balance_due ?? viewingBillDetail.balanceDue ?? 0).toLocaleString(undefined, {
-                      minimumFractionDigits: 2,
-                      maximumFractionDigits: 2,
-                    })}
-                  </p>
-                </div>
-              </div>
-              {Array.isArray(viewingBillDetail.items) && viewingBillDetail.items.length > 0 && (
-                <div className="overflow-x-auto rounded-lg border border-border">
-                  <table className="w-full text-left text-xs">
-                    <thead className="bg-muted/60 text-[10px] font-semibold uppercase text-muted-foreground">
-                      <tr>
-                        <th className="px-3 py-2">Product</th>
-                        <th className="px-3 py-2 text-right">Qty</th>
-                        <th className="px-3 py-2 text-right">Unit</th>
-                        <th className="px-3 py-2 text-right">Subtotal</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-border">
-                      {viewingBillDetail.items.map((it: any, idx: number) => (
-                        <tr key={idx}>
-                          <td className="px-3 py-2 text-foreground">
-                            {it.product_name || it.productName || it.product_id || '—'}
-                          </td>
-                          <td className="numeric-data px-3 py-2 text-right">{Number(it.quantity) || 0}</td>
-                          <td className="numeric-data px-3 py-2 text-right">
-                            {CURRENCY} {Number(it.unit_cost ?? it.unitCost ?? 0).toLocaleString()}
-                          </td>
-                          <td className="numeric-data px-3 py-2 text-right font-medium">
-                            {CURRENCY} {Number(it.subtotal ?? 0).toLocaleString()}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-              {(viewingBillDetail.notes || '').trim() ? (
-                <div>
-                  <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Notes</span>
-                  <p className="mt-1 whitespace-pre-wrap text-foreground">{String(viewingBillDetail.notes)}</p>
-                </div>
-              ) : null}
-            </div>
-          ) : (
-            <p className="py-6 text-center text-sm text-muted-foreground">Could not load this bill.</p>
-          )}
-        </Modal>
+        />
 
-        {deleteConfirmBillId && (
-          <div
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50"
-            onClick={() => !updating && setDeleteConfirmBillId(null)}
-          >
-            <div className="w-full max-w-sm rounded-xl bg-card p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
-              <p className="mb-4 font-medium text-foreground">
-                Delete this purchase bill?
-                {deleteConfirmBillId &&
-                bills.find((x) => x.id === deleteConfirmBillId)?.is_posted === false
-                  ? ' This draft will be removed (no inventory or accounting to reverse).'
-                  : ' This will reverse accounting and inventory. Bills with supplier payments applied cannot be deleted.'}
-              </p>
-              <div className="flex gap-2">
-                <Button
-                  onClick={async () => {
-                    setUpdating(true);
-                    try {
-                      await procurementApi.deletePurchaseBill(deleteConfirmBillId);
-                      setDeleteConfirmBillId(null);
-                      showProcurementToast('Purchase bill deleted', 'success');
-                      const list = await procurementApi.getPurchaseBills();
-                      setBills(Array.isArray(list) ? list : []);
-                      syncInventoryAfterStockChange();
-                    } catch (err: any) {
-                      alert(procurementHttpErr(err, 'Failed to delete bill'));
-                    } finally {
-                      setUpdating(false);
-                    }
-                  }}
-                  disabled={updating}
-                  variant="danger"
-                >
-                  {updating ? 'Deleting...' : 'Delete'}
-                </Button>
-                <Button onClick={() => !updating && setDeleteConfirmBillId(null)} variant="secondary">
-                  Cancel
-                </Button>
-              </div>
-            </div>
+        <Modal isOpen={!!deleteConfirmBillId} onClose={() => !updating && setDeleteConfirmBillId(null)} title="Delete this purchase bill?" size="sm">
+          <p className="text-sm text-fg-muted">
+            {deletingDraft
+              ? 'This draft will be removed. Nothing was posted, so there is no stock or accounting to undo.'
+              : 'This will reverse accounting and inventory. Bills with supplier payments applied cannot be deleted.'}
+          </p>
+          <div className="mt-4 flex justify-end gap-2">
+            <Button type="button" variant="secondary" disabled={updating} onClick={() => setDeleteConfirmBillId(null)}>
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="danger"
+              loading={updating}
+              onClick={async () => {
+                if (!deleteConfirmBillId) return;
+                setUpdating(true);
+                try {
+                  await procurementApi.deletePurchaseBill(deleteConfirmBillId);
+                  setDeleteConfirmBillId(null);
+                  showProcurementToast('Purchase bill deleted', 'success');
+                  const list = await procurementApi.getPurchaseBills();
+                  setBills(Array.isArray(list) ? list : []);
+                  syncInventoryAfterStockChange();
+                } catch (err: any) {
+                  alert(procurementHttpErr(err, 'Failed to delete bill'));
+                } finally {
+                  setUpdating(false);
+                }
+              }}
+            >
+              Delete
+            </Button>
           </div>
-        )}
-
-        <Modal
-          isOpen={!!quickPayBill}
-          onClose={() => !quickPayPaying && closeQuickPay()}
-          title={quickPaySuccess ? 'Payment recorded' : 'Pay supplier bill'}
-          size="md"
-        >
-          {quickPayBill && !quickPaySuccess && (
-            <div className="space-y-4 text-sm">
-              <div>
-                <span className="label mb-1 block">Vendor</span>
-                <p className="rounded-lg border border-border bg-muted/40 px-3 py-2.5 font-semibold text-foreground">
-                  {(() => {
-                    const sid = String(quickPayBill.supplier_id ?? quickPayBill.supplierId ?? '');
-                    const v = sid ? vendorById.get(sid) : undefined;
-                    return String(
-                      v?.company_name || v?.companyName || quickPayBill.supplier_name || v?.name || '—'
-                    ).trim();
-                  })()}
-                </p>
-              </div>
-              <div>
-                <label className="label mb-1 block" htmlFor="quick-pay-amount">
-                  Amount ({CURRENCY})
-                </label>
-                <input
-                  id="quick-pay-amount"
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  max={Number(quickPayBill.balance_due) || 0}
-                  value={quickPayForm.amount || ''}
-                  onChange={(e) => setQuickPayForm((f) => ({ ...f, amount: parseFloat(e.target.value) || 0 }))}
-                  className="input input-text w-full tabular-nums"
-                />
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Balance due: {CURRENCY}{' '}
-                  {Number(quickPayBill.balance_due || 0).toLocaleString(undefined, {
-                    minimumFractionDigits: 2,
-                    maximumFractionDigits: 2,
-                  })}
-                </p>
-              </div>
-              <div>
-                <label className="label mb-1 block" htmlFor="quick-pay-date">
-                  Payment date
-                </label>
-                <input
-                  id="quick-pay-date"
-                  type="date"
-                  value={quickPayForm.paymentDate}
-                  onChange={(e) => setQuickPayForm((f) => ({ ...f, paymentDate: e.target.value }))}
-                  className="input input-text w-full"
-                />
-                <p className="mt-0.5 text-xs text-muted-foreground">
-                  Starts from the bill issue date; change if needed.
-                </p>
-              </div>
-              <div>
-                <label className="label mb-1 block" htmlFor="quick-pay-account">
-                  Pay from
-                </label>
-                {payFromAccounts.length > 0 ? (
-                  <>
-                    <select
-                      id="quick-pay-account"
-                      value={quickPayForm.chartAccountId}
-                      onChange={(e) => setQuickPayForm((f) => ({ ...f, chartAccountId: e.target.value }))}
-                      className="input input-text w-full"
-                      required
-                    >
-                      <option value="">Select cash or bank account…</option>
-                      {payFromAccounts.map((acc) => (
-                        <option key={acc.id} value={acc.id}>
-                          {formatPayFromAccountLabel(acc)}
-                        </option>
-                      ))}
-                    </select>
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      Cash and bank accounts from Settings → Chart of Accounts.
-                    </p>
-                  </>
-                ) : (
-                  <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100">
-                    No cash or bank accounts found. Add Asset accounts under Cash & Cash Equivalents (code 111xx) in
-                    Settings → Chart of Accounts.
-                  </p>
-                )}
-              </div>
-              <div>
-                <label className="label mb-1 block" htmlFor="quick-pay-notes">
-                  Notes (optional)
-                </label>
-                <textarea
-                  id="quick-pay-notes"
-                  value={quickPayForm.notes}
-                  onChange={(e) => setQuickPayForm((f) => ({ ...f, notes: e.target.value }))}
-                  rows={2}
-                  className="input input-text w-full resize-y placeholder:text-muted-foreground"
-                  placeholder="Memo for this payment"
-                />
-              </div>
-              <div className="flex flex-col-reverse gap-2 border-t border-border pt-3 sm:flex-row sm:justify-end">
-                <button
-                  type="button"
-                  disabled={quickPayPaying}
-                  onClick={() => closeQuickPay()}
-                  className="btn-secondary rounded-lg px-4 py-2.5 text-sm font-semibold"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  disabled={
-                    quickPayPaying || !quickPayForm.chartAccountId || payFromAccounts.length === 0
-                  }
-                  onClick={() => void submitQuickPay()}
-                  className="btn-primary rounded-lg px-5 py-2.5 text-sm font-semibold disabled:opacity-50"
-                >
-                  {quickPayPaying ? 'Processing…' : 'Pay'}
-                </button>
-              </div>
-            </div>
-          )}
-          {quickPaySuccess && (
-            <div className="space-y-4 text-sm">
-              <p className="text-muted-foreground">
-                Payment saved and the bill has been updated. You can share the purchase bill as a PDF or send a payment
-                confirmation message to the vendor on WhatsApp (uses the mobile number saved on the vendor record).
-              </p>
-              <div className="flex flex-col gap-2 sm:flex-row">
-                <button
-                  type="button"
-                  onClick={() => void shareExistingBillToWhatsApp(quickPaySuccess.billId)}
-                  disabled={!!sharingPdfBillId}
-                  className="btn-primary inline-flex flex-1 items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold disabled:opacity-50"
-                >
-                  <Share2 className="h-4 w-4" />
-                  Share bill (PDF)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const phone = resolveVendorWhatsAppPhone(quickPaySuccess.supplierId, vendorsFromApi);
-                    openSupplierPaymentConfirmationWhatsApp(
-                      buildSupplierPaymentConfirmationMessage({
-                        vendorName: quickPaySuccess.vendorName,
-                        currency: CURRENCY,
-                        amount: quickPaySuccess.amount,
-                        paymentDateYmd: quickPaySuccess.paymentDate,
-                        paymentMethod: quickPaySuccess.paymentMethod,
-                        bankLabel: quickPaySuccess.bankLabel,
-                        reference: quickPaySuccess.reference,
-                        appliedToBills: quickPaySuccess.billNumber ? `Bill #${quickPaySuccess.billNumber}` : undefined,
-                        notes: quickPaySuccess.notes || undefined,
-                        shopName: receiptShop.name,
-                        pendingOfflineNote: !quickPaySuccess.synced,
-                        localSyncRef: quickPaySuccess.localId,
-                        externalPaymentRef:
-                          quickPaySuccess.paymentId && !isUuidString(quickPaySuccess.paymentId)
-                            ? quickPaySuccess.paymentId
-                            : undefined,
-                      }),
-                      phone
-                    );
-                  }}
-                  className="btn-secondary inline-flex flex-1 items-center justify-center gap-2 rounded-xl border-primary/30 px-4 py-2.5 text-sm font-semibold text-primary"
-                >
-                  <Share2 className="h-4 w-4" />
-                  Send payment confirmation (WhatsApp)
-                </button>
-              </div>
-              <button
-                type="button"
-                onClick={() => closeQuickPay()}
-                className="btn-secondary w-full rounded-lg px-4 py-2.5 text-sm font-semibold"
-              >
-                Done
-              </button>
-            </div>
-          )}
         </Modal>
+
+        <QuickPayDialog
+          bill={quickPayBill}
+          done={!!quickPaySuccess}
+          vendorName={quickPayVendor}
+          form={quickPayForm}
+          onFormChange={setQuickPayForm}
+          payFromAccounts={payFromAccounts}
+          paying={quickPayPaying}
+          sharing={!!sharingPdfBillId}
+          onClose={closeQuickPay}
+          onSubmit={() => void submitQuickPay()}
+          onShareBill={() => {
+            if (quickPaySuccess) void shareExistingBillToWhatsApp(quickPaySuccess.billId);
+          }}
+          onSendConfirmation={() => {
+            if (!quickPaySuccess) return;
+            const phone = resolveVendorWhatsAppPhone(quickPaySuccess.supplierId, vendorsFromApi);
+            openSupplierPaymentConfirmationWhatsApp(
+              buildSupplierPaymentConfirmationMessage({
+                vendorName: quickPaySuccess.vendorName,
+                currency: CURRENCY,
+                amount: quickPaySuccess.amount,
+                paymentDateYmd: quickPaySuccess.paymentDate,
+                paymentMethod: quickPaySuccess.paymentMethod,
+                bankLabel: quickPaySuccess.bankLabel,
+                reference: quickPaySuccess.reference,
+                appliedToBills: quickPaySuccess.billNumber ? `Bill #${quickPaySuccess.billNumber}` : undefined,
+                notes: quickPaySuccess.notes || undefined,
+                shopName: receiptShop.name,
+                pendingOfflineNote: !quickPaySuccess.synced,
+                localSyncRef: quickPaySuccess.localId,
+                externalPaymentRef:
+                  quickPaySuccess.paymentId && !isUuidString(quickPaySuccess.paymentId) ? quickPaySuccess.paymentId : undefined,
+              }),
+              phone
+            );
+          }}
+        />
 
         <SupplierPaymentEditDialog
           paymentId={editSupplierPaymentId}
           vendors={vendors as any[]}
           payFromAccounts={payFromAccounts}
           onClose={() => setEditSupplierPaymentId(null)}
-          onSaved={() => {
-            showProcurementToast('Payment updated', 'success');
-            loadBillsAndFormData();
+          onSubmitCorrection={(edited) => {
+            const id = editSupplierPaymentId;
+            if (!id) return;
+            setCorrection({
+              entity: 'supplier_payment',
+              id,
+              action: 'edit',
+              edited,
+              reason: correctionReasonRef.current?.id === id ? correctionReasonRef.current.reason : undefined,
+            });
           }}
         />
 
-        <SupplierPaymentDeleteDialog
-          paymentId={deleteSupplierPaymentId}
-          onClose={() => setDeleteSupplierPaymentId(null)}
-          onDeleted={() => {
-            showProcurementToast('Payment removed — bills updated', 'success');
-            loadBillsAndFormData();
-          }}
-        />
+        {correction && (
+          <CorrectionDialog
+            open
+            entity={correction.entity}
+            id={correction.id}
+            initialAction={correction.action}
+            edited={correction.edited}
+            initialReason={correction.reason}
+            onContinueEdit={(reason) => {
+              correctionReasonRef.current = { id: correction.id, reason };
+              if (correction.entity === 'purchase_bill') void openBillInForm(correction.id);
+              else setEditSupplierPaymentId(correction.id);
+            }}
+            onClose={() => setCorrection(null)}
+            onDone={() => {
+              correctionReasonRef.current = null;
+              if (showForm) closeForm();
+              loadBillsAndFormData();
+              syncInventoryAfterStockChange();
+            }}
+          />
+        )}
 
         <AddVendorModal
           isOpen={showAddVendorModal}
           onClose={() => setShowAddVendorModal(false)}
           initialName={addVendorInitialName}
           onSaved={(created) => {
-            setForm((f) => ({ ...f, supplierId: created.id }));
-            setVendorSearch(`${created.name}${created.company_name ? ` (${created.company_name})` : ''}`);
+            if (showForm) {
+              setForm((f) => ({ ...f, supplierId: created.id }));
+              setVendorSearch(`${created.name}${created.company_name ? ` (${created.company_name})` : ''}`);
+            } else {
+              setSelectedVendorFilterId(created.id);
+            }
             loadBillsAndFormData();
           }}
         />

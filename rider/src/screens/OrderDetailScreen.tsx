@@ -1,3 +1,5 @@
+import {DeliveryMap,type Fix} from '../components/DeliveryMap';
+import {hybrid} from '../lib/hybrid';
 import { useCallback, useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { riderApi, type DeliveryProofPayload } from '../api';
@@ -13,10 +15,13 @@ import { whatsappCustomerUrl } from '../utils/phone';
 import { Link } from 'react-router-dom';
 
 type Detail = {
+  reportLocked?:boolean;
+  reportAmount?:number;
   order_id: string;
   order_number: string;
   delivery_status: string;
   accepted_at?: string | null;
+  authorized?:boolean;
   arrived_at?: string | null;
   delivery_address: string;
   delivery_lat?: string | number | null;
@@ -43,7 +48,14 @@ export default function OrderDetailScreen() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [routeInfo, setRouteInfo] = useState<RouteInfo | null>(null);
+  const [fix,setFix]=useState<Fix|null>(null)
+  useEffect(()=>{
+    const update=(e:Event)=>setFix((e as CustomEvent<Fix>).detail)
+    window.addEventListener('rider:gps',update)
+    return ()=>window.removeEventListener('rider:gps',update)
+  },[])
   const [riderPos, setRiderPos] = useState<{ lat: number; lng: number } | null>(null);
+  const [physical,setPhysical]=useState(false);
   const [showProof, setShowProof] = useState(false);
   const [showFailed, setShowFailed] = useState(false);
   const netOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
@@ -66,17 +78,27 @@ export default function OrderDetailScreen() {
       .finally(() => setLoading(false));
   }, [orderId]);
 
+  useEffect(()=>{
+    setPhysical(false);
+    if(!orderId||!hybrid())return;
+    let active=true;
+    const update=()=>riderApi.getOrder(orderId).then(data=>{if(active)setD(data as Detail)}).catch(()=>{});
+    const timer=window.setInterval(update,3500);
+    window.addEventListener('online',update);
+    return ()=>{active=false;window.clearInterval(timer);window.removeEventListener('online',update)};
+  },[orderId]);
+
   const run = async (fn: () => Promise<unknown>, offlineType?: Parameters<typeof enqueue>[0]['type']) => {
     setBusy(true);
     setErr('');
     try {
-      if (!netOnline && offlineType && orderId) {
+      if (!hybrid() && !netOnline && offlineType && orderId) {
         enqueue({ type: offlineType, orderId });
         showToast('Queued for sync when online');
         return;
       }
       await fn();
-      await refreshProfile();
+      if(!hybrid()||navigator.onLine)await refreshProfile();
       bumpDeliveryFeed();
       await reload();
     } catch (e: unknown) {
@@ -115,11 +137,11 @@ export default function OrderDetailScreen() {
   const custLat = Number.isFinite(lat) ? lat : null;
   const custLng = Number.isFinite(lng) ? lng : null;
   const ds = d.delivery_status;
-  const showAccept = ds === 'ASSIGNED' && !d.accepted_at;
-  const showPicked = ds === 'ASSIGNED' && !!d.accepted_at;
+  const showAccept = ds === 'ASSIGNED' && !d.authorized && !d.accepted_at;
+  const showPicked = ds === 'ASSIGNED' && (!!d.authorized || !!d.accepted_at);
   const showOnWay = ds === 'PICKED';
   const showArrived = ds === 'ON_THE_WAY' && !d.arrived_at;
-  const canComplete = ds === 'ON_THE_WAY' || ds === 'PICKED';
+  const canComplete = !d.reportLocked && (ds === 'ON_THE_WAY' || ds === 'PICKED' || (hybrid()&&showPicked&&physical));
   const done = ds === 'DELIVERED' || ds === 'FAILED';
   const isCod = isCodPayment(d.payment_method);
   const tel =
@@ -134,14 +156,14 @@ export default function OrderDetailScreen() {
 
   return (
     <div className="order-detail-page order-detail-page--enterprise">
-      <div className="order-detail-page__map-stack">
+      {(!hybrid()||!done)&&<div className="order-detail-page__map-stack">
         <div className="order-detail-page__map">
-          <GoogleDeliveryMap
+          {hybrid()?<DeliveryMap lat={lat} lng={lng} fix={fix}/>:<GoogleDeliveryMap
             customerLat={custLat}
             customerLng={custLng}
             onRouteInfo={onRouteInfo}
             onRiderPosition={setRiderPos}
-          />
+          />}
         </div>
         {canNav ? (
           <div
@@ -160,7 +182,7 @@ export default function OrderDetailScreen() {
             }}
           >
             <span style={{ flex: 1, fontWeight: 700 }}>
-              {routeInfo ? `${routeInfo.durationText} · ${routeInfo.distanceText}` : 'Calculating route…'}
+              {hybrid()?'Driving ETA unavailable':routeInfo ? `${routeInfo.durationText} · ${routeInfo.distanceText}` : (import.meta.env.VITE_GOOGLE_MAPS_API_KEY?.trim() ? 'Calculating route…' : 'Live ETA unavailable')}
             </span>
             <button
               type="button"
@@ -172,11 +194,11 @@ export default function OrderDetailScreen() {
             </button>
           </div>
         ) : null}
-      </div>
+      </div>}
 
       <BottomSheetPanel title="">
-        <button type="button" className="r-btn r-btn--ghost" style={{ width: 'auto', marginBottom: 8 }} onClick={() => nav(-1)}>
-          ← Back
+        <button type="button" className="r-btn r-btn--ghost" style={{ width: 'auto', marginBottom: 8 }} onClick={() => done&&hybrid()?nav("/",{replace:true}):nav(-1)}>
+          {done&&hybrid()?'← Dashboard':'← Back'}
         </button>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
           <div>
@@ -191,16 +213,16 @@ export default function OrderDetailScreen() {
         </div>
         <p style={{ color: 'var(--r-muted)', margin: '8px 0' }}>{d.delivery_address}</p>
         {d.delivery_notes ? <p style={{ fontSize: 14 }}>Note: {d.delivery_notes}</p> : null}
-        {isCod ? (
+        {isCod && (!hybrid() || !done&&!d.reportLocked) ? (
           <p style={{ fontWeight: 800, color: '#c2410c', margin: '12px 0' }}>Collect {formatPkr(d.grand_total)}</p>
         ) : null}
-        <Link to={`/chat/${orderId}`} className="r-btn r-btn--outline" style={{ marginBottom: 10, textDecoration: 'none', textAlign: 'center' }}>
-          Chat with dispatch
-        </Link>
+        {(!hybrid()||!done&&!showAccept&&!d.reportLocked)&&<Link to={`/chat/${orderId}`} className="r-btn r-btn--outline" style={{ marginBottom: 10, textDecoration: 'none', textAlign: 'center' }}>
+          Chat with customer and shop
+        </Link>}
 
         {!done ? (
           <div className="r-action-grid">
-            {canNav ? (
+            {canNav && !hybrid() ? (
               <button
                 type="button"
                 className="r-btn r-btn--outline"
@@ -214,6 +236,7 @@ export default function OrderDetailScreen() {
                 WhatsApp
               </a>
             ) : null}
+            {hybrid()&&d.arrived_at&&!done&&<strong role="status">Arrived</strong>}
             {showArrived ? (
               <button
                 type="button"
@@ -234,12 +257,16 @@ export default function OrderDetailScreen() {
             Accept order
           </button>
         ) : null}
-        {showPicked ? (
+        {hybrid()&&showAccept&&<button type="button" className="r-btn r-btn--danger" disabled={busy}
+          onClick={async()=>{try{await riderApi.reject(orderId);bumpDeliveryFeed();nav('/queue')}catch{showToast('Check assignment and try again')}}}>Reject assignment</button>}
+        {hybrid()&&showPicked&&!d.reportLocked&&<label><input type="checkbox" checked={physical} onChange={e=>setPhysical(e.currentTarget.checked)}/>
+          I received the goods and challan from staff. Pickup synchronization is pending.</label>}
+        {showPicked && !hybrid() ? (
           <button type="button" className="r-btn r-btn--primary" disabled={busy} onClick={() => run(() => riderApi.picked(orderId), 'picked')}>
             Picked up
           </button>
         ) : null}
-        {showOnWay ? (
+        {showOnWay && !d.reportLocked ? (
           <button type="button" className="r-btn r-btn--primary" disabled={busy} onClick={() => run(() => riderApi.onTheWay(orderId), 'onTheWay')}>
             On the way
           </button>

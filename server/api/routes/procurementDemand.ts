@@ -1,8 +1,9 @@
+import { editionRouter } from '../editionRouter.js';
 import express from 'express';
 import { getProcurementDemandService } from '../../services/procurementDemandService.js';
 import { checkRole } from '../../middleware/roleMiddleware.js';
 
-const router = express.Router();
+const router = editionRouter('shop/procurement/demand');
 
 router.get('/vendor-auto-bill', checkRole(['admin', 'accountant']), async (req: any, res) => {
   try {

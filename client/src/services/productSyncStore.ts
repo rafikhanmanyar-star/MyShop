@@ -138,6 +138,17 @@ export async function getAllPendingProducts(): Promise<PendingProductItem[]> {
   });
 }
 
+/** CB-2: items a page left 'syncing' when it closed or reloaded mid-send (read under the outbox lock). */
+export async function getInterruptedProducts(): Promise<PendingProductItem[]> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readonly');
+    const req = tx.objectStore(STORE_NAME).getAll();
+    req.onsuccess = () => { db.close(); resolve((req.result as PendingProductItem[]).filter((i) => i.status === 'syncing')); };
+    req.onerror = () => { db.close(); reject(req.error); };
+  });
+}
+
 export async function setProductStatus(
   localId: string,
   status: PendingProductItem['status'],

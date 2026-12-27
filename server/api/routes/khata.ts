@@ -1,9 +1,13 @@
+import { editionRouter } from '../editionRouter.js';
+import { idempotent } from '../../services/idempotency.js';
+import { CashDrawerRefused } from '../../services/cashDrawer.js';
 import express from 'express';
 import { checkRole } from '../../middleware/roleMiddleware.js';
 import { getKhataService } from '../../services/khataService.js';
 import { normalizePakistanMobileTo92Digits } from '../../utils/pakistanMobile.js';
+import { errorBody } from '../../services/corrections/types.js';
 
-const router = express.Router();
+const router = editionRouter('shop/khata');
 
 router.get('/ledger', checkRole(['admin', 'pos_cashier', 'accountant']), async (req: any, res) => {
   try {
@@ -61,7 +65,7 @@ router.put('/ledger/:entryId', checkRole(['admin', 'pos_cashier', 'accountant'])
     if (!ok) return res.status(404).json({ error: 'Ledger entry not found' });
     res.json({ ok: true });
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    res.status(error?.statusCode || 500).json(errorBody(error));
   }
 });
 
@@ -72,11 +76,11 @@ router.delete('/ledger/:entryId', checkRole(['admin', 'pos_cashier', 'accountant
     if (!ok) return res.status(404).json({ error: 'Ledger entry not found' });
     res.json({ ok: true });
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    res.status(error?.statusCode || 500).json(errorBody(error));
   }
 });
 
-router.post('/receive-payment', checkRole(['admin', 'pos_cashier', 'accountant']), async (req: any, res) => {
+router.post('/receive-payment', checkRole(['admin', 'pos_cashier', 'accountant']), idempotent('khata_payment.create'), async (req: any, res) => {
   try {
     const { customerId, amount, note, bankAccountId, applyToLedgerId, allocations } = req.body || {};
     if (!customerId || amount == null || Number(amount) <= 0) {
@@ -104,11 +108,16 @@ router.post('/receive-payment', checkRole(['admin', 'pos_cashier', 'accountant']
       bankAccountId,
       applyToLedgerId: typeof applyToLedgerId === 'string' && applyToLedgerId.trim() ? applyToLedgerId.trim() : null,
       allocations: parsedAllocations,
+      // Who receives it comes from the session; the cash source is a request the service checks (UAT F11/F13).
+      userId: req.userId ?? null,
+      userRole: req.userRole ?? null,
+      cashSource: req.body?.cashSource ?? null,
     });
     res.status(201).json({ id, message: 'Payment recorded' });
   } catch (error: any) {
+    if (error instanceof CashDrawerRefused) return res.status(error.statusCode).json({ error: error.message, code: error.code });
     const msg = String(error?.message || '');
-    const bad = /exceeds|already fully|not found|does not belong|only be applied/i.test(msg);
+    const bad = /exceeds|already fully|not found|does not belong|only be applied|must be a positive|must be positive|must equal|Duplicate invoice/i.test(msg);
     res.status(bad ? 400 : 500).json({ error: error.message });
   }
 });

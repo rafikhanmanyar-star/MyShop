@@ -1,26 +1,18 @@
 /**
  * Serialize DB timestamps for API clients.
- * TIMESTAMP WITHOUT TIME ZONE columns store UTC wall-clock; node-pg may attach the
- * process local zone when building Date objects — we re-encode wall-clock digits as UTC.
+ * TIMESTAMP WITHOUT TIME ZONE columns hold wall clock in the database's storage zone (utils/storageTime.ts:
+ * UTC in Cloud; a desktop PostgreSQL's own zone). node-pg Date values are already read in that zone, so they are
+ * sent as they are; a zone-less string is read in the storage zone as well.
  */
+import { getStorageTimezone, parseWallClock } from './storageTime.js';
+
 export function toApiInstant(value: unknown): string {
   if (value == null || value === '') {
     return new Date(0).toISOString();
   }
 
   if (value instanceof Date) {
-    if (!Number.isFinite(value.getTime())) return new Date(0).toISOString();
-    return new Date(
-      Date.UTC(
-        value.getFullYear(),
-        value.getMonth(),
-        value.getDate(),
-        value.getHours(),
-        value.getMinutes(),
-        value.getSeconds(),
-        value.getMilliseconds()
-      )
-    ).toISOString();
+    return Number.isFinite(value.getTime()) ? value.toISOString() : new Date(0).toISOString();
   }
 
   const s = String(value).trim();
@@ -31,8 +23,6 @@ export function toApiInstant(value: unknown): string {
     return Number.isFinite(d.getTime()) ? d.toISOString() : new Date(0).toISOString();
   }
 
-  const norm = s.includes('T') ? s : s.replace(' ', 'T');
-  const base = norm.replace(/\.\d+$/, '');
-  const d = new Date(`${base}Z`);
+  const d = parseWallClock(s.replace('T', ' '), getStorageTimezone());
   return Number.isFinite(d.getTime()) ? d.toISOString() : new Date(0).toISOString();
 }

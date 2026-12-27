@@ -37,6 +37,18 @@ export function roleHasReportPermission(role: string | undefined, perm: ReportPe
   return ROLE_MATRIX[role]?.has(perm) ?? false;
 }
 
+/** Queued files retain their original content. Re-check scope at download. */
+export function canDownloadReport(payload:unknown,role:string|undefined,branchId?:string|null){
+  if(!roleHasReportPermission(role,'reports.export'))return false;
+  try {
+    const job=typeof payload==='string'?JSON.parse(payload):payload;
+    if(!job || typeof job!=='object' || Array.isArray(job))return false;
+    if(job.reportCategory==='audit' && !roleHasReportPermission(role,'reports.audit'))return false;
+    if(job.hybridBuyer===true && role!=='admin')return false;
+    return !branchId || job.branchId===branchId;
+  }catch{return false}
+}
+
 export function requireReportPermission(perm: ReportPermission) {
   return (req: TenantRequest, res: Response, next: NextFunction) => {
     const role = req.user?.role;

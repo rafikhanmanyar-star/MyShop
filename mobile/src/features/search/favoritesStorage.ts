@@ -1,4 +1,6 @@
-const key = (shopSlug: string) => `myshop_favorite_product_ids_${shopSlug}`;
+import { workOwner } from '../../services/mobileSession';
+import { scopeKey } from '../../services/channel';
+const key = (shopSlug: string) => `myshop_favorite_product_ids_${workOwner(shopSlug) ?? scopeKey(shopSlug)+':guest'}`;
 
 export function getFavoriteIds(shopSlug: string): Set<string> {
     try {

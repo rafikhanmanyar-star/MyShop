@@ -1,4 +1,7 @@
+import Modal from '../../ui/Modal';
+import {useRegister,printRegister,RegisterSearch} from '../../reports/RegisterControls'
 import React, { useMemo, useState, useCallback } from 'react';
+import { shopDate, useShopDay } from '../../../hooks/useShopDay';
 import {
   Area,
   AreaChart,
@@ -10,10 +13,8 @@ import {
   YAxis,
 } from 'recharts';
 import {
-  ChevronLeft,
-  ChevronRight,
+
   Clock,
-  FileUp,
   Filter,
   MoreVertical,
 } from 'lucide-react';
@@ -45,9 +46,12 @@ type LedgerPayment = {
 };
 
 export type SupplierLedgerData = {
+  timeZone?: string;
   purchases: LedgerPurchase[];
   payments: LedgerPayment[];
   outstandingBySupplier: Record<string, number>;
+  allocations?:{purchase_bill_id:string;supplier_payment_id:string;amount:string|number}[];
+  unappliedCreditBySupplier?:Record<string,number>;
 };
 
 function initials(name: string): string {
@@ -67,31 +71,21 @@ function num(v: unknown): number {
 }
 
 function formatMoney(n: number): string {
-  return `${CURRENCY} ${n.toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
+  return `${CURRENCY} ${n.toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
 }
 
 function formatDisplayDate(iso: string | undefined): string {
   if (!iso) return '—';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '—';
-  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+  return d.toLocaleDateString('en-US', { timeZone:'UTC', month: 'short', day: 'numeric', year: 'numeric' });
 }
 
 type RowStatus = 'RECONCILED' | 'PENDING' | 'OVERDUE';
 
-function statusForPurchase(p: LedgerPurchase, now: Date): RowStatus {
-  const bal = num(p.balance_due);
-  if (bal <= 0) return 'RECONCILED';
-  const dueRaw = p.due_date || p.bill_date;
-  if (dueRaw) {
-    const due = new Date(dueRaw);
-    const dayStart = new Date(now);
-    dayStart.setHours(0, 0, 0, 0);
-    if (!Number.isNaN(due.getTime()) && due.getTime() < dayStart.getTime()) {
-      return 'OVERDUE';
-    }
-  }
-  return 'PENDING';
+function statusForPurchase(p: LedgerPurchase, today: string): RowStatus {
+  if (num(p.balance_due) <= 0) return 'RECONCILED';
+  return p.due_date && p.due_date < today ? 'OVERDUE' : 'PENDING';
 }
 
 const STATUS_STYLES: Record<RowStatus, string> = {
@@ -103,6 +97,9 @@ const STATUS_STYLES: Record<RowStatus, string> = {
 type LedgerRow = {
   id: string;
   kind: 'purchase' | 'payment';
+  sourceId:string;
+  supplierId?:string;
+  reference:string;
   supplierName: string;
   date: string;
   debit: number;
@@ -111,7 +108,7 @@ type LedgerRow = {
   status: RowStatus;
 };
 
-const PAGE_SIZE = 6;
+
 
 const tooltipStyle: React.CSSProperties = {
   background: 'var(--card)',
@@ -122,17 +119,50 @@ const tooltipStyle: React.CSSProperties = {
 
 export type SupplierLedgerReportProps = {
   data: SupplierLedgerData;
+  onSuppliers?:()=>void;
 };
 
-export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps) {
-  const now = useMemo(() => new Date(), []);
+export default function SupplierLedgerReport({ data,onSuppliers }: SupplierLedgerReportProps) {
+  const [trail,setTrail]=useState<string[]>([]);
+  const back=()=>setTrail(t=>t.slice(0,-1));
+  const {zone, day:now} = useShopDay(data.timeZone);
   const [statusFilter, setStatusFilter] = useState<'all' | RowStatus>('all');
   const [showFilterMenu, setShowFilterMenu] = useState(false);
-  const [page, setPage] = useState(1);
+  const [query,setQuery]=useState('')
   const [moreOpen, setMoreOpen] = useState(false);
+  const statusMenu = React.useRef<HTMLDivElement>(null);
+  const actionsMenu = React.useRef<HTMLDivElement>(null);
 
-  const purchases = Array.isArray(data.purchases) ? data.purchases : [];
-  const payments = Array.isArray(data.payments) ? data.payments : [];
+  React.useEffect(() => {
+    if (!showFilterMenu && !moreOpen) return;
+    const menu = showFilterMenu ? statusMenu.current : actionsMenu.current;
+    const close = () => (showFilterMenu ? setShowFilterMenu(false) : setMoreOpen(false));
+    const outside = (event: Event) => {
+      if (event.target instanceof Node && !menu?.contains(event.target)) close();
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+      menu?.querySelector('button')?.focus();
+    };
+    document.addEventListener('pointerdown', outside, true);
+    document.addEventListener('focusin', outside, true);
+    document.addEventListener('keydown', escape, true);
+    return () => {
+      document.removeEventListener('pointerdown', outside, true);
+      document.removeEventListener('focusin', outside, true);
+      document.removeEventListener('keydown', escape, true);
+    };
+  }, [showFilterMenu, moreOpen]);
+
+  const purchases = useMemo(() => (Array.isArray(data.purchases) ? data.purchases : []).map(p=>({
+    ...p, instant:p.bill_date, bill_date:shopDate(p.bill_date,zone), due_date:shopDate(p.due_date,zone)
+  })),[data.purchases,zone]);
+  const payments = useMemo(() => (Array.isArray(data.payments) ? data.payments : []).map(p=>({
+    ...p, instant:p.payment_date, payment_date:shopDate(p.payment_date,zone)
+  })),[data.payments,zone]);
   const outstandingBySupplier = data.outstandingBySupplier || {};
 
   const totalOutstanding = useMemo(
@@ -148,7 +178,7 @@ export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps
   const avgDaysOpen = useMemo(() => {
     let w = 0;
     let tw = 0;
-    const n = new Date();
+    const n = new Date(now);
     for (const p of purchases) {
       const bal = num(p.balance_due);
       if (bal <= 0) continue;
@@ -158,25 +188,16 @@ export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps
       w += days * bal;
       tw += bal;
     }
-    if (tw <= 0) return 0;
+    if (tw <= 0) return null;
     return Math.round(w / tw);
-  }, [purchases]);
+  }, [purchases,now]);
 
-  const overdueTotal = useMemo(() => {
-    const dayStart = new Date();
-    dayStart.setHours(0, 0, 0, 0);
-    let s = 0;
-    for (const p of purchases) {
-      if (num(p.balance_due) <= 0) continue;
-      const dueRaw = p.due_date || p.bill_date;
-      if (!dueRaw) continue;
-      const due = new Date(dueRaw);
-      if (!Number.isNaN(due.getTime()) && due.getTime() < dayStart.getTime()) {
-        s += num(p.balance_due);
-      }
-    }
-    return s;
-  }, [purchases]);
+  // A bill date starts the age calculation. Only a recorded due date can make it overdue.
+  const overdueTotal = useMemo(
+    () => purchases.reduce((sum, p) =>
+      statusForPurchase(p, now) === 'OVERDUE' ? sum + num(p.balance_due) : sum, 0),
+    [purchases, now]
+  );
 
   const outstandingTrendPct = useMemo(() => {
     if (totalOutstanding <= 0) return null;
@@ -203,77 +224,54 @@ export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps
 
   const monthlyTrend = useMemo(() => {
     const months: { key: string; label: string; purchases: number; payments: number }[] = [];
-    const anchor = new Date();
+    const anchor = new Date(now);
     for (let i = 6; i >= 0; i--) {
-      const d = new Date(anchor.getFullYear(), anchor.getMonth() - i, 1);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-      const label = d.toLocaleDateString('en-US', { month: 'short' });
+      const d = new Date(Date.UTC(anchor.getUTCFullYear(), anchor.getUTCMonth() - i, 1));
+      const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+      const label = d.toLocaleDateString('en-US', { timeZone:'UTC', month: 'short' });
       months.push({ key, label, purchases: 0, payments: 0 });
     }
     const idx = new Map(months.map((m, i) => [m.key, i] as const));
     for (const p of purchases) {
       if (!p.bill_date) continue;
       const d = new Date(p.bill_date);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
       const i = idx.get(key);
       if (i !== undefined) months[i].purchases += num(p.total_amount);
     }
     for (const p of payments) {
       if (!p.payment_date) continue;
       const d = new Date(p.payment_date);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
       const i = idx.get(key);
       if (i !== undefined) months[i].payments += num(p.amount);
     }
     return months;
-  }, [purchases, payments]);
+  }, [purchases, payments,now]);
 
   const topSuppliers = useMemo(() => {
-    const map = new Map<string, number>();
+    const map = new Map<string, { id: string; name: string; volume: number }>();
     for (const p of purchases) {
       const name = p.supplier_name || 'Unknown';
-      map.set(name, (map.get(name) || 0) + num(p.total_amount));
+      const id = p.supplier_id || 'unnamed:' + name;
+      const item = map.get(id) || { id, name, volume: 0 };
+      item.volume += num(p.total_amount);
+      map.set(id, item);
     }
-    const list = [...map.entries()]
-      .map(([name, volume]) => ({ name, volume }))
+    const list = [...map.values()]
       .sort((a, b) => b.volume - a.volume)
       .slice(0, 5);
     const max = list.reduce((m, x) => Math.max(m, x.volume), 0) || 1;
     return list.map((x) => ({ ...x, pct: Math.round((100 * x.volume) / max) }));
   }, [purchases]);
 
-  const rebateQuarter = useMemo(() => {
-    const cutoff = new Date();
-    cutoff.setMonth(cutoff.getMonth() - 3);
-    let payVol = 0;
-    for (const p of payments) {
-      if (!p.payment_date) continue;
-      const d = new Date(p.payment_date);
-      if (d >= cutoff) payVol += num(p.amount);
-    }
-    const saved = Math.round(payVol * 0.012);
-    const goal = 20000;
-    const progress = Math.min(100, goal > 0 ? Math.round((saved / goal) * 100) : 0);
-    return { saved, progress };
-  }, [payments]);
-
   const ledgerRows = useMemo(() => {
-    type Raw = {
-      id: string;
-      kind: 'purchase' | 'payment';
-      supplierName: string;
-      date: string;
-      debit: number;
-      credit: number;
-      status: RowStatus;
-      sort: number;
-    };
-    const raw: Raw[] = [];
+    const raw: (Omit<LedgerRow,'balanceAfter'>&{sort:number})[] = [];
     for (const p of purchases) {
       const bd = p.bill_date || '';
-      const t = bd ? new Date(bd).getTime() : 0;
+      const t = bd && p.instant ? new Date(p.instant).getTime() : 0;
       raw.push({
-        id: `p-${p.id}`,
+        id: `p-${p.id}`,sourceId:p.id,supplierId:p.supplier_id,reference:p.bill_number||p.id,
         kind: 'purchase',
         supplierName: String(p.supplier_name || 'Supplier'),
         date: bd,
@@ -285,9 +283,9 @@ export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps
     }
     for (const p of payments) {
       const pd = p.payment_date || '';
-      const t = pd ? new Date(pd).getTime() : 0;
+      const t = pd && p.instant ? new Date(p.instant).getTime() : 0;
       raw.push({
-        id: `pay-${p.id}`,
+        id: `pay-${p.id}`,sourceId:p.id,supplierId:p.supplier_id,reference:p.reference||p.id,
         kind: 'payment',
         supplierName: String(p.supplier_name || 'Supplier'),
         date: pd,
@@ -297,12 +295,12 @@ export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps
         sort: t,
       });
     }
-    raw.sort((a, b) => a.sort - b.sort);
+    raw.sort((a, b) => a.sort - b.sort || a.id.localeCompare(b.id));
     let running = 0;
     const withBalance: LedgerRow[] = raw.map((r) => {
-      running += r.debit - r.credit;
+      running = Math.round(100*(running + r.debit - r.credit))/100;
       return {
-        id: r.id,
+        id: r.id,sourceId:r.sourceId,supplierId:r.supplierId,reference:r.reference,
         kind: r.kind,
         supplierName: r.supplierName,
         date: r.date,
@@ -315,76 +313,56 @@ export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps
     return withBalance.reverse();
   }, [purchases, payments, now]);
 
-  const filteredRows = useMemo(() => {
-    if (statusFilter === 'all') return ledgerRows;
-    return ledgerRows.filter((r) => r.status === statusFilter);
-  }, [ledgerRows, statusFilter]);
-
-  const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
-  const safePage = Math.min(page, totalPages);
-  const pageRows = useMemo(() => {
-    const start = (safePage - 1) * PAGE_SIZE;
-    return filteredRows.slice(start, start + PAGE_SIZE);
-  }, [filteredRows, safePage]);
-
-  const pageButtonList = useMemo(() => {
-    const tp = totalPages;
-    const p = safePage;
-    if (tp <= 5) return Array.from({ length: tp }, (_, i) => i + 1);
-    const out: (number | 'gap')[] = [];
-    const push = (n: number | 'gap') => {
-      if (out.length && out[out.length - 1] === n) return;
-      out.push(n);
-    };
-    push(1);
-    if (p > 3) push('gap');
-    for (let i = Math.max(2, p - 1); i <= Math.min(tp - 1, p + 1); i++) push(i);
-    if (p < tp - 2) push('gap');
-    if (tp > 1) push(tp);
-    return out;
-  }, [totalPages, safePage]);
+  const source=ledgerRows.find(row=>row.id===trail[trail.length-1]);
+  const bill=source?.kind==='purchase'?purchases.find(b=>b.id===source.sourceId):null;
+  const links=(data.allocations??[]).filter(a=>source&&(bill?a.purchase_bill_id:a.supplier_payment_id)===source.sourceId);
+  const fields=(r:LedgerRow)=>[r.supplierName,r.date,r.debit,r.credit,r.balanceAfter,r.status,r.reference]
+  const matched=ledgerRows.filter(r=>(statusFilter==='all'||r.status===statusFilter)&&
+    fields(r).some(v=>String(v??'').toLowerCase().includes(query.trim().toLowerCase())))
+  const register=useRegister(matched,fields,JSON.stringify([statusFilter,query]))
+  const pageRows=register.visible
+  const filteredRows=register.all
+  const totals=filteredRows.reduce((a,r)=>[a[0]+r.debit,a[1]+r.credit],[0,0])
+  const print=()=>printRegister('Supplier ledger · PKR · balance in original posting order',[
+    ['Supplier','Date','Bills (+)','Payments (−)','Balance','Status','Reference'],...filteredRows.map(fields)])
 
   const exportCsv = useCallback(() => {
-    const escape = (s: string) => `"${String(s).replace(/"/g, '""')}"`;
+    const escape = (s: string) => `"${(/^[\s]*[=+@-]/.test(s)?"'":"")+String(s).replace(/"/g, '""')}"`;
     const lines = [
-      ['Supplier', 'Date', 'Debit', 'Credit', 'Balance', 'Status'].join(','),
+      ['Supplier', 'Date', 'Debit', 'Credit', 'Balance', 'Status','Document','Reference','Document ID','Supplier ID','Allocations','Due date'].join(','),
     ];
     for (const r of filteredRows) {
       lines.push(
         [
           escape(r.supplierName),
-          escape(r.date?.slice(0, 10) || ''),
+          escape(r.date),
           String(r.debit),
           String(r.credit),
           String(r.balanceAfter),
-          escape(r.status),
+          escape(r.status),escape(r.kind),escape(r.reference),escape(r.sourceId),escape(r.supplierId||''),
+          escape(data.allocations?.filter(a=>(r.kind==='purchase'?a.purchase_bill_id:a.supplier_payment_id)===r.sourceId)
+            .map(a=>(r.kind==='purchase'?a.supplier_payment_id:a.purchase_bill_id)+' '+a.amount).join(' | ')??'Unavailable'),
+          escape(r.kind==='purchase'?purchases.find(b=>b.id===r.sourceId)?.due_date||'Due date not set':''),
         ].join(',')
       );
     }
     const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `supplier-ledger-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `supplier-ledger-${now}.csv`;
     a.click();
     URL.revokeObjectURL(a.href);
-  }, [filteredRows]);
+  }, [filteredRows,data.allocations,purchases,now]);
 
-  const onImportCsv = useCallback(() => {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = '.csv,text/csv';
-    input.onchange = () => {
-      input.files?.[0]?.name;
-    };
-    input.click();
-  }, []);
 
   return (
     <div className="space-y-6 rounded-2xl bg-slate-50 p-4 md:p-6 dark:bg-transparent">
       <div>
         <h2 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">Supplier Ledger</h2>
         <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-          Review accounts payable and transaction distributions across your supplier network.
+          Supplier perspective · opening 0 before all posted bills. Bills increase the amount owed (GL credit to payables).
+          Payments reduce it. Balance includes all entries for the selected suppliers before status filtering.
+          Unapplied credit {data.unappliedCreditBySupplier?formatMoney(Object.values(data.unappliedCreditBySupplier).reduce((a,b)=>a+num(b),0)):'unavailable'}.
         </p>
       </div>
 
@@ -406,30 +384,30 @@ export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps
         </div>
         <div className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-sm dark:border-slate-700 dark:bg-slate-900">
           <p className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-            Pending Approvals
+            Unpaid or part-paid bills
           </p>
           <p className="mt-2 text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
             {pendingInvoiceCount}{' '}
-            <span className="text-base font-semibold text-slate-600 dark:text-slate-300">Invoices</span>
+            <span className="text-base font-semibold text-slate-600 dark:text-slate-300">{pendingInvoiceCount === 1 ? 'Invoice' : 'Invoices'}</span>
           </p>
           <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">Open balances on posted bills</p>
         </div>
         <div className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-sm dark:border-slate-700 dark:bg-slate-900">
           <p className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-            Avg. Pay Cycle
+            Average age of unpaid bills
           </p>
           <div className="mt-2 flex items-baseline gap-2">
             <span className="text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
-              {avgDaysOpen > 0 ? `${avgDaysOpen} Days` : '—'}
+              {avgDaysOpen != null ? `${avgDaysOpen} ${avgDaysOpen===1?'day':'days'}` : '—'}
             </span>
             {payCycleTrendDays != null ? (
               <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
-                ~{payCycleTrendDays}d spacing
+                Payment spacing changed by {payCycleTrendDays} {payCycleTrendDays === 1 ? 'day' : 'days'} between halves
               </span>
             ) : null}
           </div>
           <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-            Weighted age of open payables
+            Shop calendar days since billing, weighted by unpaid amount
           </p>
         </div>
       </div>
@@ -443,7 +421,7 @@ export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps
                   Purchases vs Payments Trend
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Consolidated monthly volume across all registered suppliers.
+                  Monthly posted bills and payments in {CURRENCY} for the selected suppliers.
                 </p>
               </div>
             </div>
@@ -476,7 +454,8 @@ export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps
                       tick={{ fontSize: 11, fill: 'var(--muted-foreground)' }}
                       axisLine={false}
                       tickLine={false}
-                      tickFormatter={(v) => (v >= 1000 ? `${(v / 1000).toFixed(0)}k` : String(v))}
+                      width={90}
+                      tickFormatter={(v) => Number(v).toLocaleString(undefined, { maximumFractionDigits: 2 })}
                     />
                     <Tooltip
                       formatter={(v: number, name: string) => [formatMoney(v), name === 'purchases' ? 'Purchases' : 'Payments']}
@@ -520,10 +499,10 @@ export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps
             <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4 dark:border-slate-800">
               <h3 className="text-base font-semibold text-slate-900 dark:text-white">Recent Ledger Entries</h3>
               <div className="relative flex items-center gap-1">
-                <div className="relative">
+                <div className="relative" ref={statusMenu}>
                   <button
                     type="button"
-                    onClick={() => setShowFilterMenu((v) => !v)}
+                    onClick={() => { setMoreOpen(false); setShowFilterMenu(v => !v); }}
                     className="rounded-xl p-2 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
                     aria-expanded={showFilterMenu ? 'true' : 'false'}
                     aria-haspopup="true"
@@ -541,7 +520,8 @@ export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps
                           onClick={() => {
                             setStatusFilter(k === 'all' ? 'all' : k);
                             setShowFilterMenu(false);
-                            setPage(1);
+                            statusMenu.current?.querySelector('button')?.focus();
+
                           }}
                         >
                           {k === 'all' ? 'All statuses' : k}
@@ -550,10 +530,11 @@ export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps
                     </div>
                   ) : null}
                 </div>
-                <div className="relative">
+                <div className="relative" ref={actionsMenu}>
                   <button
                     type="button"
-                    onClick={() => setMoreOpen((v) => !v)}
+                    aria-expanded={moreOpen}
+                    onClick={() => { setShowFilterMenu(false); setMoreOpen(v => !v); }}
                     className="rounded-xl p-2 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
                     aria-label="More actions"
                   >
@@ -567,6 +548,7 @@ export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps
                         onClick={() => {
                           exportCsv();
                           setMoreOpen(false);
+                          actionsMenu.current?.querySelector('button')?.focus();
                         }}
                       >
                         Export CSV
@@ -577,16 +559,21 @@ export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps
               </div>
             </div>
 
-            <div className="overflow-x-auto">
+            <div className="flex flex-wrap items-center gap-3 px-5 py-2">
+              <RegisterSearch name="supplier ledger" value={query} change={setQuery}/>
+              <button type="button" onClick={()=>{setQuery('');setStatusFilter('all');register.resetSort()}}>Reset filters</button>
+              <button type="button" disabled={!filteredRows.length} onClick={print}>Print ledger</button>
+            </div>
+            <div {...register.scroll} aria-label="Supplier ledger entries">
               <table className="w-full min-w-[720px] text-left text-sm">
-                <thead>
+                <thead className="sticky top-0 z-10 bg-surface-1">
                   <tr className="border-b border-slate-100 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                    <th className="px-5 py-3">Supplier name</th>
-                    <th className="px-5 py-3">Date</th>
-                    <th className="px-5 py-3 text-right">Debit</th>
-                    <th className="px-5 py-3 text-right">Credit</th>
-                    <th className="px-5 py-3 text-right">Balance</th>
-                    <th className="px-5 py-3">Status</th>
+                    <th className="px-5 py-3">{register.header(0,'Supplier name')}</th>
+                    <th className="px-5 py-3">{register.header(1,'Date')}</th>
+                    <th className="px-5 py-3 text-right">{register.header(2,'Bills (+)')}</th>
+                    <th className="px-5 py-3 text-right">{register.header(3,'Payments (−)')}</th>
+                    <th className="px-5 py-3 text-right">{register.header(4,'Balance')}</th>
+                    <th className="px-5 py-3">{register.header(5,'Status')}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -598,7 +585,7 @@ export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps
                     </tr>
                   ) : (
                     pageRows.map((r) => (
-                      <tr
+                      <tr data-register-row
                         key={r.id}
                         className="border-b border-slate-50 last:border-0 dark:border-slate-800/80"
                       >
@@ -608,6 +595,7 @@ export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps
                               {initials(r.supplierName)}
                             </span>
                             <span className="font-medium text-slate-900 dark:text-slate-100">{r.supplierName}</span>
+                            <button type="button" className="break-all text-brand underline" onClick={()=>setTrail([r.id])}>{r.reference}</button>
                           </div>
                         </td>
                         <td className="px-5 py-4 text-slate-600 dark:text-slate-300">{formatDisplayDate(r.date)}</td>
@@ -634,55 +622,7 @@ export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps
               </table>
             </div>
 
-            <div className="flex flex-col gap-3 border-t border-slate-100 px-5 py-4 text-sm text-slate-500 dark:border-slate-800 sm:flex-row sm:items-center sm:justify-between">
-              <span>
-                Showing{' '}
-                {filteredRows.length === 0
-                  ? '0'
-                  : `${(safePage - 1) * PAGE_SIZE + 1}-${Math.min(safePage * PAGE_SIZE, filteredRows.length)}`}{' '}
-                of {filteredRows.length.toLocaleString()} records
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={safePage <= 1}
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
-                  className="rounded-lg border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-600 dark:hover:bg-slate-800"
-                  aria-label="Previous page"
-                >
-                  <ChevronLeft className="h-4 w-4" />
-                </button>
-                {pageButtonList.map((item, i) =>
-                  item === 'gap' ? (
-                    <span key={`gap-${i}`} className="px-1 text-slate-400">
-                      …
-                    </span>
-                  ) : (
-                    <button
-                      key={item}
-                      type="button"
-                      onClick={() => setPage(item)}
-                      className={`min-w-[2rem] rounded-lg px-2 py-1 text-sm font-semibold ${
-                        safePage === item
-                          ? 'bg-[#1e3a5f] text-white dark:bg-indigo-600'
-                          : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
-                      }`}
-                    >
-                      {item}
-                    </button>
-                  )
-                )}
-                <button
-                  type="button"
-                  disabled={safePage >= totalPages}
-                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                  className="rounded-lg border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-600 dark:hover:bg-slate-800"
-                  aria-label="Next page"
-                >
-                  <ChevronRight className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
+            <p className="px-5 py-4 text-sm" role="status">{filteredRows.length} records · Bills PKR {totals[0].toFixed(2)} · Payments PKR {totals[1].toFixed(2)} · Balance follows posting order</p>
           </div>
         </div>
 
@@ -694,9 +634,9 @@ export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps
                 <p className="text-sm text-slate-500">No purchase volume yet.</p>
               ) : (
                 topSuppliers.map((s) => (
-                  <div key={s.name}>
+                  <div key={s.id}>
                     <div className="mb-1 flex justify-between gap-2 text-sm">
-                      <span className="truncate font-medium text-slate-800 dark:text-slate-200" title={s.name}>
+                      <span className="truncate font-medium text-slate-800 dark:text-slate-200" title={s.name + (s.id.startsWith("unnamed:") ? "" : " · " + s.id)}>
                         {s.name}
                       </span>
                       <span className="shrink-0 tabular-nums text-slate-600 dark:text-slate-400">
@@ -713,7 +653,7 @@ export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps
                 ))
               )}
             </div>
-            <button
+            <button disabled={!onSuppliers} onClick={onSuppliers}
               type="button"
               className="mt-5 w-full rounded-xl border border-slate-200 py-2.5 text-sm font-semibold text-[#1e3a5f] hover:bg-slate-50 dark:border-slate-600 dark:text-indigo-400 dark:hover:bg-slate-800"
             >
@@ -721,35 +661,10 @@ export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps
             </button>
           </div>
 
-          <div className="rounded-2xl bg-[#2563eb] p-5 text-white shadow-md">
-            <p className="text-xs font-semibold uppercase tracking-wide text-white/80">Early Payment Rebates</p>
-            <p className="mt-2 text-3xl font-bold tabular-nums">{formatMoney(rebateQuarter.saved)}</p>
-            <p className="mt-1 text-sm text-white/90">Saved this fiscal quarter (est. from recent payments).</p>
-            <div className="mt-5">
-              <div className="mb-1 flex justify-between text-xs font-medium text-white/90">
-                <span>Quarterly goal</span>
-                <span>{rebateQuarter.progress}%</span>
-              </div>
-              <div className="h-2 overflow-hidden rounded-full bg-white/25">
-                <div
-                  className="h-full rounded-full bg-white transition-all"
-                  style={{ width: `${rebateQuarter.progress}%` }}
-                />
-              </div>
-            </div>
-          </div>
-
           <div className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-sm dark:border-slate-700 dark:bg-slate-900">
             <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Quick Actions</h3>
             <div className="mt-4 space-y-2">
-              <button
-                type="button"
-                onClick={onImportCsv}
-                className="flex w-full items-center gap-3 rounded-xl border border-slate-200 px-4 py-3 text-left text-sm font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                <FileUp className="h-5 w-5 text-[#2563eb]" strokeWidth={1.75} />
-                Import CSV
-              </button>
+              <p className="text-sm text-fg-muted">CSV import unavailable</p>
               <button
                 type="button"
                 className="flex w-full items-center gap-3 rounded-xl border border-slate-200 px-4 py-3 text-left text-sm font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-800"
@@ -759,12 +674,32 @@ export default function SupplierLedgerReport({ data }: SupplierLedgerReportProps
                 }}
               >
                 <Clock className="h-5 w-5 text-[#2563eb]" strokeWidth={1.75} />
-                Reconciliation Logs
+                View ledger entries
               </button>
             </div>
           </div>
         </aside>
       </div>
+      {source && <Modal reportView isOpen title="Supplier document" size="sm" onClose={back}>
+        <button className="underline" onClick={back}>Back to {trail.length===1?'ledger':'previous document'}</button>
+        <h3 className="mt-4 break-all font-semibold">{source.kind==='purchase'?'Bill':'Payment'} · {source.reference}</h3>
+        <p>{source.supplierName} · {formatDisplayDate(source.date)}</p>
+        <p className="break-all">Document ID {source.sourceId}</p>
+        <p>{formatMoney(source.debit+source.credit)}</p>
+        {bill && <>
+          <p>{bill.due_date?'Due '+formatDisplayDate(bill.due_date):'Due date not set'}</p>
+          <p>Paid {formatMoney(num(bill.paid_amount))} · Outstanding {formatMoney(num(bill.balance_due))}</p>
+        </>}
+        <h4 className="mt-4 font-semibold">Allocations</h4>
+        {!data.allocations?<p>Allocation detail unavailable</p>:<>
+          {links.length===0&&<p>No linked allocations</p>}
+          {links.map((a,i)=>{
+            const target=ledgerRows.find(r=>r.id===(bill?'pay-'+a.supplier_payment_id:'p-'+a.purchase_bill_id)&&r.supplierId===source.supplierId);
+            return <p key={i}>{target?<button className="break-all text-brand underline" onClick={()=>setTrail([...trail,target.id])}>{target.reference}</button>:'Source unavailable'} · {formatMoney(num(a.amount))}</p>
+          })}
+          {!bill&&<p>Unapplied {formatMoney(source.credit-links.reduce((n,a)=>n+num(a.amount),0))}</p>}
+        </>}
+      </Modal>}
     </div>
   );
 }

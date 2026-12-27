@@ -40,7 +40,8 @@ export function OrderCard({ order, tab, onAccept, onView }: Props) {
 
   const kindLabel = urgent ? 'URGENT DELIVERY' : 'STANDARD DELIVERY';
   const badgeLabel =
-    tab === 'assigned' ? (urgent ? 'DUE SOON' : 'NEW') : order.delivery_status;
+    tab === 'assigned' ? (urgent ? 'DUE SOON' : 'NEW') :
+    order.delivery_status==='ON_THE_WAY' && order.arrived_at ? 'ARRIVED' : order.delivery_status;
 
   const pkr = Number(order.grand_total || 0);
   const pkrStr = `PKR ${pkr.toLocaleString('en-PK', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;

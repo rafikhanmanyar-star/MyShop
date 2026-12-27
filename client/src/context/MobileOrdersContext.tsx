@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useCallback } fr
 import { mobileOrdersApi, MobileOrder, MobileOrderingSettings, ShopBranding, MobileOnlineUsersResponse } from '../services/mobileOrdersApi';
 import { getApiBaseUrl } from '../config/apiUrl';
 import { useAuth } from './AuthContext';
+import { CLIENT_HEADER } from '../services/apiClient';
 
 /** Incoming mobile order alerts for the global bell (from SSE). */
 export interface MobileOrderBellAlert {
@@ -129,6 +130,7 @@ export function MobileOrdersProvider({ children }: { children: React.ReactNode }
                 headers: {
                     'Authorization': `Bearer ${token}`,
                     'Accept': 'text/event-stream',
+                    ...CLIENT_HEADER,
                 },
                 signal: controller.signal,
             }).then(response => {

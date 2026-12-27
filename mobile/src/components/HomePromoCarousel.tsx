@@ -250,13 +250,13 @@ export default function HomePromoCarousel({ slides, shopSlug, deliveryMinutes, i
         );
     }
 
-    const mins = deliveryMinutes > 0 ? deliveryMinutes : 30;
+
 
     return (
         <Link to={`/${shopSlug}/products`} className={fallbackClass}>
             <div className="home-promo-fallback__text">
                 <p className="home-promo-fallback__eyebrow">Quick Delivery</p>
-                <h2 className="home-promo-fallback__title">{mins} MIN DELIVERY</h2>
+                <h2 className="home-promo-fallback__title">{deliveryMinutes ? 'EST. '+deliveryMinutes+' MIN DELIVERY' : 'SHOP ONLINE'}</h2>
                 <p className="home-promo-fallback__sub">At your doorstep</p>
                 <span className="home-promo-fallback__cta">
                     Shop Now

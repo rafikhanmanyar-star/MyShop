@@ -1,3 +1,6 @@
+import {queryClient} from '../queryClient';
+import { hybridAmount } from '../../../server/shared/hybridAmount';
+import {pageShop,scopeKey} from '../services/channel';
 import React, { createContext, useContext, useReducer, useCallback, useRef } from 'react';
 import { customerApi } from '../api';
 import {
@@ -11,6 +14,7 @@ import {
 // Customer-visible branch may come from QR; delivery otherwise auto-routes to nearest fulfillable branch.
 // `available_stock` from the catalog is tenant-wide (summed warehouses); checkout requires one nearby branch to cover the cart.
 export interface CartItem {
+    hybridQuote?: import('../services/bridge').CartQuote;
     productId: string;
     name: string;
     sku: string;
@@ -23,6 +27,7 @@ export interface CartItem {
 
 /** One promotional bundle line (server recalculates on checkout). */
 export interface OfferCartItem {
+    hybridQuote?: import('../services/bridge').CartQuote;
     offerId: string;
     title: string;
     quantity: number;
@@ -40,6 +45,7 @@ export interface ShopDeliveryArea {
 }
 
 export interface ShopInfo {
+    fulfillment?: 'cloud'|'hybrid';
     /** Tenant id from GET /:shopSlug/info — used to validate JWT session */
     id?: string;
     name: string;
@@ -153,16 +159,17 @@ type Action =
     | { type: 'LOYALTY_FETCH_FAILED' }
     | { type: 'CLEAR_LOYALTY' };
 
-const CART_KEY = 'myshop_cart';
-const OFFER_CART_KEY = 'myshop_offer_bundles';
-const AUTH_KEY = 'mobile_token';
-const CUSTOMER_KEY = 'mobile_customer';
+function basket(slug=pageShop()){
+    return slug?scopeKey(slug)+':'+(getMobileSession(slug)?.customerId||'guest'):'none';
+}
+const CART_KEY = 'myshop_cart:';
+const OFFER_CART_KEY = 'myshop_offer_bundles:';
 const LAST_SHOP_SLUG_KEY = 'myshop_last_shop_slug';
-const LOYALTY_SESSION_KEY = 'myshop_loyalty_session';
+const loyaltyKey = () => 'myshop_loyalty_session:' + basket(pageShop());
 const CART_DRAFT_PREFIX = 'myshop_cart_draft:';
 
 function cartDraftKey(shopSlug: string) {
-    return `${CART_DRAFT_PREFIX}${shopSlug}`;
+    return `${CART_DRAFT_PREFIX}${basket(shopSlug)}`;
 }
 
 function readCartDraft(shopSlug: string | null): { cart: CartItem[]; offerBundles: OfferCartItem[] } | null {
@@ -221,7 +228,7 @@ const emptyLoyalty: LoyaltyState = {
 function readLoyaltySession(customerId: string | null): LoyaltyState | null {
     if (!customerId || typeof sessionStorage === 'undefined') return null;
     try {
-        const raw = sessionStorage.getItem(LOYALTY_SESSION_KEY);
+        const raw = sessionStorage.getItem(loyaltyKey());
         if (!raw) return null;
         const o = JSON.parse(raw) as Record<string, unknown>;
         if (o.customerId !== customerId) return null;
@@ -240,7 +247,7 @@ function readLoyaltySession(customerId: string | null): LoyaltyState | null {
 function writeLoyaltySession(customerId: string, loyalty: LoyaltyState) {
     try {
         sessionStorage.setItem(
-            LOYALTY_SESSION_KEY,
+            loyaltyKey(),
             JSON.stringify({
                 customerId,
                 totalPoints: loyalty.totalPoints,
@@ -262,6 +269,12 @@ function toFiniteNumber(value: unknown, fallback = 0): number {
     return Number.isFinite(n) ? n : fallback;
 }
 
+// Zero also represents an absent or invalid estimate. Never infer travel time from distance.
+function configuredMinutes(value:unknown):number {
+    const n=typeof value==='number'||typeof value==='string'?Number(value):0;
+    return Number.isSafeInteger(n)&&n>0?n:0;
+}
+
 function normalizeShopSettings(raw: ShopSettings): ShopSettings {
     const free = raw.free_delivery_above;
     return {
@@ -270,7 +283,7 @@ function normalizeShopSettings(raw: ShopSettings): ShopSettings {
         delivery_fee: toFiniteNumber(raw.delivery_fee),
         free_delivery_above:
             free === null || free === undefined ? null : toFiniteNumber(free),
-        estimated_delivery_minutes: Math.round(toFiniteNumber(raw.estimated_delivery_minutes, 60)),
+        estimated_delivery_minutes: configuredMinutes(raw.estimated_delivery_minutes),
         voice_ordering_enabled: raw.voice_ordering_enabled !== false,
         max_voice_recording_seconds: raw.max_voice_recording_seconds != null
             ? Math.min(300, Math.max(10, Math.round(toFiniteNumber(raw.max_voice_recording_seconds, 120))))
@@ -280,24 +293,24 @@ function normalizeShopSettings(raw: ShopSettings): ShopSettings {
 
 function loadCart(): CartItem[] {
     try {
-        const data = localStorage.getItem(CART_KEY);
+        const data = localStorage.getItem(CART_KEY+basket());
         return data ? JSON.parse(data) : [];
     } catch { return []; }
 }
 
 function saveCart(cart: CartItem[]) {
-    localStorage.setItem(CART_KEY, JSON.stringify(cart));
+    localStorage.setItem(CART_KEY+basket(), JSON.stringify(cart));
 }
 
 function loadOfferCart(): OfferCartItem[] {
     try {
-        const data = localStorage.getItem(OFFER_CART_KEY);
+        const data = localStorage.getItem(OFFER_CART_KEY+basket());
         return data ? JSON.parse(data) : [];
     } catch { return []; }
 }
 
 function saveOfferCart(items: OfferCartItem[]) {
-    localStorage.setItem(OFFER_CART_KEY, JSON.stringify(items));
+    localStorage.setItem(OFFER_CART_KEY+basket(), JSON.stringify(items));
 }
 
 /** When logged out, the active cart must be empty; stash any persisted cart as a per-shop draft. */
@@ -310,7 +323,7 @@ function getInitialCartForSession(isLoggedIn: boolean): { cart: CartItem[]; offe
     if (flatCart.length === 0 && flatOffers.length === 0) {
         return { cart: [], offerBundles: [] };
     }
-    const slug = localStorage.getItem(LAST_SHOP_SLUG_KEY) || 'unknown';
+    const slug = pageShop() || 'unknown';
     writeCartDraft(slug, flatCart, flatOffers);
     saveCart([]);
     saveOfferCart([]);
@@ -318,7 +331,7 @@ function getInitialCartForSession(isLoggedIn: boolean): { cart: CartItem[]; offe
 }
 
 function loadAuth(): { isLoggedIn: boolean; customerId: string | null; phone: string | null; name: string | null } {
-    const slug = localStorage.getItem(LAST_SHOP_SLUG_KEY);
+    const slug = pageShop();
     const session = slug ? getMobileSession(slug) : null;
     if (session) {
         return {
@@ -327,14 +340,6 @@ function loadAuth(): { isLoggedIn: boolean; customerId: string | null; phone: st
             phone: session.phone,
             name: session.name,
         };
-    }
-    const token = localStorage.getItem(AUTH_KEY);
-    const customer = localStorage.getItem(CUSTOMER_KEY);
-    if (token && customer) {
-        try {
-            const c = JSON.parse(customer);
-            return { isLoggedIn: true, customerId: c.id, phone: c.phone, name: c.name || null };
-        } catch { /* fall through */ }
     }
     return { isLoggedIn: false, customerId: null, phone: null, name: null };
 }
@@ -359,14 +364,20 @@ const initialState: AppState = {
     loyalty: initialLoyalty,
 };
 
-function reducer(state: AppState, action: Action): AppState {
+// Guard rapid repeated actions from a stale view too. Checkout still revalidates
+// the authoritative quote. Allow reducing a cart that is already above stock.
+function exceedsHybridStock(line: CartItem, next: number) {
+    return !!line.hybridQuote && (!Number.isFinite(next) || next > Number(line.available_stock));
+}
+
+export function reducer(state: AppState, action: Action): AppState {
     switch (action.type) {
         case 'SET_SHOP': {
             try {
                 localStorage.setItem(LAST_SHOP_SLUG_KEY, action.slug);
             } catch { /* ignore */ }
             const prevSlug = state.shopSlug;
-            const shopChanged = prevSlug != null && prevSlug !== action.slug;
+
 
             const shopTenantId = action.shop?.id;
             const session = getMobileSession(action.slug);
@@ -381,10 +392,7 @@ function reducer(state: AppState, action: Action): AppState {
                 if (jwtTenant && jwtTenant !== session.tenantId) sessionInvalid = true;
             }
 
-            if (shopChanged) {
-                saveCart([]);
-                saveOfferCart([]);
-            }
+
 
             if (sessionInvalid) {
                 clearMobileSession(action.slug);
@@ -415,12 +423,13 @@ function reducer(state: AppState, action: Action): AppState {
                 branchId: action.shop?.branchId ?? null,
                 settings: action.settings ? normalizeShopSettings(action.settings) : null,
                 branding: action.branding,
-                cart: shopChanged ? [] : state.cart,
-                offerBundles: shopChanged ? [] : state.offerBundles,
+                cart: loadCart(),
+                offerBundles: loadOfferCart(),
+                loyalty: readLoyaltySession(restoredSession?.customerId ?? null) ?? emptyLoyalty,
                 isLoggedIn: !!restoredSession,
-                customerId: restoredSession?.customerId ?? (shopChanged ? null : state.customerId),
-                customerPhone: restoredSession?.phone ?? (shopChanged ? null : state.customerPhone),
-                customerName: restoredSession?.name ?? (shopChanged ? null : state.customerName),
+                customerId: restoredSession?.customerId ?? null,
+                customerPhone: restoredSession?.phone ?? null,
+                customerName: restoredSession?.name ?? null,
             };
         }
 
@@ -442,11 +451,19 @@ function reducer(state: AppState, action: Action): AppState {
             const pid = action.item.productId;
             const newOffers = state.offerBundles.filter(o => !o.productIds.includes(pid));
             const existing = state.cart.find(i => i.productId === pid);
+            const requested = (existing?.quantity ?? 0) + action.item.quantity;
+            const next = action.item.hybridQuote ? Number(requested.toFixed(2)) : requested;
+            if (exceedsHybridStock(action.item, next) || (existing && exceedsHybridStock(existing, next)))
+                return { ...state, toast: 'Check available stock before adding more.' };
+            // UAT25 D-09: the cart never holds more than the stock shown; checkout still re-checks on the server.
+            const stock = Number(action.item.available_stock ?? existing?.available_stock);
+            if (!action.item.hybridQuote && Number.isFinite(stock) && stock >= 0 && next > stock + 1e-9)
+                return { ...state, toast: stock > 0 ? `Only ${stock} in stock${existing ? ` (${existing.quantity} already in your cart)` : ''}.` : 'Out of stock.' };
             let newCart: CartItem[];
             if (existing) {
                 newCart = state.cart.map(i =>
                     i.productId === pid
-                        ? { ...i, quantity: i.quantity + action.item.quantity }
+                        ? { ...i, quantity: next }
                         : i
                 );
             } else {
@@ -469,6 +486,7 @@ function reducer(state: AppState, action: Action): AppState {
                     cart[idx] = {
                         ...cart[idx],
                         quantity: cap,
+                        ...(add.hybridQuote?{hybridQuote:add.hybridQuote,name:add.name,sku:add.sku}:{}),
                         price: add.price,
                         tax_rate: add.tax_rate,
                         available_stock: add.available_stock,
@@ -489,6 +507,9 @@ function reducer(state: AppState, action: Action): AppState {
         }
 
         case 'UPDATE_QTY': {
+            const item = state.cart.find(i => i.productId === action.productId);
+            if (item && !(action.quantity <= item.quantity) && exceedsHybridStock(item, action.quantity))
+                return { ...state, toast: 'Check available stock before adding more.' };
             const newCart = state.cart.map(i =>
                 i.productId === action.productId ? { ...i, quantity: action.quantity } : i
             ).filter(i => i.quantity > 0);
@@ -551,6 +572,7 @@ function reducer(state: AppState, action: Action): AppState {
         }
 
         case 'LOGIN': {
+            if (state.shop?.id && action.tenantId!==state.shop.id) return {...state,toast:'Shop account mismatch'};
             if (state.shopSlug) {
                 saveMobileSession(state.shopSlug, {
                     token: action.token,
@@ -559,10 +581,7 @@ function reducer(state: AppState, action: Action): AppState {
                     phone: action.phone,
                     name: action.name,
                 });
-            } else {
-                localStorage.setItem(AUTH_KEY, action.token);
-                localStorage.setItem(CUSTOMER_KEY, JSON.stringify({ id: action.customerId, phone: action.phone, name: action.name }));
-            }
+            } else return state;
             const cached = readLoyaltySession(action.customerId);
             const fromApi =
                 action.loyaltyTotalPoints != null
@@ -581,8 +600,8 @@ function reducer(state: AppState, action: Action): AppState {
             if (fromApi) {
                 writeLoyaltySession(action.customerId, loyalty);
             }
-            let nextCart = state.cart;
-            let nextOffers = state.offerBundles;
+            let nextCart = state.isLoggedIn && state.customerId!==action.customerId ? [] : state.cart;
+            let nextOffers = state.isLoggedIn && state.customerId!==action.customerId ? [] : state.offerBundles;
             const hasCurrentSessionCart = state.cart.length > 0 || state.offerBundles.length > 0;
             const draft = state.shopSlug ? readCartDraft(state.shopSlug) : null;
             const hasDraft = !!(draft && (draft.cart.length > 0 || draft.offerBundles.length > 0));
@@ -613,12 +632,12 @@ function reducer(state: AppState, action: Action): AppState {
             }
             saveCart([]);
             saveOfferCart([]);
-            clearMobileSession(state.shopSlug);
             try {
-                sessionStorage.removeItem(LOYALTY_SESSION_KEY);
+                sessionStorage.removeItem(loyaltyKey());
             } catch {
                 /* ignore */
             }
+            clearMobileSession(state.shopSlug);
             return {
                 ...state,
                 isLoggedIn: false,
@@ -632,13 +651,9 @@ function reducer(state: AppState, action: Action): AppState {
         }
 
         case 'UPDATE_CUSTOMER_PROFILE': {
-            const customer = localStorage.getItem(CUSTOMER_KEY);
-            if (customer) {
-                try {
-                    const c = JSON.parse(customer);
-                    const updated = { ...c, name: action.name };
-                    localStorage.setItem(CUSTOMER_KEY, JSON.stringify(updated));
-                } catch { /* ignore */ }
+            const customer = getMobileSession(state.shopSlug);
+            if (state.shopSlug && customer && customer.customerId === state.customerId) {
+                saveMobileSession(state.shopSlug, { ...customer, name: action.name });
             }
             return { ...state, customerName: action.name };
         }
@@ -669,7 +684,7 @@ function reducer(state: AppState, action: Action): AppState {
 
         case 'CLEAR_LOYALTY':
             try {
-                sessionStorage.removeItem(LOYALTY_SESSION_KEY);
+                sessionStorage.removeItem(loyaltyKey());
             } catch {
                 /* ignore */
             }
@@ -698,6 +713,19 @@ const LOYALTY_MIN_FETCH_GAP_MS = 10_000;
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
     const [state, dispatch] = useReducer(reducer, initialState);
+    React.useLayoutEffect(() => { queryClient.clear(); }, [state.shopSlug, state.customerId]);
+    React.useEffect(() => {
+        if (!state.shopSlug) return;
+        const slug = state.shopSlug;
+        const scope = scopeKey(slug);
+        const watch = (event: StorageEvent) => {
+            if (event.storageArea !== localStorage) return;
+            if (scopeKey(slug) !== scope || (getMobileSession(slug)?.customerId ?? null) !== state.customerId)
+                location.reload();
+        };
+        window.addEventListener('storage', watch);
+        return () => window.removeEventListener('storage', watch);
+    }, [state.shopSlug, state.customerId]);
     const lastLoyaltyFetchAt = useRef(0);
     const loyaltyFetchInFlight = useRef(false);
 
@@ -752,12 +780,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     );
 
     const cartMerch =
-        state.cart.reduce((sum, i) => sum + i.price * i.quantity, 0) +
-        state.offerBundles.reduce((sum, o) => sum + o.merchandisePerBundle * o.quantity, 0);
+        state.cart.reduce((sum, i) => {
+            if(!i.hybridQuote)return sum + i.price * i.quantity;
+            const line=hybridAmount(i.hybridQuote,i.quantity);
+            return sum + (line.amount-(line.tax??0))/100;
+        }, 0) +
+        state.offerBundles.reduce((sum, o) => {
+            if(!o.hybridQuote)return sum + o.merchandisePerBundle * o.quantity;
+            const line=hybridAmount(o.hybridQuote,o.quantity);
+            return sum + (line.amount-(line.tax??0))/100;
+        }, 0);
 
+    // Tax per line, rounded to 2 decimals, as the shop's server charges it (shared/salesTax.ts taxLine); summing
+    // unrounded line tax could show the customer a total 0.01 away from what the order charges.
     const cartTax =
-        state.cart.reduce((sum, i) => sum + i.price * i.quantity * (i.tax_rate / 100), 0) +
-        state.offerBundles.reduce((sum, o) => sum + o.taxPerBundle * o.quantity, 0);
+        state.cart.reduce((sum, i) => i.hybridQuote ? sum + (hybridAmount(i.hybridQuote,i.quantity).tax??0)/100 : sum + Math.round((i.price * i.quantity * (i.tax_rate / 100) + Number.EPSILON) * 100) / 100, 0) +
+        state.offerBundles.reduce((sum, o) => sum + (o.hybridQuote ? (hybridAmount(o.hybridQuote,o.quantity).tax??0)/100 : o.taxPerBundle * o.quantity), 0);
 
     const cartTotal = Math.round(cartMerch * 100) / 100;
     const cartTaxRounded = Math.round(cartTax * 100) / 100;

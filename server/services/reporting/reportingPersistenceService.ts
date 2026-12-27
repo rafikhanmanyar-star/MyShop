@@ -71,15 +71,14 @@ export class ReportingPersistenceService {
     );
   }
 
-  async listTemplates(tenantId: string) {
+  async listTemplates(tenantId:string,userId:string) {
     const db = getDatabaseService();
     const rows = await db.query(
       `SELECT id, name, module_key, definition, is_system, created_at
        FROM report_templates
-       WHERE tenant_id = $1
-       ORDER BY is_system DESC, name ASC
-       LIMIT 500`,
-      [tenantId]
+       WHERE tenant_id = $1 AND (user_id=$2 OR is_system=TRUE)
+       ORDER BY is_system DESC,name,id`,
+      [tenantId,userId]
     );
     return rows.map((r: any) => ({
       id: r.id,
@@ -103,17 +102,18 @@ export class ReportingPersistenceService {
     const id = input.id ?? generateId('rptpl');
     const def = JSON.stringify(input.definition ?? {});
     if (input.id) {
-      await db.execute(
+      const updated=await db.query(
         `UPDATE report_templates
          SET name = $3, module_key = $4, definition = $5, updated_at = NOW()
-         WHERE id = $1 AND tenant_id = $2`,
-        [id, input.tenantId, input.name, input.moduleKey, def]
+         WHERE id=$1 AND tenant_id=$2 AND user_id=$6 AND is_system=FALSE RETURNING id`,
+        [id,input.tenantId,input.name,input.moduleKey,def,input.userId]
       );
+      if(!updated.length)return null;
       return { id };
     }
     await db.execute(
       `INSERT INTO report_templates (id, tenant_id, user_id, name, module_key, definition, is_system)
-       VALUES ($1, $2, $3, $4, $5, $6, 0)`,
+       VALUES ($1, $2, $3, $4, $5, $6, FALSE)`,
       [id, input.tenantId, input.userId, input.name, input.moduleKey, def]
     );
     return { id };

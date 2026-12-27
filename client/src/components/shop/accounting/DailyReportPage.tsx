@@ -1,3 +1,4 @@
+import CopyInvoice from '../../ui/CopyInvoice';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Routes, Route, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { ArrowLeft } from 'lucide-react';
@@ -5,6 +6,7 @@ import { accountingApi } from '../../../services/shopApi';
 import { CURRENCY } from '../../../constants';
 import { useShopTimezone } from '../../../context/ShopTimezoneContext';
 import DailyReportSummaryPanel from './DailyReportSummaryPanel';
+import { hasFeature } from '../../../config/edition';
 
 function formatMoney(n: number) {
   return new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(
@@ -21,7 +23,7 @@ const ReportShell: React.FC<{ title: string; children: React.ReactNode }> = ({ t
     <div className="bg-card dark:bg-slate-900 border-b border-border dark:border-slate-700 px-8 pt-6 shadow-sm z-10">
       <h1 className="text-2xl font-semibold text-foreground dark:text-slate-200 tracking-tight">{title}</h1>
       <p className="text-muted-foreground dark:text-slate-400 text-sm font-medium mt-1">
-        Single source of truth — POS, mobile, inventory, expenses, khata.
+        {hasFeature('mobileOrders') ? 'Single source of truth — POS, mobile, inventory, expenses, khata.' : 'Single source of truth — POS, inventory, expenses, khata.'}
       </p>
     </div>
     <div className="flex-1 overflow-y-auto p-8">{children}</div>
@@ -449,7 +451,7 @@ const KhataDrill: React.FC = () => {
                     <td className="px-4 py-2 text-muted-foreground max-w-xs truncate" title={r.note}>
                       {r.note || '—'}
                     </td>
-                    <td className="px-4 py-2 font-mono text-xs">{r.sale_number || '—'}</td>
+                    <td className="px-4 py-2 font-mono text-xs">{r.sale_number || '—'}<CopyInvoice value={r.sale_number}/></td>
                   </tr>
                 ))
               )}

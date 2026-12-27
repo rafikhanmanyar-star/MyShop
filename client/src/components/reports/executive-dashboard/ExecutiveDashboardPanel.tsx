@@ -1,3 +1,5 @@
+import {hasFeature} from '../../../config/edition';
+import {exportReportTable} from '../../../utils/reportExport';
 import React, { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import YearlyOverviewReportPanel from './YearlyOverviewReportPanel';
@@ -35,14 +37,16 @@ function Kpi({ label, value, hint }: { label: string; value: string; hint?: stri
 }
 
 export interface ExecutiveDashboardPanelProps {
+  canExport?:boolean;
+  branchLabel?:string;
   filters: ReportFilterState;
   range: { from: string; to: string };
 }
 
-const ExecutiveDashboardPanel: React.FC<ExecutiveDashboardPanelProps> = ({ filters, range }) => {
+const ExecutiveDashboardPanel: React.FC<ExecutiveDashboardPanelProps> = ({ filters, range,canExport,branchLabel }) => {
   const [searchParams, setSearchParams] = useSearchParams();
   const view = searchParams.get('view') === 'yearly' ? 'yearly' : 'summary';
-  const [data, setData] = useState<ExecutiveSummaryResponse | null>(null);
+  const [loaded, setLoaded] = useState<{key:string; result:ExecutiveSummaryResponse} | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -64,19 +68,22 @@ const ExecutiveDashboardPanel: React.FC<ExecutiveDashboardPanelProps> = ({ filte
       JSON.stringify({
         from: range.from,
         to: range.to,
-        ...filters,
+        ...filters, view,
       }),
-    [range.from, range.to, filters]
+    [range.from, range.to, filters, view]
   );
 
+  const data = loaded?.key===queryKey ? loaded.result : null;
   useEffect(() => {
-    if (view !== 'summary') return;
+    // Keep the Executive access check for direct yearly links and after changing tabs.
     let cancelled = false;
     (async () => {
       setLoading(true);
       setError(null);
+      setLoaded(null);
       try {
         const res = await reportsApi.executiveSummary({
+          explicitStore: hasFeature("multiStore"),
           from: range.from,
           to: range.to,
           branchId: filters.branchId.trim() || null,
@@ -91,7 +98,7 @@ const ExecutiveDashboardPanel: React.FC<ExecutiveDashboardPanelProps> = ({ filte
           status: filters.status,
           search: filters.search.trim() || null,
         });
-        if (!cancelled) setData(res);
+        if (!cancelled) setLoaded({key:queryKey,result:res});
       } catch (e: any) {
         if (!cancelled) setError(e?.message || 'Failed to load executive summary');
       } finally {
@@ -113,13 +120,18 @@ const ExecutiveDashboardPanel: React.FC<ExecutiveDashboardPanelProps> = ({ filte
     ];
   }, [data]);
 
-  const heatmap = useMemo(() => {
-    const hours = Array.from({ length: 24 }, (_, h) => ({
-      h,
-      v: Math.round(40 + Math.sin(h / 3) * 35 + (h % 7) * 8),
-    }));
-    return hours;
-  }, []);
+  const download=(fmt:'xlsx'|'pdf')=>{
+    if(!data||loading||error||view!=='summary'||!canExport)return;
+    const k=data.kpis;
+    exportReportTable(fmt,'Executive summary '+range.from+' to '+range.to,['Metric','Value'],[
+      ['Branch',branchLabel||'All permitted branches'],['Currency','PKR'],['Period',range.from+' to '+range.to],
+      ['Orders',k.orders],['Billed',k.totalSales],['Discounts included',k.discounts],['Tax',k.taxes],['Refunds',k.refunds],
+      ['Net sales',k.netSales],['Line cost',k.lineCost??'Unavailable'],['Expenses',k.expenses],
+      ...(k.stockLosses!=null?[['Stock losses',k.stockLosses]]:[]),
+      [k.stockLosses!=null?'Profit estimate':'Profit estimate (before stock losses)',k.netProfit??'Unavailable'],['Gross margin %',k.grossMarginPct==null?'Unavailable':Number(k.grossMarginPct.toFixed(2))],
+      ['Average order',k.averageOrderValue],...data.series.revenueTrend.map(d=>[d.day,d.revenue])
+    ]);
+  };
 
   return (
     <div className="space-y-6">
@@ -146,9 +158,9 @@ const ExecutiveDashboardPanel: React.FC<ExecutiveDashboardPanelProps> = ({ filte
         })}
       </div>
 
-      {view === 'yearly' ? (
+      {view === 'yearly' && data && !loading && !error ? (
         <YearlyOverviewReportPanel />
-      ) : loading ? (
+      ) : loading || (!data && !error) ? (
         <div className="grid animate-pulse gap-4 md:grid-cols-3 lg:grid-cols-4">
           {Array.from({ length: 8 }).map((_, i) => (
             <div key={i} className="h-28 rounded-2xl bg-slate-200/80 dark:bg-slate-800/80" />
@@ -160,7 +172,8 @@ const ExecutiveDashboardPanel: React.FC<ExecutiveDashboardPanelProps> = ({ filte
           <p className="mt-1 text-sm">{error}</p>
         </Card>
       ) : (
-        <ExecutiveSummaryBody data={data} pieExpense={pieExpense} heatmap={heatmap} />
+        <>{canExport&&<div className="flex gap-4 print:hidden"><button onClick={()=>download('xlsx')}>Excel</button>
+        <button onClick={()=>download('pdf')}>PDF</button></div>}<ExecutiveSummaryBody data={data} pieExpense={pieExpense}/></>
       )}
     </div>
   );
@@ -169,11 +182,9 @@ const ExecutiveDashboardPanel: React.FC<ExecutiveDashboardPanelProps> = ({ filte
 function ExecutiveSummaryBody({
   data,
   pieExpense,
-  heatmap,
 }: {
   data: ExecutiveSummaryResponse;
   pieExpense: { name: string; value: number }[];
-  heatmap: { h: number; v: number }[];
 }) {
   const { kpis, series } = data;
 
@@ -182,19 +193,20 @@ function ExecutiveSummaryBody({
       <div>
         <h2 className="text-xl font-bold tracking-tight text-[#0B2A5B] dark:text-slate-100">Executive dashboard</h2>
         <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-          KPIs respect the filter bar (branch, warehouse via product inventory, customer, product/category/brand, cashier,
-          payment, status, search, and supplier for expenses). Apply filters to refresh.
+          PKR · Invoice totals include discounts. Sale filters apply to tickets. Expenses and returns use the branch and period.
+          For posted earnings, corrections or missing costs, use Profit & Loss. Year to date is a separate overview.
         </p>
       </div>
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-5">
         <Kpi label="Total sales" value={kpis.totalSales.toLocaleString(undefined, { maximumFractionDigits: 0 })} />
         <Kpi label="Net sales" value={kpis.netSales.toLocaleString(undefined, { maximumFractionDigits: 0 })} />
-        <Kpi label="Net profit (est.)" value={kpis.netProfit.toLocaleString(undefined, { maximumFractionDigits: 0 })} />
+        <Kpi label="Recorded line cost" value={kpis.lineCost?.toLocaleString()??'Unavailable'} />
+        <Kpi label={kpis.stockLosses!=null?'Net profit (est.)':'Net profit (est., before stock losses)'} value={kpis.netProfit?.toLocaleString()??'Unavailable'} />
         <Kpi
           label="Gross margin"
-          value={`${kpis.grossMarginPct.toFixed(1)}%`}
-          hint="Approximation from net sales vs expenses in-range"
+          value={kpis.grossMarginPct==null?'Unavailable':kpis.grossMarginPct.toFixed(2)+'%'}
+          hint="Before expenses. See posted P&L for returns and corrections."
         />
         <Kpi label="Discounts" value={kpis.discounts.toLocaleString(undefined, { maximumFractionDigits: 0 })} />
         <Kpi label="Taxes" value={kpis.taxes.toLocaleString(undefined, { maximumFractionDigits: 0 })} />
@@ -225,46 +237,7 @@ function ExecutiveSummaryBody({
           </div>
         </Card>
 
-        <Card padding="lg" className="border border-slate-200/80 bg-white/80 backdrop-blur-md dark:border-slate-700 dark:bg-slate-950/60">
-          <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100">Profit proxy trend</h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400">Net sales minus same-window expense ratio (illustrative).</p>
-          <div className="mt-4 h-64">
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart
-                data={series.revenueTrend.map((d) => ({
-                  day: d.day,
-                  profit: Math.max(0, d.revenue - kpis.expenses / Math.max(series.revenueTrend.length, 1)),
-                }))}
-              >
-                <CartesianGrid strokeDasharray="3 3" className="stroke-slate-200 dark:stroke-slate-700" />
-                <XAxis dataKey="day" tick={{ fontSize: 10 }} />
-                <YAxis tick={{ fontSize: 10 }} />
-                <Tooltip />
-                <Line type="monotone" dataKey="profit" stroke="#059669" strokeWidth={2} dot={false} />
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
-        </Card>
 
-        <Card padding="lg" className="border border-slate-200/80 bg-white/80 backdrop-blur-md dark:border-slate-700 dark:bg-slate-950/60">
-          <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100">Hourly intensity (sample)</h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400">Replace with transactional hourly buckets from analytics warehouse.</p>
-          <div className="mt-4 h-64">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={heatmap}>
-                <CartesianGrid strokeDasharray="3 3" className="stroke-slate-200 dark:stroke-slate-700" />
-                <XAxis dataKey="h" tickFormatter={(v) => `${v}h`} tick={{ fontSize: 10 }} />
-                <YAxis tick={{ fontSize: 10 }} />
-                <Tooltip />
-                <Bar dataKey="v" name="Intensity" radius={[4, 4, 0, 0]}>
-                  {heatmap.map((_, i) => (
-                    <Cell key={i} fill={COLORS[i % COLORS.length]} />
-                  ))}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </Card>
 
         <Card padding="lg" className="border border-slate-200/80 bg-white/80 backdrop-blur-md dark:border-slate-700 dark:bg-slate-950/60">
           <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100">Branch comparison</h3>

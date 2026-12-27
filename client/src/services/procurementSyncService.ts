@@ -4,18 +4,23 @@
  */
 
 import { procurementApi } from './shopApi';
+import { canReachServer } from '../config/connectivity';
+import { recordOnServer, writeQueueAllowed } from '../offline/browserQueue';
 import {
   addPendingProcurement,
   getAllPendingProcurement,
   setPendingProcurementStatus,
   removePendingProcurement,
+  getInterruptedProcurement,
   type PendingProcurementAction,
 } from './procurementSyncStore';
 import { setProcurementCache, getProcurementCache, getTenantId } from './procurementOfflineCache';
 import { notifyShopInventoryChanged } from '../utils/shopInventoryEvents';
+import { INTERRUPTED_TEXT, withOutboxLock } from '../offline/outboxLock';
+import { isPermanentRejection, notifySyncIssuesChanged, rejectionMessage } from '../offline/syncIssues';
 
 export function isOnline(): boolean {
-  return typeof navigator !== 'undefined' && navigator.onLine;
+  return canReachServer();
 }
 
 function isRetryableError(err: any): boolean {
@@ -52,6 +57,13 @@ export async function createPurchaseBillOfflineFirst(payload: any): Promise<{
   result?: any;
   localId?: string;
 }> {
+  // Simple / Network (Option A): the local API or the Main PC records it, or nothing is recorded. Never queued here.
+  if (!writeQueueAllowed()) {
+    const result = await recordOnServer(() => procurementApi.createPurchaseBill(payload));
+    await refreshProcurementCache();
+    if (!payload?.saveAsDraft) notifyShopInventoryChanged({ source: 'procurement_bill' });
+    return { synced: true, result };
+  }
   if (isOnline()) {
     try {
       const result = await procurementApi.createPurchaseBill(payload);
@@ -75,6 +87,12 @@ export async function recordSupplierPaymentOfflineFirst(payload: any): Promise<{
   result?: any;
   localId?: string;
 }> {
+  // Simple / Network (Option A): the local API or the Main PC records it, or nothing is recorded. Never queued here.
+  if (!writeQueueAllowed()) {
+    const result = await recordOnServer(() => procurementApi.recordSupplierPayment(payload));
+    await refreshProcurementCache();
+    return { synced: true, result };
+  }
   if (isOnline()) {
     try {
       const result = await procurementApi.recordSupplierPayment(payload);
@@ -92,11 +110,20 @@ export async function recordSupplierPaymentOfflineFirst(payload: any): Promise<{
   return { synced: false, localId };
 }
 
-export async function processPendingProcurementQueue(): Promise<{
+export function processPendingProcurementQueue(): Promise<{ processed: number; succeeded: number; failed: number }> {
+  if (!writeQueueAllowed()) return Promise.resolve({ processed: 0, succeeded: 0, failed: 0 }); // offline editions never replay
+  return withOutboxLock('procurement', processPendingProcurementQueueLocked);
+}
+
+async function processPendingProcurementQueueLocked(): Promise<{
   processed: number;
   succeeded: number;
   failed: number;
 }> {
+  for (const i of await getInterruptedProcurement()) {
+    await setPendingProcurementStatus(i.localId, 'rejected', INTERRUPTED_TEXT);
+    notifySyncIssuesChanged();
+  }
   const pending = await getAllPendingProcurement();
   let succeeded = 0;
   let failed = 0;
@@ -119,7 +146,12 @@ export async function processPendingProcurementQueue(): Promise<{
       await removePendingProcurement(item.localId);
       succeeded++;
     } catch (err: any) {
-      await setPendingProcurementStatus(item.localId, 'failed', err?.message ?? 'Sync failed');
+      if (isPermanentRejection(err)) {
+        await setPendingProcurementStatus(item.localId, 'rejected', rejectionMessage(err));
+        notifySyncIssuesChanged();
+      } else {
+        await setPendingProcurementStatus(item.localId, 'failed', err?.message ?? 'Sync failed');
+      }
       failed++;
     }
   }

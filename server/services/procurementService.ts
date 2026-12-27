@@ -1,7 +1,6 @@
 import { getDatabaseService } from './databaseService.js';
 import {
   insertPurchaseBatch,
-  reverseBatchesForPurchaseBill,
 } from './inventoryBatchService.js';
 
 export interface PurchaseBillItemInput {
@@ -16,7 +15,14 @@ export interface PurchaseBillItemInput {
   batchNo?: string;
 }
 
+/** WP-21-D7: who pays and the drawer/safe they name; set by the routes from the session (never read from the request). */
+import {validateFunding,type ReservedFunds} from './fundingGuard.js';
+import {todayYmdInTimezone,resolveTenantTimezone} from '../utils/shopTimezone.js';
+export type CounterCashInput = { reserved?:ReservedFunds; userId: string | null | undefined; role: string | null | undefined; request?: CashSourceRequest | null } | null;
+
 export interface CreatePurchaseBillInput {
+  warehouseId?: string;
+  counterCash?: CounterCashInput;
   supplierId: string;
   billNumber: string;
   billDate: string;
@@ -58,15 +64,59 @@ export interface SupplierPaymentInput {
 }
 
 import { getAccountingService } from './accountingService.js';
+import { cashAccountIds, counterCashSource, type CashSourceRequest } from './cashDrawer.js';
+import { routeJournalToSafe } from './safeCash.js';
 import { invalidateInventorySkuListCache } from './shopService.js';
 import { COA } from '../constants/accountCodes.js';
-import {
-  isPayFromEligibleAssetAccount,
-  paymentMethodForPayFromAccount,
-} from '../utils/payFromAccounts.js';
+import { stockValueRows } from './reporting/stockValue.js';
+import { UseCorrectionsError } from './corrections/types.js';
+
+
+/** WP-17: posted bills are corrected, never edited or deleted in place (owner decision 1). */
+function postedBillError(billId: string, billNumber: string | null | undefined): UseCorrectionsError {
+  return new UseCorrectionsError(
+    'purchase_bill',
+    billId,
+    `Bill ${billNumber || ''} is posted, so it can no longer be edited or deleted here. Open Purchases, find the bill and choose Correct… to reverse it or post a corrected bill. The original stays on record.`.replace('Bill  is', 'This bill is')
+  );
+}
 
 export class ProcurementService {
   private db = getDatabaseService();
+
+  /** WP-17 sign rule (plan §R.3): ordinary bills never carry negative amounts; only linked reversals do. */
+  private async receiptLocation(client:any,tenantId:string,data:CreatePurchaseBillInput){
+    const sites=await client.query(`SELECT id FROM shop_warehouses WHERE tenant_id=$1 AND is_active
+       AND ($2::text IS NULL OR id=$2) FOR SHARE`,[tenantId,data.warehouseId||null])
+    if(sites.length!==1)throw Error('Select one active receipt location before posting.')
+    if(!data.items?.length)throw Error('At least one purchase line is required.')
+    const cents=(v:number)=>Math.round(v*100)
+    const sum=data.items.reduce((a,i)=>a+Number(i.subtotal),0)
+    const tax=data.items.reduce((a,i)=>a+Number(i.taxAmount??0),0)
+    if(cents(sum)!==cents(data.subtotal)||cents(tax)!==cents(data.taxTotal)||cents(sum+tax)!==cents(data.totalAmount))
+      throw Error('Unallocated purchase amount '+(data.totalAmount-sum-tax).toFixed(2)+'. Verify the lines, tax and total.')
+    return sites[0].id
+  }
+
+  private validateBillAmounts(data: Partial<CreatePurchaseBillInput>): void {
+    for(const [field,value] of Object.entries(data)){
+      if(/^(freight|freightamount|freightcost|shipping|shippingcost|deliverycharges?|discount|billdiscount|discountamount|discounttotal|totaldiscount|additionalcharges?)$/i.test(field.replace(/_/g,'')) && value!=null && Number(value)!==0)
+        throw Error('Unsupported allocation for '+field+' ('+String(value)+'). Review the purchase lines before posting.')
+    }
+    const nonNeg = (v: unknown, label: string) => {
+      if (v != null && (!Number.isFinite(Number(v)) || Number(v) < 0)) throw new Error(`${label} must be zero or positive`);
+    };
+    nonNeg(data.subtotal, 'Subtotal');
+    nonNeg(data.taxTotal, 'Tax total');
+    nonNeg(data.totalAmount, 'Total amount');
+    nonNeg(data.paidAmount, 'Paid amount');
+    let line = 0;
+    for (const item of data.items || []) {
+      line += 1;
+      nonNeg(item.subtotal, `Line ${line}: subtotal`);
+      nonNeg(item.taxAmount, `Line ${line}: tax`);
+    }
+  }
 
   private validatePurchaseItemsForBatches(items: PurchaseBillItemInput[]): void {
     const today = new Date().toISOString().slice(0, 10);
@@ -80,6 +130,13 @@ export class ProcurementService {
       if (!exp) throw new Error(`Line ${line}: expiry date is required`);
       if (exp < today) throw new Error(`Line ${line}: expiry date must be today or a future date`);
     }
+  }
+
+  /** Same checks a posted bill gets on create; used by the corrections engine for a corrected bill. */
+  validateForCorrection(data: CreatePurchaseBillInput): void {
+    if (!data.items?.length) throw new Error('Purchase bill must have at least one line item');
+    this.validatePurchaseItemsForBatches(data.items);
+    this.validateBillAmounts(data);
   }
 
   /** Draft lines: expiry optional; when set, must be today or later. */
@@ -139,75 +196,10 @@ export class ProcurementService {
   private async resolveSupplierPaymentCredit(
     client: any,
     tenantId: string,
-    data: Pick<SupplierPaymentInput, 'bankAccountId' | 'chartAccountId'>
-  ): Promise<{ chartAccountId: string; bankAccountIdForBalance?: string }> {
-    if (data.chartAccountId) {
-      const accRows = await client.query(
-        `SELECT id, type, level, code FROM accounts
-         WHERE id = $1 AND tenant_id = $2 AND COALESCE(is_active, TRUE) = TRUE`,
-        [data.chartAccountId, tenantId]
-      );
-      if (accRows.length === 0) throw new Error('Payment account not found in Chart of Accounts.');
-      const acc = accRows[0];
-      if (acc.type !== 'Asset') {
-        throw new Error('Payment account must be an Asset account from Chart of Accounts.');
-      }
-      const level = acc.level != null ? Number(acc.level) : null;
-      if (level != null && level < 4) {
-        throw new Error(
-          'Cannot pay from a summary account. Select a detail cash or bank account from Chart of Accounts.'
-        );
-      }
-      const childRows = await client.query(
-        `SELECT 1 FROM accounts WHERE tenant_id = $1 AND parent_account_id = $2 LIMIT 1`,
-        [tenantId, data.chartAccountId]
-      );
-      const bankLink = await client.query(
-        `SELECT id FROM shop_bank_accounts
-         WHERE tenant_id = $1 AND chart_account_id = $2 AND is_active = TRUE LIMIT 1`,
-        [tenantId, data.chartAccountId]
-      );
-      if (
-        !isPayFromEligibleAssetAccount(acc, {
-          hasChildren: childRows.length > 0,
-          linkedToBank: bankLink.length > 0,
-        })
-      ) {
-        throw new Error(
-          'Selected account cannot be used for payments. Choose an active cash or bank Asset account from Chart of Accounts (not inventory or other non-cash assets).'
-        );
-      }
-      return {
-        chartAccountId: data.chartAccountId,
-        bankAccountIdForBalance: bankLink[0]?.id as string | undefined,
-      };
-    }
-
-    if (data.bankAccountId) {
-      const bankRows = await client.query(
-        'SELECT chart_account_id FROM shop_bank_accounts WHERE id = $1 AND tenant_id = $2',
-        [data.bankAccountId, tenantId]
-      );
-      const chartAccountId =
-        bankRows.length > 0 && bankRows[0].chart_account_id
-          ? bankRows[0].chart_account_id
-          : await this.getOrCreateAccount(client, tenantId, 'Main Bank Account', 'Asset', COA.MAIN_BANK);
-      return { chartAccountId, bankAccountIdForBalance: data.bankAccountId };
-    }
-
-    const cashRows = await client.query(
-      `SELECT id, chart_account_id FROM shop_bank_accounts
-       WHERE tenant_id = $1 AND account_type = 'Cash' AND is_active = TRUE ORDER BY name LIMIT 1`,
-      [tenantId]
-    );
-    const chartAccountId =
-      cashRows.length > 0 && cashRows[0].chart_account_id
-        ? cashRows[0].chart_account_id
-        : await this.getOrCreateAccount(client, tenantId, 'Cash on Hand', 'Asset', COA.CASH_ON_HAND);
-    return {
-      chartAccountId,
-      bankAccountIdForBalance: cashRows[0]?.id as string | undefined,
-    };
+    data: Pick<SupplierPaymentInput,'bankAccountId'|'chartAccountId'>,
+    context?: CounterCashInput | null
+  ) {
+    return validateFunding(client,tenantId,data.chartAccountId,data.bankAccountId,context);
   }
 
   /** Amount paid at purchase (Paid / Partial). Credit bills return 0. */
@@ -220,38 +212,80 @@ export class ProcurementService {
 
   /**
    * Record supplier payment inside an existing transaction (allocations + AP/cash journal).
+   * Also used by the corrections engine (edit = reverse + this, in one transaction). `strict` (corrections)
+   * additionally checks each allocation against the supplier and the bill's open balance.
    */
-  private async applySupplierPaymentInTransaction(
+  async applySupplierPaymentInTransaction(
     client: any,
     tenantId: string,
-    data: SupplierPaymentInput
+    data: SupplierPaymentInput,
+    opts: {
+      strict?: boolean;
+      createdBy?: string | null;
+      correctedFromId?: string | null;
+      /** WP-21-D7: who pays and the drawer/safe they name (set by the routes; corrections pass their own attachment). */
+      counterCash?: CounterCashInput;
+    } = {}
   ): Promise<string> {
+    // WP-17 sign rule (plan §R.3): ordinary payments and allocations are positive.
+    if (!Number.isFinite(Number(data.amount)) || Number(data.amount) <= 0) {
+      throw new Error('Payment amount must be greater than 0');
+    }
+    for (const alloc of data.allocations || []) {
+      if (!Number.isFinite(Number(alloc.amount)) || Number(alloc.amount) < 0) {
+        throw new Error('Allocation amounts must be zero or positive');
+      }
+    }
+    const {chartAccountId:cashBankAccId,bankAccountIdForBalance:bankIdToUpdate,method} =
+      await this.resolveSupplierPaymentCredit(client,tenantId,data,opts.counterCash);
+    if ((data.paymentMethod==='Cash') !== (method==='Cash')) {
+      throw Object.assign(Error('Payment account selection changed. Refresh and select again.'),{statusCode:400});
+    }
+
     const payRes = await client.query(
-      `INSERT INTO supplier_payments (tenant_id, supplier_id, amount, payment_method, bank_account_id, payment_date, reference, notes)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+      `INSERT INTO supplier_payments (tenant_id, supplier_id, amount, payment_method, bank_account_id, payment_date, reference, notes,
+         credit_account_id, balance_account_id, created_by, corrected_from_id, correction_status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id`,
       [
         tenantId,
         data.supplierId,
         data.amount,
         data.paymentMethod,
-        data.bankAccountId || null,
+        bankIdToUpdate,
         data.paymentDate,
         data.reference || null,
         data.notes || null,
+        cashBankAccId,
+        bankIdToUpdate || null,
+        opts.createdBy ?? null,
+        opts.correctedFromId ?? null,
+        opts.correctedFromId ? 'correction' : null,
       ]
     );
     const paymentId = payRes[0].id as string;
     const affectedBillIds: string[] = [];
 
+    let allocTotal = 0;
     for (const alloc of data.allocations) {
       if (alloc.amount <= 0) continue;
       const br = await client.query(
-        `SELECT is_posted FROM purchase_bills WHERE tenant_id = $1 AND id = $2`,
+        `SELECT is_posted, supplier_id, balance_due, bill_number, correction_status FROM purchase_bills WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
         [tenantId, alloc.purchaseBillId]
       );
       if (br.length === 0) throw new Error('Purchase bill not found');
       if (!this.isPostedBillRow(br[0])) {
         throw new Error('Supplier payments cannot be applied to draft purchase bills. Post the bill first.');
+      }
+      if (opts.strict) {
+        const b = br[0];
+        if (String(b.supplier_id) !== String(data.supplierId)) throw new Error(`Bill ${b.bill_number} belongs to another supplier.`);
+        if (b.correction_status === 'reversed' || b.correction_status === 'corrected' || b.correction_status === 'reversal') {
+          throw new Error(`Bill ${b.bill_number} has been reversed; payments cannot be applied to it.`);
+        }
+        if (Number(alloc.amount) > (parseFloat(b.balance_due) || 0) + 0.005) {
+          throw new Error(`Amount for bill ${b.bill_number} is more than its open balance (${(parseFloat(b.balance_due) || 0).toFixed(2)}).`);
+        }
+        allocTotal += Number(alloc.amount);
       }
       await client.query(
         `INSERT INTO purchase_bill_payments (tenant_id, purchase_bill_id, supplier_payment_id, amount)
@@ -266,6 +300,9 @@ export class ProcurementService {
       );
       affectedBillIds.push(alloc.purchaseBillId);
     }
+    if (opts.strict && allocTotal > Number(data.amount) + 0.005) {
+      throw new Error('Allocations add up to more than the payment amount.');
+    }
     await this.recalcPostedBillPaymentStatuses(client, tenantId, affectedBillIds);
 
     const apAccId = await this.getOrCreateAccount(
@@ -275,9 +312,6 @@ export class ProcurementService {
       'Liability',
       COA.TRADE_PAYABLES
     );
-
-    const { chartAccountId: cashBankAccId, bankAccountIdForBalance } =
-      await this.resolveSupplierPaymentCredit(client, tenantId, data);
 
     const ref = data.reference || `SP-${paymentId.slice(0, 8)}`;
     const journalRes = await client.query(
@@ -298,13 +332,36 @@ export class ProcurementService {
       [tenantId, journalId, cashBankAccId, data.amount]
     );
 
-    const bankIdToUpdate = bankAccountIdForBalance ?? data.bankAccountId;
     if (bankIdToUpdate) {
       await client.query(
         `UPDATE shop_bank_accounts SET balance = COALESCE(balance, 0) - $1, updated_at = NOW()
          WHERE id = $2 AND tenant_id = $3`,
         [data.amount, bankIdToUpdate, tenantId]
       );
+    }
+
+    // WP-21-D7: cash paid to a supplier out of the drawer's cash account goes through a drawer — the open day (Simple) or
+    // the payer's open shift — or the owner's safe with a note (Cash in Safe); with no drawer open only the owner, from
+    // the safe; the accountant is refused. The drawer's expected cash then includes it.
+    // uat.30 N-2: in every edition (outside Simple without new refusals; see cashDrawer.counterCashSource).
+    if (opts.counterCash) {
+      const cash = await cashAccountIds(client, tenantId);
+      const source = cash.chartIds.has(String(cashBankAccId))
+        ? await counterCashSource(client, tenantId, opts.counterCash.userId, opts.counterCash.role, opts.counterCash.request ?? null, 'supplier')
+        : null;
+      if (source) {
+        if (source.kind === 'drawer') {
+          const sup = (await client.query(`SELECT name FROM shop_vendors WHERE tenant_id = $1 AND id = $2`, [tenantId, data.supplierId]))[0];
+          await client.query(
+            `INSERT INTO shift_expenses (tenant_id, shift_id, amount, description, recorded_by, supplier_payment_id) VALUES ($1, $2, $3, $4, $5, $6)`,
+            [tenantId, source.shift.id, data.amount, `Paid to ${sup?.name ?? 'supplier'} (${ref})`, opts.counterCash.userId ?? opts.createdBy, paymentId]
+          );
+          await client.query(`UPDATE supplier_payments SET cash_source = 'drawer', shift_id = $3 WHERE id = $1 AND tenant_id = $2`, [paymentId, tenantId, source.shift.id]);
+        } else {
+          await client.query(`UPDATE supplier_payments SET cash_source = 'safe', cash_note = $3 WHERE id = $1 AND tenant_id = $2`, [paymentId, tenantId, source.note]);
+          await routeJournalToSafe(client, tenantId, journalId);
+        }
+      }
     }
 
     return paymentId;
@@ -321,18 +378,7 @@ export class ProcurementService {
     if (amount <= 0) return;
     if (data.paymentStatus !== 'Paid' && data.paymentStatus !== 'Partial') return;
 
-    let paymentMethod: 'Cash' | 'Bank' = 'Cash';
-    if (data.chartAccountId) {
-      const codeRows = await client.query(
-        `SELECT code FROM accounts WHERE id = $1 AND tenant_id = $2`,
-        [data.chartAccountId, tenantId]
-      );
-      paymentMethod = paymentMethodForPayFromAccount(
-        codeRows.length > 0 ? String(codeRows[0].code || '') : undefined
-      );
-    } else if (data.bankAccountId) {
-      paymentMethod = 'Bank';
-    }
+    const {method:paymentMethod}=await this.resolveSupplierPaymentCredit(client,tenantId,data,data.counterCash);
     await this.applySupplierPaymentInTransaction(client, tenantId, {
       supplierId: data.supplierId,
       amount,
@@ -343,7 +389,7 @@ export class ProcurementService {
       reference: `Pay-${data.billNumber}`,
       notes: data.notes?.trim() ? `Payment at purchase — ${data.notes.trim()}` : 'Payment at purchase',
       allocations: [{ purchaseBillId: billId, amount }],
-    });
+    }, { counterCash: data.counterCash ?? null });
   }
 
   /**
@@ -364,9 +410,15 @@ export class ProcurementService {
         (item.batchNo && String(item.batchNo).trim()) || `B-${data.billNumber}-${lineIndex}`;
       const expiryDate = String(item.expiryDate).trim().slice(0, 10);
 
+      // WP-17: keep the product's cost before this receipt, so a later reversal can explain its cost change.
+      const prevCostRows = await client.query(
+        'SELECT average_cost, cost_price FROM shop_products WHERE id = $1 AND tenant_id = $2',
+        [item.productId, tenantId]
+      );
       await client.query(
-        `INSERT INTO purchase_bill_items (tenant_id, purchase_bill_id, product_id, quantity, unit_cost, tax_amount, subtotal, expiry_date, batch_no)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::date, $9)`,
+        `INSERT INTO purchase_bill_items (tenant_id, purchase_bill_id, product_id, quantity, unit_cost, tax_amount, subtotal, expiry_date, batch_no,
+           prev_average_cost, prev_cost_price)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::date, $9, $10, $11)`,
         [
           tenantId,
           billId,
@@ -377,6 +429,8 @@ export class ProcurementService {
           item.subtotal,
           expiryDate,
           batchNo,
+          prevCostRows[0]?.average_cost ?? null,
+          prevCostRows[0]?.cost_price ?? null,
         ]
       );
 
@@ -389,6 +443,7 @@ export class ProcurementService {
 
       let newQty: number;
       let newAvgCost: number;
+      let unbatched: { qty: number; cost: number } | null = null; // uat.30 N-3
       if (invRows.length === 0) {
         await client.query(
           `INSERT INTO shop_inventory (tenant_id, product_id, warehouse_id, quantity_on_hand, updated_at)
@@ -411,6 +466,7 @@ export class ProcurementService {
             : Number(prodRows[0]?.cost_price) || 0;
         newQty = oldQty + item.quantity;
         newAvgCost = newQty > 0 ? (oldQty * oldCost + item.quantity * item.unitCost) / newQty : item.unitCost;
+        if (oldQty > 0) unbatched = { qty: oldQty, cost: oldCost };
 
         await client.query(
           `UPDATE shop_inventory SET quantity_on_hand = quantity_on_hand + $1, updated_at = NOW()
@@ -424,6 +480,24 @@ export class ProcurementService {
          WHERE id = $3 AND tenant_id = $4`,
         [newAvgCost, item.unitCost, item.productId, tenantId]
       );
+
+      // uat.30 N-3: the first batch of a product in a warehouse. Units already on hand (an opening entry, an adjustment, a
+      // return or transfer before any batch) become one opening batch first, at the product cost they were booked at (the
+      // existing rule for unbatched stock, UAT25 I-02); otherwise only batches are sellable and those units are stranded.
+      // No expiry, so dated batches sell first (FEFO). Its value equals what 11301 holds for those units; nothing is posted.
+      if (unbatched) {
+        const anyBatch = await client.query(
+          'SELECT 1 FROM inventory_batches WHERE tenant_id = $1 AND product_id = $2 AND warehouse_id = $3 LIMIT 1',
+          [tenantId, item.productId, warehouseId]
+        );
+        if (!anyBatch.length) {
+          await client.query(
+            `INSERT INTO inventory_batches (tenant_id, product_id, warehouse_id, batch_no, expiry_date, quantity_received, quantity_remaining, cost_price, purchase_bill_id)
+             VALUES ($1, $2, $3, $4, NULL, $5, $5, $6, NULL)`,
+            [tenantId, item.productId, warehouseId, `OPENING-${data.billNumber}`, unbatched.qty, unbatched.cost]
+          );
+        }
+      }
 
       await insertPurchaseBatch(
         client,
@@ -456,61 +530,10 @@ export class ProcurementService {
     await this.postPurchaseToAccounting(client, tenantId, billId, data);
   }
 
-  /**
-   * Posted bills may only have lines/totals edited while unpaid (no supplier allocations, no payments, positive balance).
-   */
-  private async assertPostedBillEditableForLineItems(
-    client: any,
-    tenantId: string,
-    billId: string,
-    bill: { paid_amount?: unknown; balance_due?: unknown; total_amount?: unknown; status?: unknown }
-  ): Promise<void> {
-    const paidAmount = parseFloat(String(bill.paid_amount ?? 0)) || 0;
-    if (paidAmount > 0) {
-      throw new Error('Cannot change this bill: payments have already been recorded against it.');
-    }
-    const linked = await client.query(
-      `SELECT 1 FROM purchase_bill_payments WHERE tenant_id = $1 AND purchase_bill_id = $2 LIMIT 1`,
-      [tenantId, billId]
-    );
-    if (linked.length > 0) {
-      throw new Error('Cannot change this bill: supplier payments are applied. Remove or edit those payments first.');
-    }
-    const st = String(bill.status ?? '').trim();
-    if (st === 'Paid' || st === 'Partial') {
-      throw new Error('Cannot change this bill: it has been paid (fully or partially).');
-    }
-    const balanceDue = parseFloat(String(bill.balance_due ?? 0));
-    const totalAmt = parseFloat(String(bill.total_amount ?? 0));
-    if (!Number.isNaN(totalAmt) && totalAmt > 0 && !Number.isNaN(balanceDue) && balanceDue <= 0) {
-      throw new Error('Cannot change this bill: it has no outstanding balance (fully paid).');
-    }
-  }
-
   private isPostedBillRow(row: { is_posted?: boolean | null | number }): boolean {
     const v = row.is_posted as unknown;
     if (v === false || v === 0) return false;
     return true;
-  }
-
-  /**
-   * Each save appends a new main journal (Dr Inv / Cr AP) plus optional reversal rows, all with the same
-   * source_id. Reversals use reference "Reversal-...". We must target the latest main journal only.
-   */
-  private async getLatestMainPurchaseBillJournalId(
-    client: any,
-    tenantId: string,
-    billId: string
-  ): Promise<string | null> {
-    const res = await client.query(
-      `SELECT id FROM journal_entries
-       WHERE tenant_id = $1 AND source_module = 'Purchases' AND source_id = $2
-         AND COALESCE(reference, '') NOT LIKE 'Reversal-%'
-       ORDER BY created_at DESC
-       LIMIT 1`,
-      [tenantId, billId]
-    );
-    return res.length > 0 ? (res[0].id as string) : null;
   }
 
   private async getOrCreateAccount(
@@ -528,6 +551,7 @@ export class ProcurementService {
    */
   async createPurchaseBill(tenantId: string, data: CreatePurchaseBillInput): Promise<string> {
     const asDraft = Boolean(data.saveAsDraft);
+    this.validateBillAmounts(data);
     if (asDraft) {
       if (data.items?.length) this.validateDraftPurchaseItems(data.items);
     } else {
@@ -585,28 +609,7 @@ export class ProcurementService {
         return newId;
       }
 
-      const billRes = await client.query(
-        `INSERT INTO purchase_bills (
-          tenant_id, supplier_id, bill_number, bill_date, due_date,
-          subtotal, tax_total, total_amount, paid_amount, balance_due, status, notes, initial_payment_bank_account_id, is_posted
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, 'Posted', $10, NULL, TRUE) RETURNING id`,
-        [
-          tenantId,
-          data.supplierId,
-          data.billNumber,
-          data.billDate,
-          data.dueDate || null,
-          data.subtotal,
-          data.taxTotal,
-          data.totalAmount,
-          data.totalAmount,
-          data.notes || null,
-        ]
-      );
-      const newId = billRes[0].id as string;
-      const warehouseId = await this.ensureWarehouseId(client, tenantId);
-      await this.applyPostedPurchaseReceipt(client, tenantId, newId, data, warehouseId);
-      await this.recordInitialBillPaymentIfAny(client, tenantId, newId, data);
+      const newId = await this.createPostedBillInTransaction(client, tenantId, data, { createdBy: data.userId ?? null });
       await client.query('DELETE FROM report_aggregates WHERE tenant_id = $1', [tenantId]);
       this.bumpInventoryCaches(tenantId);
       return newId;
@@ -617,15 +620,58 @@ export class ProcurementService {
   }
 
   /**
+   * Posted bill inside the caller's transaction: header, receipt (stock, batches, movements, GL) and any
+   * payment at purchase. Used by createPurchaseBill and by the corrections engine (corrected bill <ref>-A).
+   */
+  async createPostedBillInTransaction(
+    client: any,
+    tenantId: string,
+    data: CreatePurchaseBillInput,
+    opts: { createdBy?: string | null; correctedFromId?: string | null } = {}
+  ): Promise<string> {
+    this.validateBillAmounts(data);
+    const warehouseId = await this.receiptLocation(client,tenantId,data);
+    const billRes = await client.query(
+      `INSERT INTO purchase_bills (
+        tenant_id, supplier_id, bill_number, bill_date, due_date,
+        subtotal, tax_total, total_amount, paid_amount, balance_due, status, notes, initial_payment_bank_account_id, is_posted,
+        warehouse_id, created_by, corrected_from_id, correction_status
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, 'Posted', $10, NULL, TRUE, $11, $12, $13, $14) RETURNING id`,
+      [
+        tenantId,
+        data.supplierId,
+        data.billNumber,
+        data.billDate,
+        data.dueDate || null,
+        data.subtotal,
+        data.taxTotal,
+        data.totalAmount,
+        data.totalAmount,
+        data.notes || null,
+        warehouseId,
+        opts.createdBy ?? null,
+        opts.correctedFromId ?? null,
+        opts.correctedFromId ? 'correction' : null,
+      ]
+    );
+    const newId = billRes[0].id as string;
+    await this.applyPostedPurchaseReceipt(client, tenantId, newId, data, warehouseId);
+    await this.recordInitialBillPaymentIfAny(client, tenantId, newId, data);
+    return newId;
+  }
+
+  /**
    * Post a draft bill: receive stock into inventory, record batches/movements, post accounting.
    */
   async postPurchaseBill(tenantId: string, billId: string, data: CreatePurchaseBillInput): Promise<void> {
     if (!data.items?.length) throw new Error('Purchase bill must have at least one line item');
     this.validatePurchaseItemsForBatches(data.items);
+    this.validateBillAmounts(data);
 
     await this.db.transaction(async (client) => {
+      // Serialize draft posting, editing and deletion before testing is_posted.
       const billRows = await client.query(
-        `SELECT id, supplier_id, bill_number, paid_amount, is_posted FROM purchase_bills WHERE tenant_id = $1 AND id = $2`,
+        `SELECT id, supplier_id, bill_number, paid_amount, is_posted FROM purchase_bills WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
         [tenantId, billId]
       );
       if (billRows.length === 0) throw new Error('Purchase bill not found');
@@ -674,7 +720,8 @@ export class ProcurementService {
         billId,
       ]);
 
-      const warehouseId = await this.ensureWarehouseId(client, tenantId);
+      const warehouseId = await this.receiptLocation(client,tenantId,data);
+      await client.query('UPDATE purchase_bills SET warehouse_id=$1 WHERE tenant_id=$2 AND id=$3',[warehouseId,tenantId,billId]);
       await this.applyPostedPurchaseReceipt(client, tenantId, billId, data, warehouseId);
       await this.recordInitialBillPaymentIfAny(client, tenantId, billId, data);
       await client.query('DELETE FROM report_aggregates WHERE tenant_id = $1', [tenantId]);
@@ -750,7 +797,7 @@ export class ProcurementService {
     await this.db.transaction(async (client) => {
       const billRows = await client.query(
         `SELECT id, bill_number, total_amount, paid_amount, balance_due, status, initial_payment_bank_account_id, is_posted
-         FROM purchase_bills WHERE tenant_id = $1 AND id = $2`,
+         FROM purchase_bills WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
         [tenantId, billId]
       );
       if (billRows.length === 0) throw new Error('Purchase bill not found');
@@ -758,6 +805,7 @@ export class ProcurementService {
       const posted = this.isPostedBillRow(bill);
 
       if (!posted) {
+        this.validateBillAmounts(data as Partial<CreatePurchaseBillInput>);
         if (data.items?.length) this.validateDraftPurchaseItems(data.items);
         const balanceDue = data.totalAmount;
         await client.query(
@@ -809,220 +857,7 @@ export class ProcurementService {
         return;
       }
 
-      if (!data.items?.length) throw new Error('Purchase bill must have at least one line item');
-      this.validatePurchaseItemsForBatches(data.items);
-
-      const oldTotal = parseFloat(bill.total_amount) || 0;
-      const paidAmount = parseFloat(bill.paid_amount) || 0;
-      const newTotal = data.totalAmount;
-
-      await this.assertPostedBillEditableForLineItems(client, tenantId, billId, bill);
-
-      const invAccId = await this.getOrCreateAccount(
-        client,
-        tenantId,
-        'Merchandise Inventory',
-        'Asset',
-        COA.MERCHANDISE_INVENTORY
-      );
-      const apAccId = await this.getOrCreateAccount(
-        client,
-        tenantId,
-        'Trade Payables (Suppliers)',
-        'Liability',
-        COA.TRADE_PAYABLES
-      );
-
-      // 1) Reverse journal: only the main purchase lines (Dr Inv, Cr AP) for old total
-      const priorMainJournalId = await this.getLatestMainPurchaseBillJournalId(client, tenantId, billId);
-      if (priorMainJournalId) {
-        const ledgers = await client.query(
-          `SELECT account_id, debit, credit FROM ledger_entries WHERE tenant_id = $1 AND journal_entry_id = $2`,
-          [tenantId, priorMainJournalId]
-        );
-        // Reverse only Inv (debit) and AP (credit) that equal oldTotal
-        const revJournalRes = await client.query(
-          `INSERT INTO journal_entries (tenant_id, date, reference, description, source_module, source_id, status)
-           VALUES ($1, NOW(), $2, $3, 'Purchases', $4, 'Posted') RETURNING id`,
-          [tenantId, `Reversal-${bill.bill_number || billId}`, `Reversal of purchase (edit) ${bill.bill_number}`, billId]
-        );
-        const revJournalId = revJournalRes[0].id;
-        for (const row of ledgers) {
-          const debit = parseFloat(row.debit) || 0;
-          const credit = parseFloat(row.credit) || 0;
-          const amt = debit || credit;
-          if (amt > 0 && (row.account_id === invAccId || (row.account_id === apAccId && credit === oldTotal))) {
-            await client.query(
-              `INSERT INTO ledger_entries (tenant_id, journal_entry_id, account_id, debit, credit)
-               VALUES ($1, $2, $3, $4, $5)`,
-              [tenantId, revJournalId, row.account_id, credit, debit]
-            );
-          }
-        }
-      }
-
-      // 2) Reverse inventory: batch-aware (remaining qty) or legacy line quantities
-      const oldItems = await client.query(
-        `SELECT product_id, quantity FROM purchase_bill_items WHERE tenant_id = $1 AND purchase_bill_id = $2`,
-        [tenantId, billId]
-      );
-      const whRows = await client.query('SELECT id FROM shop_warehouses WHERE tenant_id = $1 LIMIT 1', [tenantId]);
-      const warehouseId = whRows.length > 0 ? whRows[0].id : null;
-      if (warehouseId) {
-        const batchRows = await client.query(
-          `SELECT 1 FROM inventory_batches WHERE tenant_id = $1 AND purchase_bill_id = $2 LIMIT 1`,
-          [tenantId, billId]
-        );
-        if (batchRows.length > 0) {
-          await reverseBatchesForPurchaseBill(client, tenantId, billId, warehouseId);
-        } else {
-          for (const item of oldItems) {
-            const qty = parseFloat(item.quantity) || 0;
-            await client.query(
-              `UPDATE shop_inventory SET quantity_on_hand = quantity_on_hand - $1, updated_at = NOW()
-               WHERE tenant_id = $2 AND product_id = $3 AND warehouse_id = $4`,
-              [qty, tenantId, item.product_id, warehouseId]
-            );
-          }
-        }
-      }
-
-      const balanceDue = newTotal - paidAmount;
-      const status = balanceDue <= 0 ? 'Paid' : paidAmount > 0 ? 'Partial' : 'Posted';
-
-      // 3) Update bill row
-      await client.query(
-        `UPDATE purchase_bills SET
-          bill_number = $1, bill_date = $2, due_date = $3, notes = $4,
-          subtotal = $5, tax_total = $6, total_amount = $7, balance_due = $8, status = $9, updated_at = NOW()
-         WHERE id = $10 AND tenant_id = $11`,
-        [
-          data.billNumber,
-          data.billDate,
-          data.dueDate ?? null,
-          data.notes ?? null,
-          data.subtotal,
-          data.taxTotal,
-          data.totalAmount,
-          balanceDue,
-          status,
-          billId,
-          tenantId,
-        ]
-      );
-
-      // 4) Replace items
-      await client.query('DELETE FROM purchase_bill_items WHERE tenant_id = $1 AND purchase_bill_id = $2', [tenantId, billId]);
-
-      if (!warehouseId) throw new Error('No warehouse found');
-      let lineIndex = 0;
-      for (const item of data.items) {
-        lineIndex += 1;
-        const batchNo =
-          (item.batchNo && String(item.batchNo).trim()) || `B-${data.billNumber}-${lineIndex}`;
-        const expiryDate = String(item.expiryDate).trim().slice(0, 10);
-
-        await client.query(
-          `INSERT INTO purchase_bill_items (tenant_id, purchase_bill_id, product_id, quantity, unit_cost, tax_amount, subtotal, expiry_date, batch_no)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::date, $9)`,
-          [
-            tenantId,
-            billId,
-            item.productId,
-            item.quantity,
-            item.unitCost,
-            item.taxAmount || 0,
-            item.subtotal,
-            expiryDate,
-            batchNo,
-          ]
-        );
-
-        const totalCost = item.quantity * item.unitCost;
-        const invRows = await client.query(
-          `SELECT quantity_on_hand FROM shop_inventory
-           WHERE tenant_id = $1 AND product_id = $2 AND warehouse_id = $3 LIMIT 1`,
-          [tenantId, item.productId, warehouseId]
-        );
-
-        let newQty: number;
-        let newAvgCost: number;
-        if (invRows.length === 0) {
-          await client.query(
-            `INSERT INTO shop_inventory (tenant_id, product_id, warehouse_id, quantity_on_hand, updated_at)
-             VALUES ($1, $2, $3, $4, NOW())
-             ON CONFLICT (tenant_id, product_id, warehouse_id)
-             DO UPDATE SET quantity_on_hand = shop_inventory.quantity_on_hand + $4, updated_at = NOW()`,
-            [tenantId, item.productId, warehouseId, item.quantity]
-          );
-          newQty = item.quantity;
-          newAvgCost = item.unitCost;
-        } else {
-          const oldQty = parseFloat(invRows[0].quantity_on_hand) || 0;
-          const prodRows = await client.query(
-            'SELECT average_cost, cost_price FROM shop_products WHERE id = $1 AND tenant_id = $2',
-            [item.productId, tenantId]
-          );
-          const oldCost =
-            prodRows[0]?.average_cost != null && Number(prodRows[0].average_cost) > 0
-              ? Number(prodRows[0].average_cost)
-              : Number(prodRows[0]?.cost_price) || 0;
-          newQty = oldQty + item.quantity;
-          newAvgCost = newQty > 0 ? (oldQty * oldCost + item.quantity * item.unitCost) / newQty : item.unitCost;
-
-          await client.query(
-            `UPDATE shop_inventory SET quantity_on_hand = quantity_on_hand + $1, updated_at = NOW()
-             WHERE tenant_id = $2 AND product_id = $3 AND warehouse_id = $4`,
-            [item.quantity, tenantId, item.productId, warehouseId]
-          );
-        }
-
-        await client.query(
-          `UPDATE shop_products SET average_cost = $1, cost_price = $2, updated_at = NOW()
-           WHERE id = $3 AND tenant_id = $4`,
-          [newAvgCost, item.unitCost, item.productId, tenantId]
-        );
-
-        await insertPurchaseBatch(
-          client,
-          tenantId,
-          item.productId,
-          warehouseId,
-          billId,
-          item.quantity,
-          item.unitCost,
-          expiryDate,
-          batchNo
-        );
-
-        await client.query(
-          `INSERT INTO shop_inventory_movements (tenant_id, product_id, warehouse_id, type, quantity, reference_id, user_id, unit_cost, total_cost)
-           VALUES ($1, $2, $3, 'Purchase', $4, $5, $6, $7, $8)`,
-          [tenantId, item.productId, warehouseId, item.quantity, billId, null, item.unitCost, totalCost]
-        );
-      }
-
-      // 5) Post new journal (main purchase only; initial payment lines stay as-is from original)
-      const ref = `PB-${data.billNumber}`;
-      const journalRes = await client.query(
-        `INSERT INTO journal_entries (tenant_id, date, reference, description, source_module, source_id, status)
-         VALUES ($1, $2, $3, $4, 'Purchases', $5, 'Posted') RETURNING id`,
-        [tenantId, data.billDate, ref, `Purchase ${data.billNumber} (edit)`, billId]
-      );
-      const journalId = journalRes[0].id;
-      await client.query(
-        `INSERT INTO ledger_entries (tenant_id, journal_entry_id, account_id, debit, credit)
-         VALUES ($1, $2, $3, $4, 0)`,
-        [tenantId, journalId, invAccId, newTotal]
-      );
-      await client.query(
-        `INSERT INTO ledger_entries (tenant_id, journal_entry_id, account_id, debit, credit)
-         VALUES ($1, $2, $3, 0, $4)`,
-        [tenantId, journalId, apAccId, newTotal]
-      );
-
-      await client.query('DELETE FROM report_aggregates WHERE tenant_id = $1', [tenantId]);
-      this.bumpInventoryCaches(tenantId);
+      throw postedBillError(billId, bill.bill_number);
     });
     const { notifyDailyReportUpdated } = await import('./dailyReportNotify.js');
     notifyDailyReportUpdated(tenantId).catch(() => {});
@@ -1034,99 +869,23 @@ export class ProcurementService {
    */
   async deletePurchaseBill(tenantId: string, billId: string): Promise<void> {
     await this.db.transaction(async (client) => {
-      const linked = await client.query(
-        `SELECT 1 FROM purchase_bill_payments WHERE tenant_id = $1 AND purchase_bill_id = $2 LIMIT 1`,
-        [tenantId, billId]
-      );
-      if (linked.length > 0) {
-        throw new Error('Cannot delete bill: it has supplier payments applied. Remove or edit those payments first.');
-      }
-
       const billRows = await client.query(
-        `SELECT id, bill_number, total_amount, paid_amount, initial_payment_bank_account_id, is_posted
-         FROM purchase_bills WHERE tenant_id = $1 AND id = $2`,
+        `SELECT id, bill_number, is_posted FROM purchase_bills WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
         [tenantId, billId]
       );
       if (billRows.length === 0) throw new Error('Purchase bill not found');
       const bill = billRows[0];
-      if (!this.isPostedBillRow(bill)) {
-        await client.query('DELETE FROM purchase_bill_items WHERE tenant_id = $1 AND purchase_bill_id = $2', [
-          tenantId,
-          billId,
-        ]);
-        await client.query('DELETE FROM purchase_bills WHERE tenant_id = $1 AND id = $2', [tenantId, billId]);
-        await client.query('DELETE FROM report_aggregates WHERE tenant_id = $1', [tenantId]);
-        return;
-      }
-
-      const totalAmount = parseFloat(bill.total_amount) || 0;
-      const paidNow = parseFloat(bill.paid_amount) || 0;
-      const bankId = bill.initial_payment_bank_account_id;
-
-      // 1) Reverse journal: unwind the latest main posting for this bill (see getLatestMainPurchaseBillJournalId)
-      const priorMainJournalId = await this.getLatestMainPurchaseBillJournalId(client, tenantId, billId);
-      if (priorMainJournalId) {
-        const ledgers = await client.query(
-          `SELECT account_id, debit, credit FROM ledger_entries WHERE tenant_id = $1 AND journal_entry_id = $2`,
-          [tenantId, priorMainJournalId]
-        );
-        const revRef = `Reversal-${bill.bill_number || billId}`;
-        const revJournalRes = await client.query(
-          `INSERT INTO journal_entries (tenant_id, date, reference, description, source_module, source_id, status)
-           VALUES ($1, NOW(), $2, $3, 'Purchases', $4, 'Posted') RETURNING id`,
-          [tenantId, revRef, `Reversal of purchase ${bill.bill_number}`, billId]
-        );
-        const revJournalId = revJournalRes[0].id;
-        for (const row of ledgers) {
-          const debit = parseFloat(row.debit) || 0;
-          const credit = parseFloat(row.credit) || 0;
-          await client.query(
-            `INSERT INTO ledger_entries (tenant_id, journal_entry_id, account_id, debit, credit)
-             VALUES ($1, $2, $3, $4, $5)`,
-            [tenantId, revJournalId, row.account_id, credit, debit]
-          );
-        }
-      }
-
-      // 2) Reverse bank balance if there was initial payment
-      if (paidNow > 0 && bankId) {
-        await client.query(
-          `UPDATE shop_bank_accounts SET balance = COALESCE(balance, 0) + $1, updated_at = NOW()
-           WHERE id = $2 AND tenant_id = $3`,
-          [paidNow, bankId, tenantId]
-        );
-      }
-
-      // 3) Reverse inventory: batch remaining or legacy line quantities
-      const items = await client.query(
-        `SELECT product_id, quantity, unit_cost FROM purchase_bill_items WHERE tenant_id = $1 AND purchase_bill_id = $2`,
+      if (this.isPostedBillRow(bill)) throw postedBillError(billId, bill.bill_number);
+      const linked = await client.query(
+        'SELECT 1 FROM purchase_bill_payments WHERE tenant_id = $1 AND purchase_bill_id = $2 LIMIT 1',
         [tenantId, billId]
       );
-      const whRows = await client.query('SELECT id FROM shop_warehouses WHERE tenant_id = $1 LIMIT 1', [tenantId]);
-      const warehouseId = whRows.length > 0 ? whRows[0].id : null;
-      if (warehouseId) {
-        const batchRows = await client.query(
-          `SELECT 1 FROM inventory_batches WHERE tenant_id = $1 AND purchase_bill_id = $2 LIMIT 1`,
-          [tenantId, billId]
-        );
-        if (batchRows.length > 0) {
-          await reverseBatchesForPurchaseBill(client, tenantId, billId, warehouseId);
-        } else {
-          for (const item of items) {
-            const qty = parseFloat(item.quantity) || 0;
-            await client.query(
-              `UPDATE shop_inventory SET quantity_on_hand = quantity_on_hand - $1, updated_at = NOW()
-               WHERE tenant_id = $2 AND product_id = $3 AND warehouse_id = $4`,
-              [qty, tenantId, item.product_id, warehouseId]
-            );
-          }
-        }
+      if (linked.length > 0) {
+        throw new Error('Cannot delete bill: it has supplier payments applied.');
       }
-
       await client.query('DELETE FROM purchase_bill_items WHERE tenant_id = $1 AND purchase_bill_id = $2', [tenantId, billId]);
       await client.query('DELETE FROM purchase_bills WHERE tenant_id = $1 AND id = $2', [tenantId, billId]);
       await client.query('DELETE FROM report_aggregates WHERE tenant_id = $1', [tenantId]);
-      this.bumpInventoryCaches(tenantId);
     });
     const { notifyDailyReportUpdated } = await import('./dailyReportNotify.js');
     notifyDailyReportUpdated(tenantId).catch(() => {});
@@ -1135,9 +894,9 @@ export class ProcurementService {
   /**
    * Record supplier payment: allocations to bills + journal (Debit AP, Credit Cash/Bank).
    */
-  async recordSupplierPayment(tenantId: string, data: SupplierPaymentInput): Promise<string> {
+  async recordSupplierPayment(tenantId: string, data: SupplierPaymentInput, opts: { counterCash?: CounterCashInput } = {}): Promise<string> {
     const paymentId = await this.db.transaction(async (client) => {
-      const id = await this.applySupplierPaymentInTransaction(client, tenantId, data);
+      const id = await this.applySupplierPaymentInTransaction(client, tenantId, data, { counterCash: opts.counterCash ?? null });
       await client.query('DELETE FROM report_aggregates WHERE tenant_id = $1', [tenantId]);
       return id;
     });
@@ -1147,54 +906,9 @@ export class ProcurementService {
   }
 
   /**
-   * Reverse a supplier payment in accounting and on bills (for update/delete).
-   */
-  private async reverseSupplierPaymentAccounting(
-    client: any,
-    tenantId: string,
-    paymentId: string,
-    amount: number,
-    bankAccountId: string | null
-  ): Promise<void> {
-    const jeRows = await client.query(
-      `SELECT id FROM journal_entries WHERE tenant_id = $1 AND source_module = 'Purchases' AND source_id = $2`,
-      [tenantId, paymentId]
-    );
-    if (jeRows.length > 0) {
-      const journalId = jeRows[0].id;
-      const ledgers = await client.query(
-        `SELECT account_id, debit, credit FROM ledger_entries WHERE tenant_id = $1 AND journal_entry_id = $2`,
-        [tenantId, journalId]
-      );
-      const revJournalRes = await client.query(
-        `INSERT INTO journal_entries (tenant_id, date, reference, description, source_module, source_id, status)
-         VALUES ($1, NOW(), $2, $3, 'Purchases', $4, 'Posted') RETURNING id`,
-        [tenantId, `Reversal-SP-${paymentId.slice(0, 8)}`, `Reversal of supplier payment`, paymentId]
-      );
-      const revJournalId = revJournalRes[0].id;
-      for (const row of ledgers) {
-        const debit = parseFloat(row.debit) || 0;
-        const credit = parseFloat(row.credit) || 0;
-        await client.query(
-          `INSERT INTO ledger_entries (tenant_id, journal_entry_id, account_id, debit, credit)
-           VALUES ($1, $2, $3, $4, $5)`,
-          [tenantId, revJournalId, row.account_id, credit, debit]
-        );
-      }
-    }
-    if (amount > 0 && bankAccountId) {
-      await client.query(
-        `UPDATE shop_bank_accounts SET balance = COALESCE(balance, 0) + $1, updated_at = NOW()
-         WHERE id = $2 AND tenant_id = $3`,
-        [amount, bankAccountId, tenantId]
-      );
-    }
-  }
-
-  /**
    * Set Posted | Partial | Paid from current paid_amount / balance_due for posted purchase bills.
    */
-  private async recalcPostedBillPaymentStatuses(client: any, tenantId: string, billIds: string[]): Promise<void> {
+  async recalcPostedBillPaymentStatuses(client: any, tenantId: string, billIds: string[]): Promise<void> {
     const ids = [...new Set(billIds.filter((id) => typeof id === 'string' && id.length > 0))];
     if (ids.length === 0) return;
     const ph = ids.map((_, i) => `$${i + 2}`).join(', ');
@@ -1206,177 +920,33 @@ export class ProcurementService {
          ELSE 'Posted'
        END,
        updated_at = NOW()
-       WHERE tenant_id = $1 AND is_posted = TRUE AND id IN (${ph})`,
+       WHERE tenant_id = $1 AND is_posted = TRUE AND (correction_status IS NULL OR correction_status = 'correction') AND id IN (${ph})`,
       [tenantId, ...ids]
     );
   }
 
   /**
-   * Update supplier payment: reverse existing allocations and accounting, then apply new data.
-   * Bills linked to this payment get their status updated from new allocations.
+   * Posted supplier payments are corrected (reverse or edit), never changed in place (WP-17 owner decision 1).
    */
-  async updateSupplierPayment(
-    tenantId: string,
-    paymentId: string,
-    data: SupplierPaymentInput
-  ): Promise<void> {
-    await this.db.transaction(async (client) => {
-      const payRows = await client.query(
-        `SELECT id, amount, bank_account_id FROM supplier_payments WHERE tenant_id = $1 AND id = $2`,
-        [tenantId, paymentId]
-      );
-      if (payRows.length === 0) throw new Error('Supplier payment not found');
-      const oldAmount = parseFloat(payRows[0].amount) || 0;
-      const oldBankId = payRows[0].bank_account_id || null;
-
-      const allocs = await client.query(
-        `SELECT purchase_bill_id, amount FROM purchase_bill_payments WHERE tenant_id = $1 AND supplier_payment_id = $2`,
-        [tenantId, paymentId]
-      );
-
-      // Reverse: un-apply from bills (restore balance; status recalculated below)
-      const oldBillIds: string[] = [];
-      for (const a of allocs) {
-        const amt = parseFloat(a.amount) || 0;
-        if (amt <= 0) continue;
-        const bid = a.purchase_bill_id as string;
-        if (bid) oldBillIds.push(bid);
-        await client.query(
-          `UPDATE purchase_bills
-           SET paid_amount = paid_amount - $1, balance_due = balance_due + $1, updated_at = NOW()
-           WHERE id = $2 AND tenant_id = $3`,
-          [amt, bid, tenantId]
-        );
-      }
-      await this.recalcPostedBillPaymentStatuses(client, tenantId, oldBillIds);
-
-      await client.query('DELETE FROM purchase_bill_payments WHERE tenant_id = $1 AND supplier_payment_id = $2', [tenantId, paymentId]);
-      await this.reverseSupplierPaymentAccounting(client, tenantId, paymentId, oldAmount, oldBankId);
-
-      // Update payment row
-      await client.query(
-        `UPDATE supplier_payments SET amount = $1, payment_method = $2, bank_account_id = $3, payment_date = $4, reference = $5, notes = $6
-         WHERE id = $7 AND tenant_id = $8`,
-        [
-          data.amount,
-          data.paymentMethod,
-          data.bankAccountId || null,
-          data.paymentDate,
-          data.reference || null,
-          data.notes || null,
-          paymentId,
-          tenantId,
-        ]
-      );
-
-      // Re-apply new allocations
-      const newBillIds: string[] = [];
-      for (const alloc of data.allocations) {
-        if (alloc.amount <= 0) continue;
-        newBillIds.push(alloc.purchaseBillId);
-        const br = await client.query(
-          `SELECT is_posted FROM purchase_bills WHERE tenant_id = $1 AND id = $2`,
-          [tenantId, alloc.purchaseBillId]
-        );
-        if (br.length === 0) throw new Error('Purchase bill not found');
-        if (!this.isPostedBillRow(br[0])) {
-          throw new Error('Supplier payments cannot be applied to draft purchase bills. Post the bill first.');
-        }
-        await client.query(
-          `INSERT INTO purchase_bill_payments (tenant_id, purchase_bill_id, supplier_payment_id, amount)
-           VALUES ($1, $2, $3, $4)`,
-          [tenantId, alloc.purchaseBillId, paymentId, alloc.amount]
-        );
-        await client.query(
-          `UPDATE purchase_bills
-           SET paid_amount = paid_amount + $1, balance_due = balance_due - $1, updated_at = NOW()
-           WHERE id = $2 AND tenant_id = $3`,
-          [alloc.amount, alloc.purchaseBillId, tenantId]
-        );
-      }
-      await this.recalcPostedBillPaymentStatuses(client, tenantId, newBillIds);
-
-      const apAccId = await this.getOrCreateAccount(
-        client,
-        tenantId,
-        'Trade Payables (Suppliers)',
-        'Liability',
-        COA.TRADE_PAYABLES
-      );
-      const { chartAccountId: cashBankAccId, bankAccountIdForBalance } =
-        await this.resolveSupplierPaymentCredit(client, tenantId, data);
-
-      const ref = data.reference || `SP-${paymentId.slice(0, 8)}`;
-      const journalRes = await client.query(
-        `INSERT INTO journal_entries (tenant_id, date, reference, description, source_module, source_id, status)
-         VALUES ($1, $2, $3, $4, 'Purchases', $5, 'Posted') RETURNING id`,
-        [tenantId, data.paymentDate, ref, `Supplier payment ${ref}`, paymentId]
-      );
-      const journalId = journalRes[0].id;
-      await client.query(
-        `INSERT INTO ledger_entries (tenant_id, journal_entry_id, account_id, debit, credit)
-         VALUES ($1, $2, $3, $4, 0)`,
-        [tenantId, journalId, apAccId, data.amount]
-      );
-      await client.query(
-        `INSERT INTO ledger_entries (tenant_id, journal_entry_id, account_id, debit, credit)
-         VALUES ($1, $2, $3, 0, $4)`,
-        [tenantId, journalId, cashBankAccId, data.amount]
-      );
-      const bankIdToUpdate = bankAccountIdForBalance ?? data.bankAccountId;
-      if (bankIdToUpdate) {
-        await client.query(
-          `UPDATE shop_bank_accounts SET balance = COALESCE(balance, 0) - $1, updated_at = NOW()
-           WHERE id = $2 AND tenant_id = $3`,
-          [data.amount, bankIdToUpdate, tenantId]
-        );
-      }
-
-      await client.query('DELETE FROM report_aggregates WHERE tenant_id = $1', [tenantId]);
-    });
-    const { notifyDailyReportUpdated } = await import('./dailyReportNotify.js');
-    notifyDailyReportUpdated(tenantId).catch(() => {});
+  async updateSupplierPayment(tenantId: string, paymentId: string, _data: SupplierPaymentInput): Promise<void> {
+    throw await this.postedPaymentError(tenantId, paymentId);
   }
 
-  /**
-   * Delete supplier payment. Reverses accounting and un-applies all allocations from bills.
-   */
   async deleteSupplierPayment(tenantId: string, paymentId: string): Promise<void> {
-    await this.db.transaction(async (client) => {
-      const payRows = await client.query(
-        `SELECT id, amount, bank_account_id FROM supplier_payments WHERE tenant_id = $1 AND id = $2`,
-        [tenantId, paymentId]
-      );
-      if (payRows.length === 0) throw new Error('Supplier payment not found');
-      const amount = parseFloat(payRows[0].amount) || 0;
-      const bankId = payRows[0].bank_account_id || null;
-
-      const allocs = await client.query(
-        `SELECT purchase_bill_id, amount FROM purchase_bill_payments WHERE tenant_id = $1 AND supplier_payment_id = $2`,
-        [tenantId, paymentId]
-      );
-      const affectedBillIds: string[] = [];
-      for (const a of allocs) {
-        const amt = parseFloat(a.amount) || 0;
-        if (amt <= 0) continue;
-        const bid = a.purchase_bill_id as string;
-        if (bid) affectedBillIds.push(bid);
-        await client.query(
-          `UPDATE purchase_bills SET paid_amount = paid_amount - $1, balance_due = balance_due + $1, updated_at = NOW()
-           WHERE id = $2 AND tenant_id = $3`,
-          [amt, bid, tenantId]
-        );
-      }
-      await this.recalcPostedBillPaymentStatuses(client, tenantId, affectedBillIds);
-
-      await client.query('DELETE FROM purchase_bill_payments WHERE tenant_id = $1 AND supplier_payment_id = $2', [tenantId, paymentId]);
-      await this.reverseSupplierPaymentAccounting(client, tenantId, paymentId, amount, bankId);
-      await client.query('DELETE FROM supplier_payments WHERE tenant_id = $1 AND id = $2', [tenantId, paymentId]);
-      await client.query('DELETE FROM report_aggregates WHERE tenant_id = $1', [tenantId]);
-    });
-    const { notifyDailyReportUpdated } = await import('./dailyReportNotify.js');
-    notifyDailyReportUpdated(tenantId).catch(() => {});
+    throw await this.postedPaymentError(tenantId, paymentId);
   }
+
+  private async postedPaymentError(tenantId: string, paymentId: string): Promise<Error> {
+    const rows = await this.db.query('SELECT reference FROM supplier_payments WHERE tenant_id = $1 AND id = $2', [tenantId, paymentId]);
+    if (rows.length === 0) return new Error('Supplier payment not found');
+    const ref = rows[0].reference || 'This supplier payment';
+    return new UseCorrectionsError(
+      'supplier_payment',
+      paymentId,
+      `${ref} is posted, so it can no longer be edited or deleted here. Open Purchases, find the payment and choose Correct… to reverse it or record a corrected payment. The original stays on record.`
+    );
+  }
+
 
   async getPurchaseBills(tenantId: string, supplierId?: string) {
     let sql = `
@@ -1430,9 +1000,18 @@ export class ProcurementService {
        FROM supplier_payments sp
        JOIN shop_vendors v ON sp.supplier_id = v.id AND v.tenant_id = $1
        WHERE sp.tenant_id = $1 ${supplierId ? 'AND sp.supplier_id = $2' : ''}
-       ORDER BY sp.payment_date DESC`,
+       ORDER BY sp.payment_date DESC, sp.created_at DESC, sp.id DESC`,
       supplierId ? [tenantId, supplierId] : [tenantId]
     );
+
+    // Resolve links by the two source IDs, never by vendor name or reference.
+    const allocations=await this.db.query(
+      `SELECT a.supplier_payment_id, a.purchase_bill_id, a.amount
+       FROM purchase_bill_payments a
+       JOIN supplier_payments s ON s.tenant_id=a.tenant_id AND s.id=a.supplier_payment_id
+       JOIN purchase_bills b ON b.tenant_id=a.tenant_id AND b.id=a.purchase_bill_id AND b.supplier_id=s.supplier_id
+       WHERE a.tenant_id=$1 AND b.is_posted=TRUE ${supplierId?'AND s.supplier_id=$2':''}
+       ORDER BY a.supplier_payment_id,a.purchase_bill_id`,supplierId?[tenantId,supplierId]:[tenantId]);
 
     const outstandingBySupplier: Record<string, number> = {};
     for (const p of purchases) {
@@ -1441,10 +1020,32 @@ export class ProcurementService {
       outstandingBySupplier[sid] = (outstandingBySupplier[sid] || 0) + parseFloat(p.balance_due || 0);
     }
 
+    // WP-17: payment amounts not applied to any bill (e.g. after the bill they paid was reversed) are the
+    // supplier's credit with the shop. Additive field; outstandingBySupplier is unchanged.
+    const unappliedRows = await this.db.query(
+      `SELECT sp.supplier_id,
+              COALESCE(SUM(sp.amount), 0) - COALESCE(SUM(a.applied), 0) AS unapplied
+       FROM supplier_payments sp
+       LEFT JOIN (
+         SELECT supplier_payment_id, SUM(amount) AS applied FROM purchase_bill_payments WHERE tenant_id = $1 GROUP BY supplier_payment_id
+       ) a ON a.supplier_payment_id = sp.id
+       WHERE sp.tenant_id = $1 ${supplierId ? 'AND sp.supplier_id = $2' : ''}
+       GROUP BY sp.supplier_id`,
+      supplierId ? [tenantId, supplierId] : [tenantId]
+    );
+    const unappliedCreditBySupplier: Record<string, number> = {};
+    for (const r of unappliedRows as any[]) {
+      const v = Math.round((parseFloat(r.unapplied) || 0) * 100) / 100;
+      if (Math.abs(v) >= 0.005) unappliedCreditBySupplier[r.supplier_id] = v;
+    }
+
     return {
+      timeZone: await resolveTenantTimezone(tenantId),
       purchases,
       payments: paymentRows,
+      allocations,
       outstandingBySupplier,
+      unappliedCreditBySupplier,
     };
   }
 
@@ -1460,7 +1061,10 @@ export class ProcurementService {
       [tenantId]
     );
 
-    const now = new Date();
+    const zone=await resolveTenantTimezone(tenantId);
+    const calendar = new Intl.DateTimeFormat('sv-SE',{timeZone:zone});
+    const ymd=(d:string|Date)=>typeof d==='string' && /^\d{4}-\d\d-\d\d$/.test(d) ? d : calendar.format(new Date(d));
+    const now=Date.parse(todayYmdInTimezone(zone));
     const buckets = { current: 0, days30: 0, days60: 0, days90Plus: 0 };
     const byBucket: Record<string, any[]> = {
       current: [],
@@ -1470,10 +1074,12 @@ export class ProcurementService {
     };
 
     for (const r of rows) {
-      const due = r.due_date ? new Date(r.due_date) : new Date(r.bill_date);
+      r.due_date=r.due_date?ymd(r.due_date):null;
+      r.bill_date=ymd(r.bill_date);
+      r.days_overdue=r.due_date?Math.max(0,(now-Date.parse(r.due_date))/86400000):null;
       const balance = parseFloat(r.balance_due) || 0;
       if (balance <= 0) continue;
-      const days = Math.floor((now.getTime() - due.getTime()) / (24 * 60 * 60 * 1000));
+      const days = r.days_overdue??0;
 
       if (days <= 0) {
         buckets.current += balance;
@@ -1502,6 +1108,8 @@ export class ProcurementService {
     const pr = pipelineRows[0] || {};
 
     return {
+      timeZone: zone,
+      asOf: new Date(now).toISOString().slice(0,10),
       summary: buckets,
       totalOutstanding: buckets.current + buckets.days30 + buckets.days60 + buckets.days90Plus,
       byBucket,
@@ -1516,12 +1124,15 @@ export class ProcurementService {
 
   async getInventoryValuationReport(tenantId: string) {
     const rows = await this.db.query(
+      // uat.30 N-4: valued at the cost the books hold the stock at (batches at their cost; stockValue.ts); the unit cost
+      // shown is that value per unit on hand (the product cost when nothing is on hand).
       `SELECT p.id, p.name, p.sku, p.unit, p.reorder_point, p.category_id,
-              COALESCE(SUM(i.quantity_on_hand), 0) as quantity_on_hand,
-              COALESCE(NULLIF(p.average_cost, 0), p.cost_price, 0) as unit_cost,
-              (COALESCE(SUM(i.quantity_on_hand), 0) * COALESCE(NULLIF(p.average_cost, 0), p.cost_price, 0)) as total_value
+              COALESCE(SUM(v.qty), 0) as quantity_on_hand,
+              CASE WHEN COALESCE(SUM(v.qty), 0) > 0 THEN ROUND(SUM(v.value) / SUM(v.qty), 4)
+                   ELSE COALESCE(NULLIF(p.average_cost, 0), p.cost_price, 0) END as unit_cost,
+              ROUND(COALESCE(SUM(v.value), 0), 2) as total_value
        FROM shop_products p
-       LEFT JOIN shop_inventory i ON i.product_id = p.id AND i.tenant_id = $1
+       LEFT JOIN (${stockValueRows('$1')}) v ON v.product_id = p.id
        WHERE p.tenant_id = $1 AND p.is_active = TRUE
        GROUP BY p.id, p.name, p.sku, p.unit, p.reorder_point, p.category_id, p.average_cost, p.cost_price
        ORDER BY total_value DESC NULLS LAST`,
@@ -1570,6 +1181,9 @@ export class ProcurementService {
       FROM purchase_bill_payments pbp
       JOIN purchase_bills pb ON pb.id = pbp.purchase_bill_id AND pb.tenant_id = pbp.tenant_id
       WHERE pbp.tenant_id = $1 AND pbp.supplier_payment_id IN (${idPlaceholders})
+        -- WP-17: only applications still in force (a cancelled one has a linked negative row)
+        AND pbp.amount > 0
+        AND NOT EXISTS (SELECT 1 FROM purchase_bill_payments r WHERE r.tenant_id = pbp.tenant_id AND r.reverses_id = pbp.id)
       ORDER BY pb.bill_number ASC
     `;
     const allocRows = await this.db.query(allocSql, [tenantId, ...ids]);
@@ -1627,7 +1241,10 @@ export class ProcurementService {
       `SELECT pbp.purchase_bill_id, pbp.amount, pb.bill_number
        FROM purchase_bill_payments pbp
        JOIN purchase_bills pb ON pb.id = pbp.purchase_bill_id AND pb.tenant_id = pbp.tenant_id
-       WHERE pbp.tenant_id = $1 AND pbp.supplier_payment_id = $2`,
+       WHERE pbp.tenant_id = $1 AND pbp.supplier_payment_id = $2
+         -- WP-17: only applications still in force
+         AND pbp.amount > 0
+         AND NOT EXISTS (SELECT 1 FROM purchase_bill_payments r WHERE r.tenant_id = pbp.tenant_id AND r.reverses_id = pbp.id)`,
       [tenantId, paymentId]
     );
     let paymentChartAccountId: string | null = null;

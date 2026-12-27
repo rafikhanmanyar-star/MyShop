@@ -1,7 +1,10 @@
+import { counterCashSource, type CashSource, type CashSourceRequest } from './cashDrawer.js';
+import { routeJournalToSafe } from './safeCash.js';
 import { getDatabaseService } from './databaseService.js';
 import { getAccountingService } from './accountingService.js';
 import { COA } from '../constants/accountCodes.js';
 import { normalizePakistanMobileTo92Digits } from '../utils/pakistanMobile.js';
+import { UseCorrectionsError } from './corrections/types.js';
 
 export interface KhataLedgerEntry {
   id: string;
@@ -17,6 +20,10 @@ export interface KhataLedgerEntry {
   remaining_debit?: number;
   /** For credits: which debit line this payment applies to */
   linked_debit_id?: string | null;
+  /** WP-17: 'reversed' | 'reversal' | 'corrected' | 'correction' when the row is part of a correction */
+  correction_status?: string | null;
+  reverses_id?: string | null;
+  payment_group_id?: string | null;
 }
 
 export interface KhataSummaryRow {
@@ -59,15 +66,23 @@ export function getKhataService(): KhataService {
  * applied FIFO (oldest debits first). Matches how balances net out when payments
  * are recorded without applyToLedgerId.
  */
-function computeDebitRemainingById(
-  rows: Array<{
+export function computeDebitRemainingById(
+  allRows: Array<{
     id: string;
     type: string;
     amount: unknown;
     linked_debit_id: string | null;
     created_at: string | Date;
+    correction_status?: string | null;
   }>
 ): Map<string, number> {
+  // WP-17: a reversed row and its mirror cancel out; neither takes part in applying payments.
+  const cancelled = new Set(
+    allRows.filter((r) => r.correction_status === 'reversed' || r.correction_status === 'corrected' || r.correction_status === 'reversal').map((r) => r.id)
+  );
+  const rows = allRows
+    .filter((r) => !cancelled.has(r.id))
+    .map((r) => (r.linked_debit_id && cancelled.has(r.linked_debit_id) ? { ...r, linked_debit_id: null } : r));
   const sorted = [...rows].sort((a, b) => {
     const ta = new Date(a.created_at).getTime();
     const tb = new Date(b.created_at).getTime();
@@ -118,44 +133,70 @@ export class KhataService {
    * Record khata payment: credit khata ledger, increase bank/cash (shop_bank_accounts + GL),
    * credit Trade Receivables so GL matches khata collections.
    */
-  async receivePayment(
+  async receivePayment(tenantId: string, params: ReceivePaymentParams): Promise<string> {
+    const ledgerId = await this.db.transaction((client) => this.receivePaymentInTransaction(client, tenantId, params));
+    const { notifyDailyReportUpdated } = await import('./dailyReportNotify.js');
+    notifyDailyReportUpdated(tenantId).catch(() => {});
+    return ledgerId;
+  }
+
+  /**
+   * The posting itself, inside the caller's transaction. Also used by the corrections engine for a corrected
+   * payment. Returns the first credit row id (the payment's group id and journal source).
+   */
+  async receivePaymentInTransaction(
+    client: any,
     tenantId: string,
-    params: {
-      customerId: string;
-      amount: number;
-      note?: string;
-      bankAccountId: string;
-      /** When set, this credit settles (fully or partially) this debit row */
-      applyToLedgerId?: string | null;
-      /** Settle multiple debit lines; amounts must sum to `amount` */
-      allocations?: KhataPaymentAllocation[];
-    }
+    params: ReceivePaymentParams,
+    opts: { createdBy?: string | null; correctedFromId?: string | null } = {}
   ): Promise<string> {
     const accounting = getAccountingService();
-    const getAcc = (code: string, name: string, type: 'Asset' | 'Liability' | 'Equity' | 'Income' | 'Expense', client: any) =>
-      accounting.getOrCreateAccountByCode(tenantId, code, name, type, client);
+    const getAcc = (code: string, name: string, type: 'Asset' | 'Liability' | 'Equity' | 'Income' | 'Expense', c: any) =>
+      accounting.getOrCreateAccountByCode(tenantId, code, name, type, c);
+    let source: CashSource | null = null;
+    const tagPayment = async (creditIds: string[], journalId: string) => {
+      await client.query(
+        `UPDATE khata_ledger SET payment_group_id = $1, journal_entry_id = $2, bank_account_id = $3, created_by = $4,
+           corrected_from_id = $5, correction_status = $6, shift_id = $9, terminal_id = $10, cash_source = $11, cash_source_note = $12
+         WHERE tenant_id = $7 AND id = ANY($8::text[])`,
+        [creditIds[0], journalId, params.bankAccountId, opts.createdBy ?? params.userId ?? null, opts.correctedFromId ?? null,
+          opts.correctedFromId ? 'correction' : null, tenantId, creditIds,
+          source?.kind === 'drawer' ? source.shift.id : null, source?.kind === 'drawer' ? source.shift.terminal_id : null,
+          source?.kind ?? null, source?.kind === 'safe' ? source.note : null]
+      );
+      // WP-21-D5: cash received into the safe goes to Cash in Safe, not the drawer's cash account.
+      if (source?.kind === 'safe') await routeJournalToSafe(client, tenantId, journalId);
+    };
 
-    const ledgerId = await this.db.transaction(async (client) => {
+    {
       const roundedAmount = Math.round(params.amount * 100) / 100;
       if (!Number.isFinite(roundedAmount) || roundedAmount <= 0) {
         throw new Error('amount must be a positive number');
       }
 
       const banks = await client.query(
-        `SELECT id, chart_account_id, name FROM shop_bank_accounts
+        `SELECT id, chart_account_id, name, account_type FROM shop_bank_accounts
          WHERE id = $1 AND tenant_id = $2 AND is_active = TRUE`,
         [params.bankAccountId, tenantId]
       );
       if (banks.length === 0) {
         throw new Error('Deposit account not found or inactive');
       }
-      const bankRow = banks[0] as { id: string; chart_account_id: string | null; name: string };
+      const bankRow = banks[0] as { id: string; chart_account_id: string | null; name: string; account_type: string };
       if (!bankRow.chart_account_id) {
         throw new Error('Deposit account must be linked to the chart of accounts');
       }
+      // UAT F11: cash received into a Cash account goes into a drawer (derived and checked here) or, for the owner with a
+      // note, into the safe; bank deposits need neither.
+      // uat.30 N-1: in every edition (outside Simple without new refusals; see cashDrawer.counterCashSource).
+      if (bankRow.account_type === 'Cash') {
+        source = await counterCashSource(client, tenantId, params.userId ?? opts.createdBy, params.userRole, params.cashSource, 'receipt');
+      }
 
+      // UAT25 MD-07: one payment per customer at a time, so two concurrent payments cannot both pass the balance check.
+      await client.query(`SELECT pg_advisory_xact_lock(hashtext('myshop:khata-pay:' || $1 || ':' || $2))`, [tenantId, params.customerId]);
       const fifoRows = await client.query(
-        `SELECT id, type, amount, linked_debit_id, created_at FROM khata_ledger
+        `SELECT id, type, amount, linked_debit_id, created_at, correction_status FROM khata_ledger
          WHERE tenant_id = $1 AND customer_id = $2
          ORDER BY created_at ASC, id ASC`,
         [tenantId, params.customerId]
@@ -279,6 +320,7 @@ export class KhataService {
            VALUES ($1, $2, $3, 0, $4)`,
           [tenantId, journalId, arAcc, roundedAmount]
         );
+        await tagPayment(creditIds, journalId);
 
         await client.query('DELETE FROM report_aggregates WHERE tenant_id = $1', [tenantId]);
         return kId;
@@ -299,6 +341,12 @@ export class KhataService {
         if (roundedAmount > remaining + 0.01) {
           throw new Error(`Amount exceeds remaining balance for this line (${remaining.toFixed(2)})`);
         }
+      } else {
+        // UAT25 MD-07: no customer-advance workflow exists, so a payment may not exceed what the customer owes
+        // (it would leave a silent negative receivable).
+        const owed = Math.round([...fifoRemaining.values()].reduce((s, v) => s + v, 0) * 100) / 100;
+        if (owed <= 0) throw new Error('Payment exceeds the balance: this customer owes nothing.');
+        if (roundedAmount > owed + 0.005) throw new Error(`Payment exceeds the balance owed (${owed.toFixed(2)}). Record at most that amount.`);
       }
 
       const ins = await client.query(
@@ -338,21 +386,18 @@ export class KhataService {
          VALUES ($1, $2, $3, 0, $4)`,
         [tenantId, journalId, arAcc, roundedAmount]
       );
+      await tagPayment([kId], journalId);
 
       await client.query('DELETE FROM report_aggregates WHERE tenant_id = $1', [tenantId]);
 
       return kId;
-    });
-
-    const { notifyDailyReportUpdated } = await import('./dailyReportNotify.js');
-    notifyDailyReportUpdated(tenantId).catch(() => {});
-    return ledgerId;
+    }
   }
 
   async getLedger(tenantId: string, customerId?: string): Promise<KhataLedgerEntry[]> {
     const baseSelect = `
         SELECT k.id, k.customer_id, k.order_id, k.type, k.amount, k.note, k.created_at,
-               k.linked_debit_id,
+               k.linked_debit_id, k.correction_status, k.reverses_id, k.payment_group_id,
                c.name AS customer_name, s.sale_number
         FROM khata_ledger k
         LEFT JOIN contacts c ON c.id = k.customer_id AND c.tenant_id = k.tenant_id
@@ -378,6 +423,9 @@ export class KhataService {
         sale_number: r.sale_number,
         linked_debit_id: r.linked_debit_id ?? null,
         remaining_debit: r.type === 'debit' ? Math.max(0, remainingById.get(r.id) ?? 0) : undefined,
+        correction_status: r.correction_status ?? null,
+        reverses_id: r.reverses_id ?? null,
+        payment_group_id: r.payment_group_id ?? null,
       }));
       mapped.sort((a, b) => {
         const ta = new Date(a.created_at).getTime();
@@ -416,6 +464,9 @@ export class KhataService {
       sale_number: r.sale_number,
       linked_debit_id: r.linked_debit_id ?? null,
       remaining_debit: r.type === 'debit' ? Math.max(0, remainingById.get(r.id) ?? 0) : undefined,
+      correction_status: r.correction_status ?? null,
+      reverses_id: r.reverses_id ?? null,
+      payment_group_id: r.payment_group_id ?? null,
     }));
     mapped.sort((a, b) => {
       const ta = new Date(a.created_at).getTime();
@@ -535,43 +586,47 @@ export class KhataService {
     return { id: r.id, name: r.name, contact_no: r.contact_no, company_name: r.company_name };
   }
 
+  /**
+   * Khata rows are posted records: they are corrected (reverse or edit), never changed or deleted in place.
+   * The old raw UPDATE / DELETE (open to cashiers) skipped the GL and the bank balance (WP-17 owner decision 1).
+   */
   async updateEntry(
     tenantId: string,
     entryId: string,
-    data: { type: 'debit' | 'credit'; amount: number; note?: string | null }
+    _data: { type: 'debit' | 'credit'; amount: number; note?: string | null }
   ): Promise<boolean> {
-    const res =
-      data.note !== undefined
-        ? await this.db.query(
-            `UPDATE khata_ledger
-             SET type = $1, amount = $2, note = $3
-             WHERE tenant_id = $4 AND id = $5
-             RETURNING id`,
-            [data.type, data.amount, data.note, tenantId, entryId]
-          )
-        : await this.db.query(
-            `UPDATE khata_ledger
-             SET type = $1, amount = $2
-             WHERE tenant_id = $3 AND id = $4
-             RETURNING id`,
-            [data.type, data.amount, tenantId, entryId]
-          );
-    if (res.length) {
-      const { notifyDailyReportUpdated } = await import('./dailyReportNotify.js');
-      notifyDailyReportUpdated(tenantId).catch(() => {});
-    }
-    return res.length > 0;
+    return this.refuseInPlaceChange(tenantId, entryId);
   }
 
   async deleteEntry(tenantId: string, entryId: string): Promise<boolean> {
-    const res = await this.db.query(
-      `DELETE FROM khata_ledger WHERE tenant_id = $1 AND id = $2 RETURNING id`,
-      [tenantId, entryId]
+    return this.refuseInPlaceChange(tenantId, entryId);
+  }
+
+  private async refuseInPlaceChange(tenantId: string, entryId: string): Promise<boolean> {
+    const rows = await this.db.query('SELECT type, order_id FROM khata_ledger WHERE tenant_id = $1 AND id = $2', [tenantId, entryId]);
+    if (rows.length === 0) return false;
+    const isPayment = rows[0].type === 'credit' && !rows[0].order_id;
+    throw new UseCorrectionsError(
+      isPayment ? 'khata_payment' : 'khata_entry',
+      entryId,
+      'Khata entries are posted records, so they can no longer be edited or deleted here. Open Khata, find the entry and choose Correct… to reverse it or record a corrected one. The original stays on record.'
     );
-    if (res.length) {
-      const { notifyDailyReportUpdated } = await import('./dailyReportNotify.js');
-      notifyDailyReportUpdated(tenantId).catch(() => {});
-    }
-    return res.length > 0;
   }
 }
+
+export interface ReceivePaymentParams {
+  customerId: string;
+  amount: number;
+  note?: string;
+  bankAccountId: string;
+  /** When set, this credit settles (fully or partially) this debit row */
+  applyToLedgerId?: string | null;
+  /** Settle multiple debit lines; amounts must sum to `amount` */
+  allocations?: KhataPaymentAllocation[];
+  /** Who receives it and their role (from the session; UAT F13). */
+  userId?: string | null;
+  userRole?: string | null;
+  /** Cash into a Cash account (Simple): the drawer, or the safe with a note (owner). Checked on the server (UAT F11). */
+  cashSource?: CashSourceRequest | null;
+}
+

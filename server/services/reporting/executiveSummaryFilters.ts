@@ -40,14 +40,18 @@ export function executiveSummaryNeedsRawSales(f: ExecutiveSummaryFilterInput): b
 
 export type SaleFilterSql = { sql: string };
 
-/** $1..$3 = tenant, range start, range end; $4 = branch. Appends $5..$13 for optional sale filters. */
+/**
+ * $1..$3 = tenant, range start, range end; $4 = branch. Appends $5..$13 for optional sale filters.
+ * uat.33 (L2): status "Completed" also takes sales later returned in full (status Refunded). Their returns are taken off
+ * separately on the return date, as Profit & Loss and the Daily Report do; leaving the sale out took a full return off twice.
+ */
 export function buildSaleFilterSql(isPg: boolean): SaleFilterSql {
   if (isPg) {
     const sql = `
          AND (($5::text = '') OR (s.customer_id::text = $5::text))
          AND (($6::text = '') OR (s.user_id::text = $6::text))
          AND (($7::text = '') OR (s.payment_method::text = $7::text))
-         AND (($8::text = '') OR (s.status::text = $8::text))
+         AND (($8::text = '') OR (s.status::text = $8::text) OR ($8::text = 'Completed' AND s.status::text = 'Refunded'))
          AND (
            ($9::text = '' AND $10::text = '' AND $11::text = '')
            OR EXISTS (
@@ -55,7 +59,7 @@ export function buildSaleFilterSql(isPg: boolean): SaleFilterSql {
              INNER JOIN shop_products p_f ON p_f.id = si_f.product_id AND p_f.tenant_id = si_f.tenant_id
              WHERE si_f.sale_id = s.id AND si_f.tenant_id = s.tenant_id
                AND (($9::text = '') OR (si_f.product_id::text = $9::text))
-               AND (($10::text = '') OR (p_f.category_id::text = $10::text))
+               AND (($10::text = '') OR (COALESCE(si_f.category_id_at_sale, p_f.category_id)::text = $10::text) OR (COALESCE(si_f.subcategory_id_at_sale, p_f.subcategory_id)::text = $10::text))
                AND (($11::text = '') OR (p_f.brand_id::text = $11::text))
            )
          )
@@ -79,7 +83,7 @@ export function buildSaleFilterSql(isPg: boolean): SaleFilterSql {
          AND (($5 = '') OR (CAST(s.customer_id AS TEXT) = $5))
          AND (($6 = '') OR (CAST(s.user_id AS TEXT) = $6))
          AND (($7 = '') OR (CAST(s.payment_method AS TEXT) = $7))
-         AND (($8 = '') OR (CAST(s.status AS TEXT) = $8))
+         AND (($8 = '') OR (CAST(s.status AS TEXT) = $8) OR ($8 = 'Completed' AND CAST(s.status AS TEXT) = 'Refunded'))
          AND (
            ($9 = '' AND $10 = '' AND $11 = '')
            OR EXISTS (
@@ -87,7 +91,7 @@ export function buildSaleFilterSql(isPg: boolean): SaleFilterSql {
              INNER JOIN shop_products p_f ON p_f.id = si_f.product_id AND p_f.tenant_id = si_f.tenant_id
              WHERE si_f.sale_id = s.id AND si_f.tenant_id = s.tenant_id
                AND (($9 = '') OR (CAST(si_f.product_id AS TEXT) = $9))
-               AND (($10 = '') OR (CAST(p_f.category_id AS TEXT) = $10))
+               AND (($10 = '') OR (CAST(COALESCE(si_f.category_id_at_sale, p_f.category_id) AS TEXT) = $10) OR (CAST(COALESCE(si_f.subcategory_id_at_sale, p_f.subcategory_id) AS TEXT) = $10))
                AND (($11 = '') OR (CAST(p_f.brand_id AS TEXT) = $11))
            )
          )

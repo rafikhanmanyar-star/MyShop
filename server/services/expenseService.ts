@@ -1,6 +1,13 @@
+import {dateOnly,following,requirePoster,occurrence} from './expenseSchedule.js';
+import {tenantTodayYmd} from '../utils/shopTimezone.js';
+import {eligible,resolveCategory,refuse,expenseHead} from './postingRoles.js';
 import { getDatabaseService } from './databaseService.js';
 import { getAccountingService } from './accountingService.js';
 import { COA, EXPENSE_CATEGORY_TO_COA } from '../constants/accountCodes.js';
+import { UseCorrectionsError } from './corrections/types.js';
+import { CashDrawerRefused, cashAccountIds, counterCashSource, type CashSourceRequest } from './cashDrawer.js';
+import {validateFunding,type ReservedFunds} from './fundingGuard.js';
+import { routeJournalToSafe } from './safeCash.js';
 
 const DEFAULT_CATEGORY_NAMES = [
   'Salaries', 'Rent', 'Utilities', 'Maintenance', 'Marketing', 'Transportation', 'Office Supplies', 'Miscellaneous',
@@ -18,6 +25,7 @@ export interface CreateExpenseInput {
   expenseDate: string;
   /** Optional: resolved from expense account when omitted (match or auto-create category for that CoA) */
   categoryId?: string;
+  dueOccurrence?: {id:string;date:string};
   /** Chart of Accounts expense account to debit */
   accountId: string;
   amount: number;
@@ -34,6 +42,11 @@ export interface CreateExpenseInput {
   /** Shop cash/bank row — required for paid expenses (chart credit line) */
   paymentAccountId?: string;
   createdBy?: string;
+  /**
+   * WP-21 (Simple): an expense entered by a user and paid from a Cash account leaves a drawer (the open day) or, for
+   * the owner with a note, the safe — the same rule as sales, refunds and khata cash. Set by the create route only.
+   */
+  counterCash?: { reserved?:ReservedFunds; role: string | null | undefined; request?: CashSourceRequest | null };
 }
 
 export class ExpenseService {
@@ -47,16 +60,25 @@ export class ExpenseService {
     );
     if (existing.length > 0) return;
 
-    for (const cat of DEFAULT_CATEGORIES) {
-      const accountId = await getAccountingService().getOrCreateAccountByCode(
-        tenantId, cat.code, `${cat.name} Expense`, 'Expense'
-      );
-      await this.db.query(
-        `INSERT INTO expense_categories (tenant_id, name, account_id, is_system, sort_order)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [tenantId, cat.name, accountId, cat.isSystem, cat.sortOrder]
-      );
-    }
+    // UAT26 N-1: the first Expenses visit loads several lists at once. One request seeds the defaults; the others
+    // wait for it and then find them, instead of failing on a duplicate category.
+    await this.db.transaction(async (client: any) => {
+      if (this.db.getType() === 'postgres') {
+        await client.query(`SELECT pg_advisory_xact_lock(hashtext('myshop:expense-categories:' || $1))`, [tenantId]);
+      }
+      const seeded = await client.query('SELECT id FROM expense_categories WHERE tenant_id = $1 LIMIT 1', [tenantId]);
+      if (seeded.length > 0) return;
+      for (const cat of DEFAULT_CATEGORIES) {
+        const accountId = await getAccountingService().getOrCreateAccountByCode(
+          tenantId, cat.code, `${cat.name} Expense`, 'Expense', client
+        );
+        await client.query(
+          `INSERT INTO expense_categories (tenant_id, name, account_id, is_system, sort_order)
+           VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
+          [tenantId, cat.name, accountId, cat.isSystem, cat.sortOrder]
+        );
+      }
+    });
   }
 
   /** Get or create Accounts Payable account for tenant (21101 Trade Payables) */
@@ -78,89 +100,55 @@ export class ExpenseService {
 
   /** Create expense and post double-entry journal. CASH/BANK: Dr expense account Cr cash/bank chart. OTHER: Dr expense Cr AP */
   async createExpense(tenantId: string, input: CreateExpenseInput): Promise<any> {
-    if (!input.expenseDate || !input.accountId || input.amount == null || input.amount <= 0) {
+    ExpenseService.validateInput(input);
+    const result = await this.db.transaction(async (client: any) => {
+      return this.createExpenseInTransaction(client, tenantId, input);
+    });
+    const { notifyDailyReportUpdated } = await import('./dailyReportNotify.js');
+    notifyDailyReportUpdated(tenantId).catch(() => {});
+    return result;
+  }
+
+  /** WP-17 sign rule (plan §R.3): an ordinary expense is positive; only linked reversals are negative. */
+  static validateInput(input: CreateExpenseInput): void {
+    if (!input.expenseDate || !input.accountId || input.amount == null || !(Number(input.amount) > 0)) {
       const err: any = new Error('Expense date, expense account, and a positive amount are required.');
       err.statusCode = 400;
       throw err;
     }
+    if (input.taxAmount != null && !(Number(input.taxAmount) >= 0)) {
+      const err: any = new Error('Tax amount must be zero or positive.');
+      err.statusCode = 400;
+      throw err;
+    }
+  }
 
-    const result = await this.db.transaction(async (client: any) => {
-      await this.ensureDefaultCategories(tenantId);
+  /**
+   * The posting itself, inside the caller's transaction (default categories must already exist).
+   * Also used by the corrections engine for a corrected expense (<ref>-A).
+   */
+  async createExpenseInTransaction(
+    client: any,
+    tenantId: string,
+    input: CreateExpenseInput,
+    opts: { correctedFromId?: string | null; claimedScheduleId?: string } = {}
+  ): Promise<{ id: string; journalEntryId: string }> {
+    ExpenseService.validateInput(input);
+    {
 
-      const accMeta = await client.query(
-        `SELECT name, code FROM accounts WHERE id = $1 AND tenant_id = $2 AND type = 'Expense'`,
-        [input.accountId, tenantId]
-      );
-      if (accMeta.length === 0) {
-        const err: any = new Error('Invalid expense account for this tenant.');
-        err.statusCode = 400;
-        throw err;
-      }
-
-      let categoryId = input.categoryId?.trim() || '';
-      if (categoryId) {
-        const categoryRow = await client.query(
-          `SELECT ec.id, ec.name as category_name FROM expense_categories ec
-           WHERE ec.id = $1 AND ec.tenant_id = $2 AND ec.is_active IS NOT FALSE`,
-          [categoryId, tenantId]
-        );
-        if (categoryRow.length === 0) {
-          const err: any = new Error('Expense category not found or inactive.');
-          err.statusCode = 404;
-          throw err;
-        }
-      } else {
-        const orderSql =
-          this.db.getType() === 'sqlite'
-            ? `SELECT id, name FROM expense_categories
-               WHERE tenant_id = $1 AND account_id = $2
-               ORDER BY sort_order ASC, name ASC
-               LIMIT 1`
-            : `SELECT id, name FROM expense_categories
-               WHERE tenant_id = $1 AND account_id = $2
-               ORDER BY sort_order ASC NULLS LAST, name ASC
-               LIMIT 1`;
-        const match = await client.query(orderSql, [tenantId, input.accountId]);
-        if (match.length > 0) {
-          categoryId = match[0].id;
-        } else {
-          const baseName = accMeta[0].code
-            ? `${accMeta[0].code} — ${accMeta[0].name}`
-            : accMeta[0].name || 'Expense';
-          let insertName = baseName;
-          for (let attempt = 0; attempt < 10; attempt++) {
-            const dup = await client.query(
-              `SELECT id, account_id FROM expense_categories WHERE tenant_id = $1 AND LOWER(name) = LOWER($2)`,
-              [tenantId, insertName]
-            );
-            if (dup.length === 0) break;
-            if (dup[0].account_id === input.accountId) {
-              categoryId = dup[0].id;
-              insertName = '';
-              break;
-            }
-            insertName = `${baseName} (${attempt + 2})`;
-          }
-          if (!categoryId && insertName) {
-            const isSqlite = this.db.getType() === 'sqlite';
-            const ins = await client.query(
-              isSqlite
-                ? `INSERT INTO expense_categories (tenant_id, name, account_id, is_system, sort_order, is_active)
-                   VALUES ($1, $2, $3, 0, 999, 1) RETURNING id`
-                : `INSERT INTO expense_categories (tenant_id, name, account_id, is_system, sort_order, is_active)
-                   VALUES ($1, $2, $3, FALSE, 999, TRUE) RETURNING id`,
-              [tenantId, insertName, input.accountId]
-            );
-            categoryId = ins[0].id;
-          }
-        }
+      if(input.counterCash)await requirePoster(client,tenantId,input.createdBy);
+      if(input.dueOccurrence)await occurrence(client,tenantId,input.createdBy,{...input.dueOccurrence,action:'post',category:input.categoryId,account:input.accountId,amount:input.amount,funding:input.paymentAccountId});
+      const categoryId=await resolveCategory(client,tenantId,input.accountId,input.categoryId?.trim());
+      if(input.attachmentUrl?.startsWith('/uploads/expense/.r8-')){
+        const touched=await client.query('UPDATE expense_receipt_review SET last_activity=clock_timestamp() WHERE tenant_id=$1 AND receipt_key=$2 RETURNING first_actor',[tenantId,input.attachmentUrl]);
+        if(touched.length!==1)refuse('Upload this receipt again before saving.');
       }
 
       const categoryNameRow = await client.query(
         `SELECT name FROM expense_categories WHERE id = $1 AND tenant_id = $2`,
         [categoryId, tenantId]
       );
-      const categoryName = categoryNameRow[0]?.name || accMeta[0].name || 'Expense';
+      const categoryName = categoryNameRow[0]?.name || 'Expense';
 
       if (!categoryId) {
         const err: any = new Error('Could not resolve expense category for this account.');
@@ -207,6 +195,8 @@ export class ExpenseService {
           err.statusCode = 400;
           throw err;
         }
+        const mapping=await validateFunding(client,tenantId,chartId,input.paymentAccountId!,input.counterCash);
+        if((pm==='CASH')!==(mapping.method==='Cash'))refuse('Payment account selection changed. Refresh and select again.');
         creditAccountId = chartId;
       }
 
@@ -233,8 +223,9 @@ export class ExpenseService {
         `INSERT INTO expenses (
           tenant_id, branch_id, category_id, vendor_id, payee_name, amount,
           payment_account_id, expense_date, description, attachment_url, status,
-          payment_method, reference_number, tax_amount, journal_entry_id, created_by, account_id
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+          payment_method, reference_number, tax_amount, journal_entry_id, created_by, account_id,
+          corrected_from_id, correction_status, recurring_id
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
         RETURNING id`,
         [
           tenantId,
@@ -254,6 +245,10 @@ export class ExpenseService {
           journalId,
           input.createdBy || null,
           expenseAccountId,
+          opts.correctedFromId ?? null,
+          opts.correctedFromId ? 'correction' : null,
+          // Only a successfully claimed schedule can supply this link. Never accept a free-form request ID.
+          opts.claimedScheduleId ?? input.dueOccurrence?.id ?? null,
         ]
       );
       const expenseId = expenseRes[0].id;
@@ -263,13 +258,41 @@ export class ExpenseService {
         [expenseId, journalId, tenantId]
       );
 
+      // uat.30 N-2: in every edition (outside Simple without new refusals; see cashDrawer.counterCashSource).
+      if (input.counterCash && pm !== 'OTHER') {
+        const cash = await cashAccountIds(client, tenantId);
+        const source = cash.shopIds.has(String(input.paymentAccountId))
+          ? await counterCashSource(client, tenantId, input.createdBy, input.counterCash.role, input.counterCash.request, 'expense')
+          : null;
+        if (source) {
+          if (source.kind === 'drawer') {
+            await client.query(
+              `INSERT INTO shift_expenses (tenant_id, shift_id, amount, description, expense_category_id, recorded_by, expense_id)
+               VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+              [tenantId, source.shift.id, input.amount, description, categoryId, input.createdBy, expenseId]
+            );
+            await client.query(`UPDATE expenses SET cash_source = 'drawer' WHERE id = $1 AND tenant_id = $2`, [expenseId, tenantId]);
+          } else {
+            await client.query(`UPDATE expenses SET cash_source = 'safe', cash_note = $3 WHERE id = $1 AND tenant_id = $2`, [expenseId, tenantId, source.note]);
+            // WP-21-D5: the cash left the safe, so it comes out of Cash in Safe, not the drawer's cash account.
+            await routeJournalToSafe(client, tenantId, journalId);
+          }
+        }
+      }
+
+      // The pay-from account's stored balance follows its ledger account, as for sales and supplier payments
+      // (UAT F05: expenses used to leave it unchanged).
+      if (pm !== 'OTHER') {
+        await client.query(
+          `UPDATE shop_bank_accounts SET balance = COALESCE(balance, 0) - $1, updated_at = NOW() WHERE id = $2 AND tenant_id = $3`,
+          [input.amount, input.paymentAccountId, tenantId]
+        );
+      }
+
       await client.query('DELETE FROM report_aggregates WHERE tenant_id = $1', [tenantId]);
 
       return { id: expenseId, journalEntryId: journalId };
-    });
-    const { notifyDailyReportUpdated } = await import('./dailyReportNotify.js');
-    notifyDailyReportUpdated(tenantId).catch(() => {});
-    return result;
+    }
   }
 
   /** List expenses with optional filters */
@@ -336,9 +359,9 @@ export class ExpenseService {
 
     const rows = await this.db.query(
       `SELECT e.id, e.tenant_id, e.branch_id, e.category_id, e.account_id, e.vendor_id, e.payee_name, e.amount,
-              e.payment_account_id, e.expense_date, e.description, e.attachment_url, e.status,
+              e.payment_account_id, e.expense_date, e.description, e.attachment_url, e.cash_source, e.status,
               e.payment_method, e.recurring_id, e.reference_number, e.tax_amount, e.journal_entry_id,
-              e.created_by, e.created_at,
+              e.created_by, e.created_at, e.correction_status, e.reverses_id,
               ec.name as category_name,
               b.name as branch_name,
               v.name as vendor_name,
@@ -352,7 +375,7 @@ export class ExpenseService {
        LEFT JOIN shop_vendors v ON e.vendor_id = v.id AND v.tenant_id = e.tenant_id
        LEFT JOIN shop_bank_accounts sba ON e.payment_account_id = sba.id AND sba.tenant_id = e.tenant_id
        WHERE ${whereClause}
-       ORDER BY e.expense_date DESC, e.created_at DESC
+       ORDER BY e.expense_date DESC, e.created_at DESC, e.id DESC
        LIMIT $${idx} OFFSET $${idx + 1}`,
       [...params, limit, offset]
     );
@@ -375,7 +398,7 @@ export class ExpenseService {
         paymentAccountName: r.payment_account_name,
         expenseDate: r.expense_date,
         description: r.description,
-        attachmentUrl: r.attachment_url,
+        attachmentUrl: r.attachment_url, cashSource: r.cash_source,
         status: r.status,
         paymentMethod: r.payment_method,
         recurringId: r.recurring_id,
@@ -385,6 +408,9 @@ export class ExpenseService {
         createdBy: r.created_by,
         createdAt: r.created_at,
         branchName: r.branch_name,
+        // WP-17: 'reversed' | 'corrected' | 'reversal' | 'correction' (null for ordinary rows)
+        correctionStatus: r.correction_status ?? null,
+        reversesId: r.reverses_id ?? null,
       })),
       total,
     };
@@ -423,7 +449,7 @@ export class ExpenseService {
       paymentAccountName: r.payment_account_name,
       expenseDate: r.expense_date,
       description: r.description,
-      attachmentUrl: r.attachment_url,
+      attachmentUrl: r.attachment_url, cashSource: r.cash_source,
       status: r.status,
       paymentMethod: r.payment_method,
       recurringId: r.recurring_id,
@@ -436,7 +462,10 @@ export class ExpenseService {
     };
   }
 
-  /** Delete expense and reverse journal entry (Credit expense account, Debit cash/bank/AP) */
+  /**
+   * Posted expenses are corrected (reverse or edit), never deleted (WP-17 owner decision 1). The old delete
+   * posted a reversal and then also deleted the original journal, leaving a stray credit.
+   */
   async deleteExpense(tenantId: string, expenseId: string): Promise<void> {
     const expense = await this.getExpenseById(tenantId, expenseId);
     if (!expense) {
@@ -444,44 +473,12 @@ export class ExpenseService {
       err.statusCode = 404;
       throw err;
     }
-    if (!expense.journalEntryId) {
-      await this.db.query('DELETE FROM expenses WHERE id = $1 AND tenant_id = $2', [expenseId, tenantId]);
-      const { notifyDailyReportUpdated } = await import('./dailyReportNotify.js');
-      notifyDailyReportUpdated(tenantId).catch(() => {});
-      return;
-    }
-
-    await this.db.transaction(async (client: any) => {
-      const lines = await client.query(
-        `SELECT account_id, debit, credit FROM ledger_entries WHERE journal_entry_id = $1 AND tenant_id = $2`,
-        [expense.journalEntryId, tenantId]
-      );
-      const reverseRef = `REV-${expense.referenceNumber || expenseId}`;
-      const reverseDesc = `Reversal: ${expense.description || 'Expense'}`;
-      const nowDate = new Date().toISOString().slice(0, 10);
-      const journalRes = await client.query(
-        `INSERT INTO journal_entries (tenant_id, date, reference, description, source_module, source_id, status)
-         VALUES ($1, $2, $3, $4, 'Expense', $5, 'Posted')
-         RETURNING id`,
-        [tenantId, nowDate, reverseRef, reverseDesc, expenseId]
-      );
-      const revJournalId = journalRes[0]?.id;
-      if (!revJournalId) throw new Error('Failed to create reversal journal entry.');
-
-      for (const line of lines) {
-        await client.query(
-          `INSERT INTO ledger_entries (tenant_id, journal_entry_id, account_id, debit, credit)
-           VALUES ($1, $2, $3, $4, $5)`,
-          [tenantId, revJournalId, line.account_id, line.credit || 0, line.debit || 0]
-        );
-      }
-      await client.execute('DELETE FROM ledger_entries WHERE journal_entry_id = $1 AND tenant_id = $2', [expense.journalEntryId, tenantId]);
-      await client.execute('DELETE FROM journal_entries WHERE id = $1 AND tenant_id = $2', [expense.journalEntryId, tenantId]);
-      await client.execute('DELETE FROM expenses WHERE id = $1 AND tenant_id = $2', [expenseId, tenantId]);
-      await client.execute('DELETE FROM report_aggregates WHERE tenant_id = $1', [tenantId]);
-    });
-    const { notifyDailyReportUpdated } = await import('./dailyReportNotify.js');
-    notifyDailyReportUpdated(tenantId).catch(() => {});
+    const ref = expense.referenceNumber || 'This expense';
+    throw new UseCorrectionsError(
+      'expense',
+      expenseId,
+      `${ref} is posted, so it can no longer be deleted. Open Expenses, find it and choose Correct… to reverse it or record a corrected expense. The original stays on record.`
+    );
   }
 
   /** Get expense categories for tenant */
@@ -493,7 +490,8 @@ export class ExpenseService {
         ? ' AND ec.is_active = 1'
         : ' AND ec.is_active IS TRUE';
     const rows = await this.db.query(
-      `SELECT ec.id, ec.tenant_id, ec.name, ec.account_id, ec.is_system, ec.sort_order, ec.is_active, a.code as account_code
+      `SELECT ec.id, ec.tenant_id, ec.name, ec.account_id, ec.is_system, ec.entry_hidden, ec.sort_order, ec.is_active, a.code as account_code,
+              ${expenseHead} AS usable
        FROM expense_categories ec
        JOIN accounts a ON ec.account_id = a.id AND a.tenant_id = ec.tenant_id
        WHERE ec.tenant_id = $1${activeClause}
@@ -505,7 +503,9 @@ export class ExpenseService {
       name: r.name,
       accountId: r.account_id,
       accountCode: r.account_code,
-      isSystem: !!r.is_system,
+      isSystem: r.is_system!==false, hidden:!!r.entry_hidden,
+      // UAT25: false while the linked account is not approved for expense entry (for example Miscellaneous -> 81005).
+      usable: r.usable === true,
       sortOrder: r.sort_order,
       isActive: r.is_active === undefined || r.is_active === null ? true : !!r.is_active || r.is_active === 1,
     }));
@@ -519,23 +519,15 @@ export class ExpenseService {
       throw err;
     }
     const existing = await this.db.query(
-      `SELECT id FROM expense_categories WHERE tenant_id = $1 AND LOWER(name) = LOWER($2)`,
+      `SELECT id FROM expense_categories WHERE tenant_id = $1 AND LOWER(regexp_replace(trim(name), '[[:space:]]+', ' ', 'g')) = LOWER(regexp_replace(trim($2), '[[:space:]]+', ' ', 'g'))`,
       [tenantId, data.name.trim()]
     );
     if (existing.length > 0) {
-      const err: any = new Error('A category with this name already exists.');
+      const err: any = new Error('A category with this name already exists. Restore it if archived.');
       err.statusCode = 409;
       throw err;
     }
-    const acc = await this.db.query(
-      `SELECT id FROM accounts WHERE id = $1 AND tenant_id = $2 AND type = 'Expense'`,
-      [data.accountId, tenantId]
-    );
-    if (acc.length === 0) {
-      const err: any = new Error('Invalid expense account.');
-      err.statusCode = 400;
-      throw err;
-    }
+    await eligible(this.db,tenantId,data.accountId);
     const res = await this.db.query(
       `INSERT INTO expense_categories (tenant_id, name, account_id, is_system, sort_order, is_active)
        VALUES ($1, $2, $3, FALSE, 999, TRUE)
@@ -560,7 +552,7 @@ export class ExpenseService {
     data: { name?: string; accountId?: string; isActive?: boolean }
   ): Promise<any> {
     const existing = await this.db.query(
-      `SELECT id, name FROM expense_categories WHERE id = $1 AND tenant_id = $2`,
+      `SELECT id, name, is_system, account_id FROM expense_categories WHERE id = $1 AND tenant_id = $2`,
       [categoryId, tenantId]
     );
     if (existing.length === 0) {
@@ -568,13 +560,21 @@ export class ExpenseService {
       err.statusCode = 404;
       throw err;
     }
+    const rowBefore=existing[0];
+    if(rowBefore.is_system!==false && (data.name!==undefined||data.accountId!==undefined||data.isActive!==undefined))
+      refuse('System or unverified category. Use visibility settings only.');
+    if(data.accountId!=null)await eligible(this.db,tenantId,data.accountId);
+    if(data.isActive===false||data.accountId&&data.accountId!==rowBefore.account_id||(data as any).hidden===true){
+      const used=await this.db.query('SELECT id FROM recurring_expenses WHERE tenant_id=$1 AND category_id=$2 LIMIT 1',[tenantId,categoryId]);
+      if(used.length)refuse('Resolve linked schedules before changing this category.');
+    }
     if (data.name != null && data.name.trim()) {
       const dup = await this.db.query(
-        `SELECT id FROM expense_categories WHERE tenant_id = $1 AND LOWER(name) = LOWER($2) AND id <> $3`,
+        `SELECT id FROM expense_categories WHERE tenant_id = $1 AND LOWER(regexp_replace(trim(name), '[[:space:]]+', ' ', 'g')) = LOWER(regexp_replace(trim($2), '[[:space:]]+', ' ', 'g')) AND id <> $3`,
         [tenantId, data.name.trim(), categoryId]
       );
       if (dup.length > 0) {
-        const err: any = new Error('A category with this name already exists.');
+        const err: any = new Error('A category with this name already exists. Restore it if archived.');
         err.statusCode = 409;
         throw err;
       }
@@ -594,6 +594,7 @@ export class ExpenseService {
     let n = 1;
     const params: any[] = [];
     const parts: string[] = [];
+    if(typeof (data as any).hidden==='boolean'){ parts.push('entry_hidden=$'+n++);params.push((data as any).hidden) }
     if (data.name != null && data.name.trim()) {
       parts.push(`name = $${n++}`);
       params.push(data.name.trim());
@@ -641,7 +642,7 @@ export class ExpenseService {
   /** Recurring: list */
   async listRecurring(tenantId: string): Promise<any[]> {
     const rows = await this.db.query(
-      `SELECT r.*, ec.name as category_name
+      `SELECT r.*,r.next_run_date::text due,r.end_day::text until, ec.name as category_name
        FROM recurring_expenses r
        JOIN expense_categories ec ON r.category_id = ec.id AND ec.tenant_id = r.tenant_id
        WHERE r.tenant_id = $1
@@ -652,9 +653,9 @@ export class ExpenseService {
       id: r.id,
       categoryId: r.category_id,
       categoryName: r.category_name,
-      amount: parseFloat(r.amount) || 0,
+      amount: Number(r.occurrence_override?.amount??r.amount),
       frequency: r.frequency,
-      nextRunDate: r.next_run_date,
+      nextRunDate:r.due, endDay:r.until, ended:!!r.until&&r.until<r.due,
       autoGenerate: !!r.auto_generate,
       lastGeneratedAt: r.last_generated_at,
       payeeName: r.payee_name,
@@ -682,6 +683,13 @@ export class ExpenseService {
       err.statusCode = 400;
       throw err;
     }
+    dateOnly(data.nextRunDate);
+    following(data.nextRunDate,data.frequency,data.nextRunDate);
+    if(!Number.isFinite(Number(data.amount)))refuse('Enter a valid amount.');
+    const [cat]=await this.db.query("SELECT account_id FROM expense_categories WHERE tenant_id=$1 AND id=$2 AND is_active AND NOT entry_hidden",[tenantId,data.categoryId]);
+    if(!cat)refuse('Verify the category mapping.');
+    await eligible(this.db,tenantId,cat.account_id);
+    if(data.autoGenerate===true&&!data.paymentAccountId && data.paymentMethod!=='OTHER')refuse('Automatic posting requires a funding source.');
     const res = await this.db.query(
       `INSERT INTO recurring_expenses (tenant_id, category_id, amount, frequency, next_run_date, auto_generate, payee_name, payment_account_id, payment_method, description)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
@@ -692,7 +700,7 @@ export class ExpenseService {
         data.amount,
         data.frequency,
         data.nextRunDate,
-        data.autoGenerate !== false,
+        data.autoGenerate === true,
         data.payeeName || null,
         data.paymentAccountId || null,
         data.paymentMethod || 'Bank',
@@ -703,50 +711,63 @@ export class ExpenseService {
   }
 
   /** Process due recurring expenses (create expense records and advance next_run_date) */
-  async processDueRecurring(tenantId: string, upToDate: string, createdBy?: string): Promise<{ created: number }> {
+  /**
+   * Posts the due recurring expenses marked "post automatically". WP-21-D7: one paid in cash goes through the drawer
+   * rules like any cash expense — into the open day (Simple) or the caller's open shift; with no drawer open it is not
+   * posted by itself and stays due (listed in `waiting`), for someone to post it with "Post now".
+   */
+  async processDueRecurring(tenantId: string, upToDate: string, createdBy?: string, role?: string | null): Promise<{ created: number; waiting: { id: string; reason: string }[] }> {
+    if (dateOnly(upToDate)>await tenantTodayYmd(tenantId))refuse('Future posting is unavailable.');
     const rows = await this.db.query(
-      `SELECT r.*, ec.account_id AS category_account_id
+      `SELECT r.*, r.next_run_date::text due, r.calendar_anchor::text anchor, ec.account_id AS category_account_id
        FROM recurring_expenses r
        JOIN expense_categories ec ON r.category_id = ec.id AND ec.tenant_id = r.tenant_id
-       WHERE r.tenant_id = $1 AND r.next_run_date <= $2 AND r.auto_generate = 1
+       WHERE r.tenant_id = $1 AND r.next_run_date <= $2 AND (r.end_day IS NULL OR r.next_run_date<=r.end_day) AND r.auto_generate = TRUE -- was '= 1', which PostgreSQL refused (boolean = integer)
        ORDER BY r.next_run_date ASC`,
       [tenantId, upToDate]
     );
     let created = 0;
+    const waiting: { id: string; reason: string }[] = [];
     for (const r of rows) {
       try {
         const pm = (r.payment_method || 'BANK') as ExpensePaymentMethod;
-        await this.createExpense(tenantId, {
-          expenseDate: r.next_run_date,
-          categoryId: r.category_id,
-          accountId: r.category_account_id,
-          amount: parseFloat(r.amount) || 0,
-          paymentMethod: pm === 'CASH' || pm === 'BANK' || pm === 'OTHER' ? pm : 'BANK',
-          payeeName: r.payee_name,
-          paymentAccountId: pm === 'OTHER' ? undefined : r.payment_account_id,
-          description: r.description || `Recurring: ${r.frequency}`,
-          createdBy,
+        const nextRun=following(r.due,r.frequency,r.anchor||r.due);
+        await this.ensureDefaultCategories(tenantId);
+        // Claim this due date and post in a single transaction. Concurrent callers
+        // recheck the previous date after the first caller commits or rolls back.
+        const posted=await this.db.transaction(async (client:any)=>{
+          const claim=await client.query(
+            `UPDATE recurring_expenses SET next_run_date=$1,calendar_anchor=COALESCE(calendar_anchor,next_run_date),occurrence_override=NULL,last_generated_at=$2,updated_at=$2
+               WHERE id=$3 AND tenant_id=$4 AND next_run_date=$5 AND auto_generate=TRUE AND occurrence_history=$6::jsonb AND (end_day IS NULL OR next_run_date<=end_day)
+               RETURNING id`,
+            [nextRun,new Date().toISOString().slice(0,19).replace('T',' '),r.id,tenantId,r.due,JSON.stringify(r.occurrence_history)]
+          );
+          if(!claim.length)return false;
+          await this.createExpenseInTransaction(client,tenantId, {
+            expenseDate: r.due,
+            categoryId: r.category_id,
+            accountId: r.category_account_id,
+            amount: Number(r.occurrence_override?.amount??r.amount),
+            paymentMethod: pm === 'CASH' || pm === 'BANK' || pm === 'OTHER' ? pm : 'BANK',
+            payeeName: r.payee_name,
+            paymentAccountId: pm === 'OTHER' ? undefined : r.payment_account_id,
+            description: r.description || `Recurring: ${r.frequency}`,
+            createdBy,
+            counterCash: { role: role ?? null, request: null },
+          }, { claimedScheduleId: claim[0].id });
+          return true;
         });
-        created++;
-        let nextRun: string;
-        const d = new Date(r.next_run_date);
-        if (r.frequency === 'weekly') {
-          d.setDate(d.getDate() + 7);
-        } else if (r.frequency === 'monthly') {
-          d.setMonth(d.getMonth() + 1);
-        } else {
-          d.setFullYear(d.getFullYear() + 1);
+        if(posted){
+          created++;
+          const { notifyDailyReportUpdated } = await import('./dailyReportNotify.js');
+          notifyDailyReportUpdated(tenantId).catch(() => {});
         }
-        nextRun = d.toISOString().slice(0, 10);
-        await this.db.query(
-          `UPDATE recurring_expenses SET next_run_date = $1, last_generated_at = $2, updated_at = $2 WHERE id = $3 AND tenant_id = $4`,
-          [nextRun, new Date().toISOString().slice(0, 19).replace('T', ' '), r.id, tenantId]
-        );
-      } catch (e) {
-        console.error('Recurring expense generation failed for', r.id, e);
+      } catch (e: any) {
+        if (e instanceof CashDrawerRefused || e.statusCode) waiting.push({ id: r.id, reason: e.message });
+        else console.error('Recurring expense generation failed for', r.id, e);
       }
     }
-    return { created };
+    return { created, waiting };
   }
 
   /** Monthly expense summary */

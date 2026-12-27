@@ -1,4 +1,5 @@
 import { getDatabaseService } from '../services/databaseService.js';
+import { createHash } from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -18,6 +19,9 @@ export async function runMigrations() {
     return;
   }
 
+  if (process.env.MYSHOP_EDITION !== 'simple' && process.env.MYSHOP_EDITION !== 'network' && process.env.MYSHOP_EDITION !== 'standalone') {
+    throw new Error('Cloud migrations require the separate reviewed cloud/migrate.cjs job');
+  }
   const db = getDatabaseService();
   const dbType = db.getType();
 
@@ -36,6 +40,7 @@ export async function runMigrations() {
   const files = fs.readdirSync(migrationsDir)
     .filter(f => f.endsWith('.sql'))
     .filter(f => !f.includes('.sqlite.sql'))
+    .filter(f => !/^(089-tenant-isolation|090-platform-company)\./.test(f))
     .sort();
 
   /** Existing DBs that ran incremental migrations must not re-apply the consolidated schema. */
@@ -60,7 +65,49 @@ export async function runMigrations() {
     return tables.length > 0;
   }
 
+  // Legacy standalone databases can predate atomic SQL + history writes.
+  // Treat both catch-ups as one operation and stop on a partial historical record.
+  const pair = ['095-bank-balance-expenses-variances.sql', '096-bank-balance-manual-journals.sql'];
+  if (dbType !== 'sqlite') {
+    if (pair.some(name => !files.includes(name))) throw Error('Missing financial migration');
+    const [state] = await db.query(
+      "SELECT count(*) FILTER (WHERE name IN ($1,$2))::int AS recorded, count(*) FILTER (WHERE name LIKE '107-%' OR name IN ('089-tenant-isolation.sql','090-platform-company.sql'))::int AS incompatible FROM schema_migrations",
+      pair
+    );
+    if (state.incompatible || state.recorded === 1) throw Error('Manual reconciliation required: incompatible or partial migration history');
+  }
+
+  async function applyFinancialPair() {
+    const controls = path.resolve(__dirname, '../cloud');
+    const manifest = JSON.parse(fs.readFileSync(path.join(controls, 'manifest.json'), 'utf8'));
+    const checks = JSON.parse(fs.readFileSync(path.join(controls, 'check.json'), 'utf8'));
+    function verified(file: string, hash: string) {
+      const sql = fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+      if (createHash('sha256').update(sql).digest('hex') !== hash) throw Error('Financial SQL checksum mismatch');
+      return sql;
+    }
+    const steps = pair.map(name => verified(path.join(migrationsDir, name), manifest['../migrations/' + name]));
+    const proof = verified(path.join(controls, 'financial-check.sql'), checks.sha256);
+    await db.transaction(async tx => {
+      await tx.query('SELECT pg_advisory_xact_lock(1215,120)');
+      const recorded = await tx.query('SELECT name FROM schema_migrations WHERE name IN ($1,$2)', pair);
+      if (recorded.length === 2) return;
+      if (recorded.length) throw Error('Manual reconciliation required: partial financial history');
+      await tx.execute(proof);
+      for (const sql of steps) await tx.execute(sql);
+      const bad = await tx.query(`SELECT p.tenant_id,p.id FROM balance_proof p
+        LEFT JOIN shop_bank_accounts b USING(tenant_id,id)
+        WHERE b.balance IS DISTINCT FROM p.expected`);
+      if (bad.length) throw Error('Manual reconciliation required for bank accounts ' + JSON.stringify(bad));
+      await tx.execute('INSERT INTO schema_migrations(name) VALUES ($1),($2)', pair);
+    });
+  }
+
   for (const file of files) {
+    if (dbType !== 'sqlite' && pair.includes(file)) {
+      if (file === pair[0]) await applyFinancialPair();
+      continue;
+    }
     let migrationFile = file;
     if (dbType === 'sqlite') {
       const sqliteSpecific = file.replace('.sql', '.sqlite.sql');
@@ -132,7 +179,13 @@ export async function runMigrations() {
           }
         }
       } else {
-        await db.execute(sql);
+        await db.transaction(async (tx) => {
+          await tx.query('SELECT pg_advisory_xact_lock(1215,120)');
+          if ((await tx.query('SELECT name FROM schema_migrations WHERE name=$1', [file])).length) return;
+          await tx.execute(sql);
+          await tx.execute('INSERT INTO schema_migrations(name,execution_time_ms) VALUES ($1,$2)', [file,Date.now()-startTime]);
+        });
+        continue;
       }
 
       const executionTime = Date.now() - startTime;
