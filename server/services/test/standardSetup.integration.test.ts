@@ -180,6 +180,15 @@ describe.skipIf(!url)(`UAT25 D-01/D-02 (${EDITION}): a wizard-made shop has appr
     const lines = await q(`SELECT a.code, l.debit::numeric d, l.credit::numeric c FROM ledger_entries l JOIN accounts a ON a.id=l.account_id
       WHERE l.journal_entry_id=$1 ORDER BY a.code`, [je.journal_entry_id]);
     expect(lines.map((l: any) => [l.code, Number(l.d), Number(l.c)])).toEqual([['11101', 0, 200], ['61001', 200, 0]]);
+    // 1.2.17 review B-1: the Cash flow report names the linked cash account by its configured name.
+    const flow = await api('GET', '/api/shop/reports/data/financial/cash-flow?from=2026-12-01&to=2026-12-31');
+    expect(flow.status).toBe(200);
+    expect(flow.body.columns[1]).toBe('Linked cash account');
+    expect(flow.body.rows.map((row: any[]) => [row[0], row[1]])).toEqual([['11101', 'Main Cash Account']]);
+    // 1.2.17 review B-2: the expense error names the cash or bank account, not "pay-from".
+    const none = await api('POST', '/api/shop/expenses', { expenseDate: '2026-12-24', accountId: sal.accountId, categoryId: sal.id, amount: 5, paymentMethod: 'CASH' });
+    expect(none.status).toBe(400);
+    expect(JSON.stringify(none.body)).toContain('Choose the cash or bank account the expense is paid from.');
   });
 
   it('MD-01: provisioning again (retry, reopened setup) creates no duplicate account and changes no review', async () => {

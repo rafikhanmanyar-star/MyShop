@@ -162,7 +162,7 @@ export class ExpenseService {
       if (input.paymentMethod === 'OTHER') {
         pm = 'OTHER';
       } else if (!input.paymentAccountId) {
-        const err: any = new Error('Pay-from account is required.');
+        const err: any = new Error('Choose the cash or bank account the expense is paid from.');
         err.statusCode = 400;
         throw err;
       } else if (input.paymentMethod === 'CASH' || input.paymentMethod === 'BANK') {
@@ -173,7 +173,7 @@ export class ExpenseService {
           [input.paymentAccountId, tenantId]
         );
         if (payRows.length === 0) {
-          const err: any = new Error('Pay-from account not found.');
+          const err: any = new Error('Cash or bank account not found.');
           err.statusCode = 400;
           throw err;
         }

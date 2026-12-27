@@ -1,3 +1,4 @@
+import {fundingNameSql} from '../fundingGuard.js';
 import {activityReport} from './receiptScope.js';
 import {voidSignalsSql,signalBasis} from './voidSignals.js';
 import {validClosing} from '../../shared/validClosing.js';
@@ -837,7 +838,8 @@ async function runReportDataQueryInner(
              SUM(CASE WHEN j.date>=$2 THEN l.credit ELSE 0 END) AS cr,
              SUM(l.debit-l.credit) AS closing,
              EXISTS (SELECT FROM shop_bank_accounts b WHERE b.tenant_id=a.tenant_id
-                     AND b.chart_account_id=a.id AND lower(b.account_type)='cash') AS cash
+                     AND b.chart_account_id=a.id AND lower(b.account_type)='cash') AS cash,
+             ${fundingNameSql('a')} AS display_name
            FROM ledger_entries l
            JOIN journal_entries j ON j.id=l.journal_entry_id AND j.tenant_id=l.tenant_id
            JOIN accounts a ON a.id=l.account_id AND a.tenant_id=l.tenant_id
@@ -866,7 +868,7 @@ async function runReportDataQueryInner(
         if(slug==='cash-flow'){
           const cash=rows.filter(r=>r.cash);
           return {columns:['Code','Linked cash account','Opening','Inflow','Outflow','Closing'],
-            rows:cash.map(r=>[r.code,r.name,+r.opening,+r.dr,+r.cr,+r.closing]),total:cash.length,
+            rows:cash.map(r=>[r.code,r.display_name??r.name,+r.opening,+r.dr,+r.cr,+r.closing]),total:cash.length,
             notes:[...notes,'Cash accounts only. Transfers between these accounts appear on both sides.']};
         }
         const {assets,liabilities,equity,income,cogs,expense,earnings}=totals;
